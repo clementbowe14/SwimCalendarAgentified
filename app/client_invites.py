@@ -142,14 +142,20 @@ def search_client_invite_slots(
 ) -> ClientInviteAvailabilityResponse:
     try:
         address = request.location.address
+        windows = _normalize_compatibility_windows(request.windows)
         criteria = _single_day_search_request(
             request.client_name, request.requested_date, request.duration_mins, address,
             is_facility=request.location.is_instructor_facility or address.casefold() == "facility",
-            windows=_normalize_compatibility_windows(request.windows),
+            windows=windows,
         )
-        _, slots = _search_invite_availability(
-            invite, criteria, build_calendar_source=build_calendar_source, single_day_request=request,
-        )
+        if request.windows and not windows:
+            _require_public_provider_setup(invite.instructor_id)
+            _recheck_search_scope(invite, db.SessionLocal, unprovisioned=build_calendar_source is None)
+            slots = []
+        else:
+            _, slots = _search_invite_availability(
+                invite, criteria, build_calendar_source=build_calendar_source, single_day_request=request,
+            )
     finally:
         try:
             build_calendar_source = None
@@ -199,6 +205,8 @@ def _normalize_compatibility_windows(windows: list[ClientInviteAvailabilityWindo
     normalized = []
     try:
         for window in windows:
+            if not window.days:
+                continue
             days = {day.casefold() for day in window.days}
             start_hour, start_minute = map(int, window.start_time.split(":"))
             end_hour, end_minute = map(int, window.end_time.split(":"))
@@ -276,10 +284,10 @@ def _search_invite_availability(
             compatibility_day=compatibility_day,
         )
         if not issue_offers or not result.slots:
-            with result.session_factory() as session:
-                if compatibility_day and build_calendar_source is None:
-                    require_unprovisioned_invite_instructor(session, invite.instructor_id)
-                require_active_invite(session, invite.token, instructor_id=invite.instructor_id)
+            _recheck_search_scope(
+                invite, result.session_factory,
+                unprovisioned=compatibility_day and build_calendar_source is None,
+            )
             return result, []
 
         location = ClientInviteLocation(**result.location.model_dump())
@@ -328,6 +336,15 @@ def _search_invite_availability(
             build_calendar_source = None
             raise
     raise CalendarAvailabilityUnavailable() from None
+
+
+def _recheck_search_scope(
+    invite: InviteContext, sessions: Callable[[], Session], *, unprovisioned: bool,
+) -> None:
+    with sessions() as session:
+        if unprovisioned:
+            require_unprovisioned_invite_instructor(session, invite.instructor_id)
+        require_active_invite(session, invite.token, instructor_id=invite.instructor_id)
 
 
 def request_client_invite_lesson_slot(

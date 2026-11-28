@@ -26,7 +26,6 @@ from app.external_calendar import (
     CalendarBusySnapshot,
     CalendarBusySource,
     normalize_busy_intervals,
-    query_calendar_busy_snapshot,
 )
 from app.google_calendar_availability_fence import (
     GoogleCalendarAvailabilityFence,
@@ -324,7 +323,7 @@ def _read_busy_periods(
             routing.check_deadline()
             # Adjacent routing anchors can extend beyond the 14 local search days.
             chunk_end = min(end, start + MAX_BUSY_QUERY_WINDOW)
-            snapshot = query_calendar_busy_snapshot(
+            snapshot = tools.query_scheduling_calendar(
                 source, instructor_id=instructor_id, window_start=start, window_end=chunk_end,
             )
             routing.check_deadline()
@@ -334,7 +333,11 @@ def _read_busy_periods(
             start = chunk_end
         return periods
     finally:
-        source = None
+        try:
+            source = None
+        except BaseException:
+            source = None
+            raise
 
 
 def _windows_for_weekday(

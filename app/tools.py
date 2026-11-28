@@ -112,6 +112,34 @@ def _query_calendar_busy_source(
             raise
 
 
+def query_scheduling_calendar(
+    source: CalendarBusySource,
+    *,
+    instructor_id: str,
+    window_start: datetime.datetime,
+    window_end: datetime.datetime,
+) -> CalendarBusySnapshot:
+    """Query a busy window through the scheduling source handoff."""
+    handoff: Optional[list[Optional[CalendarBusySource]]] = None
+    try:
+        handoff = [source]
+        source = None
+        return query_calendar_busy_snapshot(
+            _OneShotCalendarBusySource(handoff),
+            instructor_id=instructor_id,
+            window_start=window_start,
+            window_end=window_end,
+        )
+    finally:
+        try:
+            source = None
+            _clear_optional_calendar_busy_source_handoff(handoff)
+        except BaseException:
+            source = None
+            _clear_optional_calendar_busy_source_handoff(handoff)
+            raise
+
+
 def _build_default_routing_provider():
     try:
         return build_routing_provider()

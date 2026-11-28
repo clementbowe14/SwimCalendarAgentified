@@ -1,3 +1,4 @@
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time, timezone
 from functools import partial
@@ -7,13 +8,16 @@ from unittest.mock import Mock
 import pytest
 
 from app import availability_search, client_invites, db, tools
+from app.api_schemas import PublicAvailabilitySearchRequest
 from app.auth import seed_demo_provider_account
 from app.calendar_connections import replace_google_calendar_connection
 from app.calendar_credentials import CalendarCredentialCipher
 from app.external_calendar import CalendarBusyInterval, CalendarBusySnapshot
 from app.google_calendar_busy_source_factory import GoogleCalendarBusySourceFactory
+from app.google_calendar_availability_source import GoogleCalendarAvailabilitySource
 from app.models import AppointmentDB, InstructorDB, InviteSlotOfferDB, InviteTokenDB, LessonRequestDB, ProviderAccountDB, ProviderWorkingHoursDB
-from app.public_tokens import _replay_lesson_request, require_active_invite
+from app.public_tokens import _replay_lesson_request, require_active_invite, resolve_invite
+from app.routes.public import _invite_calendar_builder
 from tests.public_contract_safety import CLIENT_INVITE_SLOT_KEYS, PUBLIC_SCHEDULING_EVIDENCE_KEYS, flatten_keys
 
 
@@ -363,6 +367,27 @@ def test_compatibility_windows_accept_unpadded_hours_and_repeated_weekdays(api_c
     assert response.json()["slots"]
 
 
+@pytest.mark.parametrize("weekday_active", [True, False], ids=["one-active-group", "no-active-groups"])
+def test_compatibility_search_handles_cleared_day_groups(api_client, monkeypatch, weekday_active):
+    _connect()
+    query = Mock(return_value=CalendarBusySnapshot("verified", ()))
+    _mock_google(monkeypatch, query)
+    windows = [
+        {"id": "weekday", "days": ["Thu"] if weekday_active else [], "start_time": "08:00", "end_time": "13:00"},
+        {"id": "weekend", "days": [], "start_time": "10:00", "end_time": "14:00"},
+    ]
+    response = api_client.post(SLOTS_PATH, json={**SLOT_PAYLOAD, "windows": windows})
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    if weekday_active:
+        assert payload["slots"]
+        query.assert_called_once()
+    else:
+        assert payload["slots"] == []
+        assert [window["id"] for window in payload["unavailable_windows"]] == ["weekday", "weekend"]
+        query.assert_not_called()
+
+
 def test_compatibility_facility_alias_keeps_its_own_offer(api_client, monkeypatch):
     envelope = api_client.get(f"/api/public/client-invites/{INVITE}").json()
     facility = envelope["service_location"]
@@ -471,6 +496,29 @@ def test_public_search_rechecks_invite_before_calendar_io(api_client, monkeypatc
     factory.assert_not_called()
     with db.SessionLocal() as session:
         assert session.query(InviteSlotOfferDB).count() == total_offers
+
+
+@pytest.mark.parametrize("interruption", [KeyboardInterrupt, asyncio.CancelledError])
+def test_shared_public_search_releases_its_source_on_calendar_interruption(api_client, monkeypatch, interruption):
+    _connect()
+    query = Mock(side_effect=interruption())
+    _mock_google(monkeypatch, query)
+    invite = resolve_invite(INVITE)
+    request = PublicAvailabilitySearchRequest.model_validate(LEGACY_PAYLOAD)
+    with _invite_calendar_builder(api_client.app.state, invite) as builder:
+        with pytest.raises(interruption) as captured:
+            client_invites.search_legacy_public_availability(invite, request, build_calendar_source=builder)
+    query.assert_called_once()
+
+    current = captured.value.__traceback__
+    reached_calendar_query = False
+    while current is not None:
+        frame = current.tb_frame
+        if "/app/" in frame.f_code.co_filename:
+            assert not any(isinstance(value, GoogleCalendarAvailabilitySource) for value in frame.f_locals.values())
+        reached_calendar_query |= frame.f_code.co_name == "query_calendar_busy_snapshot"
+        current = current.tb_next
+    assert reached_calendar_query
 
 
 def test_legacy_instructor_without_an_account_keeps_working(api_client, monkeypatch):
