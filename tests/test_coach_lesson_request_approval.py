@@ -359,6 +359,14 @@ def test_competing_client_selections_have_one_winner_and_replay_is_read_only(aut
         authenticated_api_client, alternative_count=2,
     )
     barrier = Barrier(2)
+    validation_barrier = Barrier(2)
+    validate = client_invites._validate_offer_occurrences
+
+    def wait_for_both_checks(*args, **kwargs):
+        validation_barrier.wait(timeout=5)
+        return validate(*args, **kwargs)
+
+    monkeypatch.setattr(client_invites, "_validate_offer_occurrences", wait_for_both_checks)
 
     def select(slot):
         barrier.wait()
@@ -646,11 +654,33 @@ def test_a_saved_choice_can_still_be_confirmed_explicitly_after_republishing(aut
     candidates = _create_search_offer_ids(client)
     sent = client.post(f"/api/coach/lesson-requests/{request_token}/alternatives", json={"slot_ids": [candidates[2]]})
     assert sent.status_code == 200, sent.text
+    replay = client.post(
+        f"/api/public/lesson-requests/{request_token}/select-alternative", json={"slot_id": selected["id"]},
+    )
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["status"] == "needs_new_times"
+    assert replay.json()["slot"]["id"] == selected["id"]
+    assert len(replay.json()["alternative_slots"]) == 1
     confirmed = client.post(f"/api/coach/lesson-requests/{request_token}/confirm", json={"slot_id": selected["id"]})
     assert confirmed.status_code == 200, confirmed.text
     assert _appointment_times(request_token) == [
         (_storage_time(selected["start_iso"]), _storage_time(selected["end_iso"]))
     ]
+
+
+def test_coach_confirming_an_offer_first_does_not_create_a_client_selection(authenticated_api_client):
+    client = authenticated_api_client
+    request_token, _, alternatives = _create_request_with_alternatives(client, alternative_count=2)
+    confirmed = client.post(
+        f"/api/coach/lesson-requests/{request_token}/confirm", json={"slot_id": alternatives[0]["id"]},
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    for offer in alternatives:
+        selection = client.post(
+            f"/api/public/lesson-requests/{request_token}/select-alternative", json={"slot_id": offer["id"]},
+        )
+        assert selection.status_code == 400, selection.text
+        assert selection.json()["error"]["code"] == "INVALID_SCHEDULING_REQUEST"
 
 
 def test_invalid_explicit_offer_classes_share_one_non_disclosing_error(

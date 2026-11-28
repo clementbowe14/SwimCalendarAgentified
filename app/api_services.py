@@ -1750,6 +1750,8 @@ def _request_occurrences(
 
 
 def _apply_offer_to_request(lesson_request: LessonRequestDB, offer: InviteSlotOfferDB) -> None:
+    if lesson_request.original_slot_offer_id != offer.id:
+        lesson_request.alternative_selected_by_client = False
     lesson_request.slot_start = offer.slot_start
     lesson_request.slot_end = offer.slot_end
     lesson_request.requested_date = offer.requested_date
