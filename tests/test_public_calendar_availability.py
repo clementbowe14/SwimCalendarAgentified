@@ -2,6 +2,8 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time, timezone
 from functools import partial
+import inspect
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -509,16 +511,62 @@ def test_shared_public_search_releases_its_source_on_calendar_interruption(api_c
         with pytest.raises(interruption) as captured:
             client_invites.search_legacy_public_availability(invite, request, build_calendar_source=builder)
     query.assert_called_once()
+    assert "query_calendar_busy_snapshot" in _check_calendar_source_traceback(captured.value)
 
-    current = captured.value.__traceback__
-    reached_calendar_query = False
+
+@pytest.mark.parametrize("target,line_fragment", [
+    (availability_search._read_busy_periods, "start = min("),
+    (availability_search._read_busy_periods, "return periods"),
+    (tools.query_scheduling_calendar, "try:"),
+    (tools.query_scheduling_calendar, "query_handoff = source_handoff.copy()"),
+    (tools.query_scheduling_calendar, "try: _clear_optional_calendar_busy_source_handoff("),
+    (availability_search.search_one_time_availability, "try: source_handoff.clear()"),
+])
+@pytest.mark.parametrize("interruption", [KeyboardInterrupt, asyncio.CancelledError])
+def test_public_calendar_source_is_released_at_scheduling_boundaries(
+    api_client, monkeypatch, target, line_fragment, interruption,
+):
+    _connect()
+    _mock_google(monkeypatch, Mock(return_value=CalendarBusySnapshot("verified", ())))
+    lines, first_line = inspect.getsourcelines(target)
+    target_line = first_line + next(i for i, line in enumerate(lines) if line_fragment in line)
+    invite = resolve_invite(INVITE)
+    request = PublicAvailabilitySearchRequest.model_validate(LEGACY_PAYLOAD)
+
+    def interrupt(frame, event, _arg):
+        if event == "line" and frame.f_code is target.__code__ and frame.f_lineno == target_line:
+            raise interruption()
+        return interrupt
+
+    with _invite_calendar_builder(api_client.app.state, invite) as builder:
+        try:
+            sys.settrace(interrupt)
+            with pytest.raises(interruption) as captured:
+                client_invites.search_legacy_public_availability(invite, request, build_calendar_source=builder)
+        finally:
+            sys.settrace(None)
+    assert target.__name__ in _check_calendar_source_traceback(captured.value)
+
+
+def _check_calendar_source_traceback(error):
+    def contains_source(value):
+        if isinstance(value, GoogleCalendarAvailabilitySource):
+            return True
+        if isinstance(value, tools._OneShotCalendarBusySource):
+            return contains_source(value._source_handoff)
+        if isinstance(value, (list, tuple)):
+            return any(contains_source(item) for item in value)
+        return False
+
+    names = set()
+    current = error.__traceback__
     while current is not None:
         frame = current.tb_frame
         if "/app/" in frame.f_code.co_filename:
-            assert not any(isinstance(value, GoogleCalendarAvailabilitySource) for value in frame.f_locals.values())
-        reached_calendar_query |= frame.f_code.co_name == "query_calendar_busy_snapshot"
+            assert not any(contains_source(value) for value in frame.f_locals.values())
+            names.add(frame.f_code.co_name)
         current = current.tb_next
-    assert reached_calendar_query
+    return names
 
 
 def test_legacy_instructor_without_an_account_keeps_working(api_client, monkeypatch):

@@ -151,7 +151,7 @@ def search_one_time_availability(
 ) -> AvailabilityRange:
     routing = _BoundedRouting(tools.routing_provider)
     sessions = partial(_search_session, routing.deadline)
-    calendar_busy_source = None
+    source_handoff: list[CalendarBusySource | None] = []
     try:
         fence = None
 
@@ -180,19 +180,23 @@ def search_one_time_availability(
         )
         busy_periods: list[CalendarBusyInterval] = []
         if days and build_calendar_source is not None:
-            calendar_busy_source = build_calendar_source(sessions)
-            busy_periods = _read_busy_periods(calendar_busy_source, instructor_id, days, routing)
+            source_handoff.append(build_calendar_source(sessions))
+            busy_periods = _read_busy_periods(source_handoff, instructor_id, days, routing)
     except (InvalidSchedulerPolicy, OperationalError) as exc:
         database_error = exc.__cause__ if isinstance(exc, InvalidSchedulerPolicy) else exc
         if isinstance(database_error, OperationalError) and getattr(database_error.orig, "sqlstate", None) in {"55P03", "57014"}:
             raise AvailabilitySearchBudgetExceeded() from None
         raise
     finally:
-        try:
-            calendar_busy_source = build_calendar_source = None
+        try: source_handoff.clear()
         except BaseException:
-            calendar_busy_source = build_calendar_source = None
+            source_handoff.clear()
             raise
+        finally:
+            try: build_calendar_source = None
+            except BaseException:
+                build_calendar_source = None
+                raise
 
     slots: list[TimeSlotDTO] = []
     if policy is not None:
@@ -310,34 +314,27 @@ def _read_search_days(
 
 
 def _read_busy_periods(
-    source: CalendarBusySource,
+    source_handoff: list[CalendarBusySource | None],
     instructor_id: str,
     days: list[_SearchDay],
     routing: _BoundedRouting,
 ) -> list[CalendarBusyInterval]:
-    try:
-        start = min(day.calendar_window[0] for day in days)
-        end = max(day.calendar_window[1] for day in days)
-        periods: list[CalendarBusyInterval] = []
-        while start < end:
-            routing.check_deadline()
-            # Adjacent routing anchors can extend beyond the 14 local search days.
-            chunk_end = min(end, start + MAX_BUSY_QUERY_WINDOW)
-            snapshot = tools.query_scheduling_calendar(
-                source, instructor_id=instructor_id, window_start=start, window_end=chunk_end,
-            )
-            routing.check_deadline()
-            periods.extend(snapshot.periods)
-            if len(periods) > _MAX_SEARCH_EVENTS:
-                raise AvailabilitySearchBudgetExceeded()
-            start = chunk_end
-        return periods
-    finally:
-        try:
-            source = None
-        except BaseException:
-            source = None
-            raise
+    start = min(day.calendar_window[0] for day in days)
+    end = max(day.calendar_window[1] for day in days)
+    periods: list[CalendarBusyInterval] = []
+    while start < end:
+        routing.check_deadline()
+        # Adjacent routing anchors can extend beyond the 14 local search days.
+        chunk_end = min(end, start + MAX_BUSY_QUERY_WINDOW)
+        snapshot = tools.query_scheduling_calendar(
+            source_handoff, instructor_id=instructor_id, window_start=start, window_end=chunk_end,
+        )
+        routing.check_deadline()
+        periods.extend(snapshot.periods)
+        if len(periods) > _MAX_SEARCH_EVENTS:
+            raise AvailabilitySearchBudgetExceeded()
+        start = chunk_end
+    return periods
 
 
 def _windows_for_weekday(
