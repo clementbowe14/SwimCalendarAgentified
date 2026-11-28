@@ -1114,7 +1114,9 @@ class ClientInviteAvailabilityRequest(BaseModel):
     location: ClientInviteLocation
     requested_date: date
     duration_mins: int = Field(default=60, ge=15, le=240, multiple_of=15)
-    recurrence: Literal["single", "weekly"] = "single"
+    recurrence: Literal["single", "weekly"] = Field(
+        default="single", description="New single-day searches use single. Weekly returns UNSUPPORTED_RECURRENCE.",
+    )
     windows: list[ClientInviteAvailabilityWindow] = Field(default_factory=list)
 
 

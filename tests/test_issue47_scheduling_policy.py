@@ -466,10 +466,12 @@ def test_current_policy_rejects_stale_canonical_offer_selection(
     authenticated_api_client: TestClient,
     recurrence: str,
 ):
-    slot = _policy_sensitive_canonical_slot(
-        authenticated_api_client,
-        recurrence=recurrence,
-    )
+    slot = _policy_sensitive_canonical_slot(authenticated_api_client)
+    if recurrence == "weekly":
+        with db.SessionLocal.begin() as session:
+            offer = session.get(InviteSlotOfferDB, slot["id"])
+            offer.recurrence = "weekly"
+            offer.recurrence_count = 4
     _set_all_tier_minutes(authenticated_api_client, 240)
 
     response = authenticated_api_client.post(
@@ -636,11 +638,7 @@ def _utc_instants(slots: list[dict]) -> set[tuple[datetime, datetime]]:
     }
 
 
-def _canonical_slots(
-    client: TestClient,
-    *,
-    recurrence: str = "single",
-) -> list[dict]:
+def _canonical_slots(client: TestClient) -> list[dict]:
     response = client.post(
         "/api/public/client-invites/invite_sofia_0826/slots",
         json={
@@ -653,7 +651,7 @@ def _canonical_slots(
             },
             "requested_date": "2026-08-20",
             "duration_mins": 45,
-            "recurrence": recurrence,
+            "recurrence": "single",
             "windows": [
                 {
                     "id": "full-day",
@@ -669,13 +667,9 @@ def _canonical_slots(
     return response.json()["slots"]
 
 
-def _policy_sensitive_canonical_slot(
-    client: TestClient,
-    *,
-    recurrence: str = "single",
-) -> dict:
+def _policy_sensitive_canonical_slot(client: TestClient) -> dict:
     return next(
-        slot for slot in _canonical_slots(client, recurrence=recurrence)
+        slot for slot in _canonical_slots(client)
         if _slot_offer_has_buffer(slot["id"])
     )
 

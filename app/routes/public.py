@@ -7,7 +7,7 @@ from fastapi.responses import PlainTextResponse
 from starlette.datastructures import State
 
 from app import db
-from app.api_errors import CalendarAvailabilityUnavailable
+from app.api_errors import CalendarAvailabilityUnavailable, UnsupportedRecurrence
 from app.api_schemas import (
     ClientInviteAvailabilityRequest,
     ClientInviteAvailabilityResponse,
@@ -106,7 +106,11 @@ def submit_client_intake(token: str, intake: ClientInviteIntake) -> ClientInvite
     return submit_client_invite_intake(token, intake)
 
 
-@router.post("/client-invites/{token}/slots", response_model=ClientInviteAvailabilityResponse)
+@router.post(
+    "/client-invites/{token}/slots",
+    response_model=ClientInviteAvailabilityResponse,
+    responses={400: {"model": ErrorResponse, "description": "This search supports one-time appointments."}},
+)
 def find_client_invite_slots(
     token: str,
     request: ClientInviteAvailabilityRequest,
@@ -114,6 +118,8 @@ def find_client_invite_slots(
 ) -> ClientInviteAvailabilityResponse:
     try:
         invite = resolve_invite(token)
+        if request.recurrence == "weekly":
+            raise UnsupportedRecurrence()
         with _invite_calendar_builder(http_request.app.state, invite) as build:
             source = build() if build is not None else None
             return search_client_invite_slots(invite, request, calendar_busy_source=source)

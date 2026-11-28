@@ -897,24 +897,7 @@ def _create_search_offer_ids(api_client) -> list[str]:
 
 
 def _create_weekly_offer_id(api_client) -> str:
-    response = api_client.post(
-        "/api/public/client-invites/invite_sofia_0826/slots",
-        json={
-            "client_name": "Sofia Martinez",
-            "location": {
-                "address": "450 North Blvd, Austin, TX",
-                "lat": 30.33,
-                "lng": -97.72,
-                "is_instructor_facility": False,
-            },
-            "requested_date": "2026-08-21",
-            "duration_mins": 45,
-            "recurrence": "weekly",
-            "windows": [{"id": "all_day", "days": ["Fri"], "start_time": "08:00", "end_time": "18:00"}],
-        },
-    )
-    assert response.status_code == 200
-    return response.json()["slots"][0]["id"]
+    return _create_offer_ids(api_client, requested_date="2026-08-21", recurrence="weekly", minimum=1)[0]
 
 
 def _change_offer_duration(slot_id: str, *, duration_mins: int) -> None:
@@ -984,7 +967,7 @@ def _create_offer_ids(
             },
             "requested_date": requested_date,
             "duration_mins": 45,
-            "recurrence": recurrence,
+            "recurrence": "single",
             "windows": [
                 {
                     "id": "all_day",
@@ -998,6 +981,12 @@ def _create_offer_ids(
     assert response.status_code == 200, response.text
     slot_ids = [slot["id"] for slot in response.json()["slots"]]
     assert len(slot_ids) >= minimum
+    if recurrence == "weekly":
+        with db.SessionLocal.begin() as session:
+            for slot_id in slot_ids:
+                offer = session.get(InviteSlotOfferDB, slot_id)
+                offer.recurrence = "weekly"
+                offer.recurrence_count = 4
     return slot_ids
 
 

@@ -402,6 +402,7 @@
           },
           "recurrence": {
             "default": "single",
+            "description": "New single-day searches use single. Weekly returns UNSUPPORTED_RECURRENCE.",
             "enum": [
               "single",
               "weekly"
@@ -7032,6 +7033,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "This search supports one-time appointments."
           },
           "422": {
             "content": {
