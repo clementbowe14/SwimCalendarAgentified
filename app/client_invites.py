@@ -478,6 +478,12 @@ def request_legacy_lesson_at_start(
         if not provider.setup_complete:
             raise ProviderSetupRequired(public=True)
         policy = load_buffer_policy(invite.instructor_id, operation="public_request_creation")
+        conflict_details = {
+            "requested_start": requested_start.isoformat(),
+            "requested_date": requested_date.isoformat(),
+        }
+        if tools.working_window_utc(provider, requested_date) is None:
+            raise SchedulingConflict(details=conflict_details)
         location, slot = _revalidate_requested_start(
             provider,
             requested_start,
@@ -487,10 +493,7 @@ def request_legacy_lesson_at_start(
             at_facility=request.location_type == "facility",
         )
         if slot is None:
-            raise SchedulingConflict(details={
-                "requested_start": requested_start.isoformat(),
-                "requested_date": requested_date.isoformat(),
-            })
+            raise SchedulingConflict(details=conflict_details)
         record = _create_request_for_slot(
             invite, slot, location,
             client_name=request.client_name,

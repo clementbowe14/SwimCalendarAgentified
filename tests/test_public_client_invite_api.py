@@ -10,7 +10,8 @@ import pytest
 from app import availability_search, client_invites, db, tools
 from app.api import create_app
 from app.db import SOFIA_INVITE_TOKEN
-from app.models import AppointmentDB, LessonRequestDB
+from app.models import AppointmentDB, LessonRequestDB, ProviderWorkingHoursDB
+from app.routing import RoutingTimeout
 from tests.db_test_utils import reset_postgres_database
 from tests.public_contract_safety import (
     CLIENT_INVITE_SLOT_KEYS,
@@ -213,6 +214,33 @@ def test_public_creation_routes_persist_the_same_selection_and_replay(client, mo
             assert getattr(original, field) == getattr(modern, field)
         assert original.original_slot_offer_id is None
         assert modern.original_slot_offer_id == slot["id"]
+
+
+def test_closed_day_timestamp_request_returns_conflict_without_geocoding(client, monkeypatch):
+    earlier_offer = _create_slot_offer(client)["slots"][0]
+    weekday = datetime.fromisoformat(earlier_offer["start_iso"]).weekday()
+    invite = client_invites.resolve_invite(SOFIA_INVITE_TOKEN)
+    with db.SessionLocal.begin() as session:
+        hours = session.get(ProviderWorkingHoursDB, (invite.instructor_id, weekday))
+        hours.enabled, hours.start_time, hours.end_time = False, None, None
+        requests_before = session.query(LessonRequestDB).count()
+    geocode = Mock(side_effect=RoutingTimeout())
+    monkeypatch.setattr(tools.routing_provider, "geocode", geocode)
+
+    response = client.post(f"/api/public/invites/{SOFIA_INVITE_TOKEN}/requests", json={
+        "client_name": "Sofia Martinez", "client_address": earlier_offer["location_address"],
+        "requested_date": "2026-08-20", "slot_start": earlier_offer["start_iso"], "duration_mins": 45,
+    })
+
+    assert response.status_code == 409, response.text
+    assert response.json()["error"] == {
+        "code": "SCHEDULING_CONFLICT",
+        "message": "The requested time is unavailable.",
+        "details": {"requested_start": earlier_offer["start_iso"], "requested_date": "2026-08-20"},
+    }
+    geocode.assert_not_called()
+    with db.SessionLocal() as session:
+        assert session.query(LessonRequestDB).count() == requests_before
 
 
 def test_unknown_lesson_request_returns_stable_public_error(client):
