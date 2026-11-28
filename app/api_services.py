@@ -1530,14 +1530,13 @@ def request_alternatives_for_coach_lesson_request(
             lesson_request.instructor_id,
             operation="send_lesson_request_alternatives",
         )
-        _promote_alternative_offers(
+        now = _promote_alternative_offers(
             session,
             lesson_request,
             request,
             provider,
             policy,
         )
-        now = datetime.utcnow()
         lesson_request.status = "alternatives_sent"
         lesson_request.alternatives_sent_at = now
         lesson_request.validation_failure_code = None
@@ -1683,10 +1682,15 @@ def _resolve_confirm_offer(
             InviteSlotOfferDB.instructor_id == lesson_request.instructor_id,
             InviteSlotOfferDB.offer_kind == "alternative",
             (
-                (InviteSlotOfferDB.expires_at > datetime.utcnow())
+                (
+                    InviteSlotOfferDB.notified_at.is_not(None)
+                    & (lesson_request.status == "alternatives_sent")
+                    & (InviteSlotOfferDB.notified_at == lesson_request.alternatives_sent_at)
+                    & (InviteSlotOfferDB.expires_at > datetime.utcnow())
+                )
                 | (
                     (InviteSlotOfferDB.id == lesson_request.original_slot_offer_id)
-                    & (lesson_request.status == "pending")
+                    & (lesson_request.status in {"pending", "alternatives_sent"})
                 )
             ),
         )
@@ -1917,25 +1921,27 @@ def _promote_alternative_offers(
     request: CoachLessonRequestAlternativesRequest,
     provider: ProviderConfiguration,
     buffer_policy: BufferPolicy,
-) -> None:
+) -> datetime:
     offers = (
         session.query(InviteSlotOfferDB)
         .filter(
             InviteSlotOfferDB.id.in_(request.slot_ids),
+            InviteSlotOfferDB.invite_token == lesson_request.invite_token,
+            InviteSlotOfferDB.instructor_id == lesson_request.instructor_id,
             InviteSlotOfferDB.offer_kind == "search",
             InviteSlotOfferDB.lesson_request_id.is_(None),
             InviteSlotOfferDB.expires_at > datetime.utcnow(),
         )
         .all()
     )
-    if not offers or {offer.id for offer in offers} != set(request.slot_ids):
+    if len(offers) != len(request.slot_ids) or any(
+        not _offer_matches_request_context(offer, lesson_request) for offer in offers
+    ):
         raise AlternativeSlotContextMismatch()
     starts = {offer.slot_start for offer in offers}
     if len(starts) != len(offers) or lesson_request.slot_start in starts:
         raise AlternativeSlotContextMismatch()
     for offer in offers:
-        if not _offer_matches_request_context(offer, lesson_request):
-            raise AlternativeSlotContextMismatch()
         _validate_alternative_offer(offer, provider, buffer_policy)
     invite = require_active_lesson_request_invite(session, lesson_request, lock=True)
     now = datetime.utcnow()
@@ -1972,6 +1978,7 @@ def _promote_alternative_offers(
             notified_at=now,
             expires_at=expires_at,
         ))
+    return now
 
 
 def _validate_alternative_offer(

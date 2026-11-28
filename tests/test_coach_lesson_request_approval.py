@@ -7,11 +7,16 @@ from threading import Barrier
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 import pytest
+from sqlalchemy.orm import Session
 
-from app import client_invites, db, timezones
+from app import api_services, client_invites, db, timezones
 from app.api import create_app
 from app.api_errors import ApiException
-from app.api_schemas import CoachLessonRequestConfirmRequest, ClientInviteAlternativeSelectionRequest
+from app.api_schemas import (
+    ClientInviteAlternativeSelectionRequest,
+    CoachLessonRequestAlternativesRequest,
+    CoachLessonRequestConfirmRequest,
+)
 from app.api_services import confirm_coach_lesson_request
 from app.client_invites import select_client_lesson_request_alternative
 from app.auth import (
@@ -249,6 +254,59 @@ def test_publishing_a_new_batch_retires_previous_choices_atomically(authenticate
     assert _appointment_count_for_request(request_token) == 0
 
 
+@pytest.mark.parametrize("reader", ["client", "coach"])
+def test_status_read_never_combines_alternative_batches(authenticated_api_client, monkeypatch, reader):
+    request_token, _, original = _create_request_with_alternatives(
+        authenticated_api_client, alternative_count=2,
+    )
+    slot_ids = _create_search_offer_ids(authenticated_api_client)[1:3]
+    query = Session.query
+    replaced = False
+
+    def replace_batch_before_read(session, *entities, **kwargs):
+        nonlocal replaced
+        if entities == (InviteSlotOfferDB,) and not replaced:
+            replaced = True
+            api_services.request_alternatives_for_coach_lesson_request(
+                "inst_001", request_token, CoachLessonRequestAlternativesRequest(slot_ids=slot_ids),
+            )
+        return query(session, *entities, **kwargs)
+
+    def read_options():
+        if reader == "client":
+            result = authenticated_api_client.get(f"/api/public/lesson-requests/{request_token}")
+            assert result.status_code == 200, result.text
+            return result.json()["alternative_slots"]
+        return next(
+            row["alternative_slots"] for row in db.get_pending_lesson_requests_for_instructor("inst_001")
+            if row["request_token"] == request_token
+        )
+
+    monkeypatch.setattr(Session, "query", replace_batch_before_read)
+    assert [offer["id"] for offer in read_options()] == [offer["id"] for offer in original]
+    assert replaced
+    current = read_options()
+    assert len(current) == 2
+    assert {offer["id"] for offer in current}.isdisjoint(offer["id"] for offer in original)
+
+
+def test_invalid_batch_is_rejected_before_any_candidate_is_routed(authenticated_api_client, monkeypatch):
+    request_token, _, _ = _create_request_with_alternatives(authenticated_api_client, alternative_count=1)
+    candidates = _create_search_offer_ids(authenticated_api_client)[1:3]
+    with db.SessionLocal.begin() as session:
+        session.get(InviteSlotOfferDB, candidates[1]).invite_token = db.DEMO_INVITE_TOKEN
+
+    def reject_routing(*args, **kwargs):
+        pytest.fail("Every candidate must pass context checks before any candidate is routed.")
+
+    monkeypatch.setattr(api_services, "_validate_alternative_offer", reject_routing)
+    response = authenticated_api_client.post(
+        f"/api/coach/lesson-requests/{request_token}/alternatives", json={"slot_ids": candidates},
+    )
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "ALTERNATIVE_SLOT_CONTEXT_MISMATCH"
+
+
 def test_expired_choices_are_hidden_and_have_a_refresh_error(authenticated_api_client):
     api_client = authenticated_api_client
     request_token, _, alternatives = _create_request_with_alternatives(api_client, alternative_count=1)
@@ -261,6 +319,39 @@ def test_expired_choices_are_hidden_and_have_a_refresh_error(authenticated_api_c
     stale = api_client.post(f"{public_path}/select-alternative", json={"slot_id": alternatives[0]["id"]})
     assert stale.status_code == 409
     assert stale.json()["error"]["code"] == "ALTERNATIVE_SELECTION_CONFLICT"
+
+
+def test_legacy_batches_with_unknown_membership_are_hidden_until_republished(authenticated_api_client):
+    request_token, _, original = _create_request_with_alternatives(
+        authenticated_api_client, alternative_count=2,
+    )
+    with db.SessionLocal.begin() as session:
+        # Older sends recorded the request timestamp separately. They could
+        # also reuse old offer IDs, so exact last-batch membership is unknown.
+        request = session.query(LessonRequestDB).filter_by(request_token=request_token).one()
+        request.alternatives_sent_at += dt.timedelta(microseconds=1)
+
+    public_path = f"/api/public/lesson-requests/{request_token}"
+    status = authenticated_api_client.get(public_path).json()
+    assert status["status"] == "needs_new_times"
+    assert status["alternative_slots"] == []
+    coach_request = next(
+        row for row in db.get_pending_lesson_requests_for_instructor("inst_001")
+        if row["request_token"] == request_token
+    )
+    assert coach_request["alternative_slots"] == []
+    selection = authenticated_api_client.post(
+        f"{public_path}/select-alternative", json={"slot_id": original[0]["id"]},
+    )
+    assert selection.status_code == 409
+    assert selection.json()["error"]["code"] == "ALTERNATIVE_SELECTION_CONFLICT"
+
+    slot_ids = _create_search_offer_ids(authenticated_api_client)[1:3]
+    published = authenticated_api_client.post(
+        f"/api/coach/lesson-requests/{request_token}/alternatives", json={"slot_ids": slot_ids},
+    )
+    assert published.status_code == 200, published.text
+    assert len(authenticated_api_client.get(public_path).json()["alternative_slots"]) == 2
 
 
 def test_competing_client_selections_have_one_winner_and_replay_is_read_only(authenticated_api_client, monkeypatch):
@@ -300,6 +391,34 @@ def test_competing_client_selections_have_one_winner_and_replay_is_read_only(aut
     assert replay.json()["slot"]["id"] == winner
     assert replay.json()["alternative_slots"] == []
     assert _appointment_count_for_request(request_token) == 0
+    confirmation = authenticated_api_client.post(f"/api/coach/lesson-requests/{request_token}/confirm", json={})
+    assert confirmation.status_code == 200, confirmation.text
+    loser = next(offer["id"] for offer in alternatives if offer["id"] != winner)
+    competing = authenticated_api_client.post(
+        f"/api/public/lesson-requests/{request_token}/select-alternative", json={"slot_id": loser},
+    )
+    assert competing.status_code == 409
+    assert competing.json()["error"]["code"] == "ALTERNATIVE_SELECTION_CONFLICT"
+
+
+def test_replay_releases_request_lock_before_rendering_status(authenticated_api_client, monkeypatch):
+    request_token, _, alternatives = _create_request_with_alternatives(
+        authenticated_api_client, alternative_count=1,
+    )
+    selection = ClientInviteAlternativeSelectionRequest(slot_id=alternatives[0]["id"])
+    select_client_lesson_request_alternative(request_token, selection)
+    render_status = client_invites._lesson_request_response
+
+    def verify_request_is_unlocked(token):
+        # A retry must not occupy a connection while waiting for another
+        # connection to build the returned status.
+        with db.SessionLocal() as session:
+            request = session.query(LessonRequestDB).filter_by(request_token=token).with_for_update(nowait=True).one()
+            assert request.status == "pending"
+        return render_status(token)
+
+    monkeypatch.setattr(client_invites, "_lesson_request_response", verify_request_is_unlocked)
+    assert select_client_lesson_request_alternative(request_token, selection).slot.id == selection.slot_id
 
 
 def test_alternatives_are_request_bound_and_client_can_select_one(
@@ -511,6 +630,24 @@ def test_selected_expired_alternative_remains_confirmable_until_request_expiry(
     )
 
     assert confirmation.status_code == 200, confirmation.text
+    assert _appointment_times(request_token) == [
+        (_storage_time(selected["start_iso"]), _storage_time(selected["end_iso"]))
+    ]
+
+
+def test_a_saved_choice_can_still_be_confirmed_explicitly_after_republishing(authenticated_api_client):
+    client = authenticated_api_client
+    request_token, _, alternatives = _create_request_with_alternatives(client, alternative_count=1)
+    selected = alternatives[0]
+    response = client.post(
+        f"/api/public/lesson-requests/{request_token}/select-alternative", json={"slot_id": selected["id"]},
+    )
+    assert response.status_code == 200, response.text
+    candidates = _create_search_offer_ids(client)
+    sent = client.post(f"/api/coach/lesson-requests/{request_token}/alternatives", json={"slot_ids": [candidates[2]]})
+    assert sent.status_code == 200, sent.text
+    confirmed = client.post(f"/api/coach/lesson-requests/{request_token}/confirm", json={"slot_id": selected["id"]})
+    assert confirmed.status_code == 200, confirmed.text
     assert _appointment_times(request_token) == [
         (_storage_time(selected["start_iso"]), _storage_time(selected["end_iso"]))
     ]
