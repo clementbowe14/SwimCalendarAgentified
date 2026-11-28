@@ -1,14 +1,17 @@
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from functools import partial
 from typing import Any
+from unittest.mock import Mock
 
 from fastapi.testclient import TestClient
 import pytest
 
-from app import db
+from app import availability_search, client_invites, db, tools
 from app.api import create_app
 from app.db import SOFIA_INVITE_TOKEN
-from app.models import AppointmentDB, LessonRequestDB
+from app.models import AppointmentDB, LessonRequestDB, ProviderWorkingHoursDB
+from app.routing import RoutingTimeout
 from tests.db_test_utils import reset_postgres_database
 from tests.public_contract_safety import (
     CLIENT_INVITE_SLOT_KEYS,
@@ -163,6 +166,81 @@ def test_unknown_slot_offer_returns_stable_public_error(client):
 
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "SLOT_OFFER_NOT_FOUND"
+
+
+def test_public_creation_routes_persist_the_same_selection_and_replay(client, monkeypatch):
+    monkeypatch.setattr(client_invites, "search_one_time_availability", partial(
+        availability_search.search_one_time_availability, now=datetime(2026, 8, 20, 5, tzinfo=timezone.utc),
+    ))
+    day = "2026-08-20"
+    address = "450 North Blvd, Austin, TX"
+    canonical_path = f"/api/public/client-invites/{SOFIA_INVITE_TOKEN}"
+    legacy_path = f"/api/public/invites/{SOFIA_INVITE_TOKEN}/requests"
+    search = client.post(f"{canonical_path}/availability/search", json={
+        "client_name": "Sofia Martinez", "client_address": address,
+        "start_date": day, "end_date": day, "duration_mins": 45,
+    })
+    assert search.status_code == 200, search.text
+    slot = search.json()["slots"][0]
+    geocode = Mock(wraps=tools.routing_provider.geocode)
+    monkeypatch.setattr(tools.routing_provider, "geocode", geocode)
+    canonical_payload = {"slot_id": slot["id"], "idempotency_key": "public-canonical-selection"}
+    legacy_payload = {
+        "client_name": "Sofia Martinez", "client_address": address, "requested_date": day,
+        "slot_start": slot["start_iso"], "duration_mins": 45, "idempotency_key": "public-legacy-selection",
+    }
+
+    canonical = client.post(f"{canonical_path}/lesson-requests", json=canonical_payload)
+    legacy = client.post(legacy_path, json=legacy_payload)
+    assert canonical.status_code == 200, canonical.text
+    assert legacy.status_code == 200, legacy.text
+    legacy_token = legacy.json()["request_token"]
+    canonical_token = canonical.json()["id"]
+    assert legacy.json()["selected_slot"]["start_iso"] == canonical.json()["slot"]["start_iso"]
+    assert legacy.json()["selected_slot"]["end_iso"] == canonical.json()["slot"]["end_iso"]
+    assert client.post(f"{canonical_path}/lesson-requests", json=canonical_payload).json()["id"] == canonical_token
+    assert client.post(legacy_path, json=legacy_payload).json()["request_token"] == legacy_token
+    geocode.assert_called_once_with(address)
+
+    with db.SessionLocal() as session:
+        by_token = {
+            record.request_token: record
+            for record in session.query(LessonRequestDB).filter(
+                LessonRequestDB.request_token.in_([legacy_token, canonical_token])
+            )
+        }
+        original, modern = by_token[legacy_token], by_token[canonical_token]
+        for field in ("invite_token", "instructor_id", "client_address", "slot_start", "slot_end", "duration_mins"):
+            assert getattr(original, field) == getattr(modern, field)
+        assert original.original_slot_offer_id is None
+        assert modern.original_slot_offer_id == slot["id"]
+
+
+def test_closed_day_timestamp_request_returns_conflict_without_geocoding(client, monkeypatch):
+    earlier_offer = _create_slot_offer(client)["slots"][0]
+    weekday = datetime.fromisoformat(earlier_offer["start_iso"]).weekday()
+    invite = client_invites.resolve_invite(SOFIA_INVITE_TOKEN)
+    with db.SessionLocal.begin() as session:
+        hours = session.get(ProviderWorkingHoursDB, (invite.instructor_id, weekday))
+        hours.enabled, hours.start_time, hours.end_time = False, None, None
+        requests_before = session.query(LessonRequestDB).count()
+    geocode = Mock(side_effect=RoutingTimeout())
+    monkeypatch.setattr(tools.routing_provider, "geocode", geocode)
+
+    response = client.post(f"/api/public/invites/{SOFIA_INVITE_TOKEN}/requests", json={
+        "client_name": "Sofia Martinez", "client_address": earlier_offer["location_address"],
+        "requested_date": "2026-08-20", "slot_start": earlier_offer["start_iso"], "duration_mins": 45,
+    })
+
+    assert response.status_code == 409, response.text
+    assert response.json()["error"] == {
+        "code": "SCHEDULING_CONFLICT",
+        "message": "The requested time is unavailable.",
+        "details": {"requested_start": earlier_offer["start_iso"], "requested_date": "2026-08-20"},
+    }
+    geocode.assert_not_called()
+    with db.SessionLocal() as session:
+        assert session.query(LessonRequestDB).count() == requests_before
 
 
 def test_unknown_lesson_request_returns_stable_public_error(client):
