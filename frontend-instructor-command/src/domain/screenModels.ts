@@ -105,8 +105,8 @@ export function slotExplanation(slot: TimeSlotDTO, timeZone?: string): string {
     return day === slotDate ? time : `${day} at ${time}`;
   };
   const origin = evidence.from_shift_start ? "Shift starts at" : "Free from";
-  const ready = new Date(evidence.ready_at);
-  const readyRelation = ready.getUTCSeconds() || ready.getUTCMilliseconds() ? "just after" : "by";
+  const seconds = evidence.ready_at.match(/T\d{2}:\d{2}:(\d{2}(?:\.\d+)?)/)?.[1];
+  const readyRelation = seconds && Number(seconds) > 0 ? "just after" : "by";
   const details = [
     `${origin} ${timeLabel(evidence.free_at)}.`,
     `Travel and buffer clear ${readyRelation} ${timeLabel(evidence.ready_at)}.`,

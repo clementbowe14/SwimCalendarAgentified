@@ -91,7 +91,7 @@ test("Finder evidence distinguishes the two occurrences of a repeated hour", () 
     evidence: {
       free_at: "2026-11-01T06:47:00Z",
       from_shift_start: false,
-      ready_at: "2026-11-01T06:57:01Z",
+      ready_at: "2026-11-01T06:57:00.000100Z",
       search_start_at: null,
       rounded_start_at: "2026-11-01T07:00:00Z",
       gap_end_at: "2026-11-01T08:00:00Z",

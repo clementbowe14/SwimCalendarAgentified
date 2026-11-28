@@ -159,6 +159,28 @@ def test_provider_evidence_reports_the_used_transitions(provider, monkeypatch):
     assert route.call_count == 2
 
 
+def test_provider_evidence_reports_the_later_window_when_travel_rules_out_the_first(provider, monkeypatch):
+    _set_clock(monkeypatch, datetime.fromisoformat("2026-11-24T13:00:00+00:00"))
+    monkeypatch.setattr(tools.routing_provider, "geocode", Mock(return_value=(30.29, -97.75)))
+    route = Mock(return_value=RouteEstimate(1.25, 3, 180, "test"))
+    monkeypatch.setattr(tools.routing_provider, "estimate_route", route)
+    response = provider.post(PATH, json={
+        **REQUEST, "end_date": REQUEST["start_date"], "limit": 1,
+        "is_instructor_facility": False, "client_address": "20 Main Street",
+        "windows": [
+            {"days": ["tuesday"], "start_time": "08:00", "end_time": "08:30"},
+            {"days": ["tuesday"], "start_time": "10:30", "end_time": "11:00"},
+        ],
+    })
+    assert response.status_code == 200, response.text
+    [slot] = response.json()["available_slots"]
+    assert slot["start_iso"] == "2026-11-24T10:30:00-06:00"
+    assert slot["evidence"]["ready_at"] == "2026-11-24T14:03:00Z"
+    assert slot["evidence"]["search_start_at"] == "2026-11-24T16:30:00Z"
+    assert slot["evidence"]["rounded_start_at"] is None
+    assert route.call_count == 1
+
+
 def test_home_is_geocoded_once_across_multiple_days(provider, monkeypatch):
     coords = (30.255, -97.655)
     geocode = Mock(return_value=coords)

@@ -318,13 +318,19 @@ class SwimSchedulerConstraintEngine:
         rounded_ready_at = self.buffer_policy.ceil_datetime(ready_at, self.timezone_name, allow_repeated_hour=True)
         raw_start = max(gap_start, ready_at)
         current_candidate = self.buffer_policy.ceil_datetime(raw_start, self.timezone_name, allow_repeated_hour=True)
+        search_start_at = gap_start if gap_start > rounded_ready_at else None
+        was_filtered_out = False
         # A locationless blocker is still a temporal boundary. Location only
         # controls whether outbound travel to the next event must fit.
         while current_candidate + lesson_delta <= latest_gap_end:
             candidate_end = current_candidate + lesson_delta
             if slot_filter is not None and not slot_filter(current_candidate, candidate_end):
+                was_filtered_out = True
                 current_candidate += increment
                 continue
+            if was_filtered_out:
+                search_start_at = current_candidate
+                was_filtered_out = False
             outbound = None
             if next_coords is not None:
                 route_departure = outbound_departure_time or candidate_end
@@ -354,7 +360,7 @@ class SwimSchedulerConstraintEngine:
                         free_at=position.free_at,
                         from_shift_start=position.is_shift_start,
                         ready_at=ready_at,
-                        search_start_at=gap_start if gap_start > rounded_ready_at else None,
+                        search_start_at=search_start_at,
                         rounded_start_at=(
                             current_candidate if current_candidate == rounded_ready_at and current_candidate > ready_at else None
                         ),
