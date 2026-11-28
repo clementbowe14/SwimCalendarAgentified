@@ -2707,6 +2707,114 @@
         "title": "CoachLessonRequestActionResponse",
         "type": "object"
       },
+      "CoachLessonRequestAlternativeOption": {
+        "properties": {
+          "buffer_mins": {
+            "title": "Buffer Mins",
+            "type": "integer"
+          },
+          "distance_miles": {
+            "title": "Distance Miles",
+            "type": "number"
+          },
+          "end_time": {
+            "format": "date-time",
+            "title": "End Time",
+            "type": "string"
+          },
+          "evidence": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SlotFeasibilityEvidence"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "next_event_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Event Id"
+          },
+          "previous_event_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Event Id"
+          },
+          "start_time": {
+            "format": "date-time",
+            "title": "Start Time",
+            "type": "string"
+          },
+          "target_location": {
+            "$ref": "#/components/schemas/LocationResponse"
+          },
+          "travel_time_mins": {
+            "title": "Travel Time Mins",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "start_time",
+          "end_time",
+          "travel_time_mins",
+          "buffer_mins",
+          "distance_miles",
+          "target_location",
+          "evidence"
+        ],
+        "title": "CoachLessonRequestAlternativeOption",
+        "type": "object"
+      },
+      "CoachLessonRequestAlternativeOptionsResponse": {
+        "properties": {
+          "client_availability_known": {
+            "title": "Client Availability Known",
+            "type": "boolean"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "slots": {
+            "items": {
+              "$ref": "#/components/schemas/CoachLessonRequestAlternativeOption"
+            },
+            "title": "Slots",
+            "type": "array"
+          },
+          "timezone": {
+            "title": "Timezone",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "timezone",
+          "client_availability_known",
+          "slots"
+        ],
+        "title": "CoachLessonRequestAlternativeOptionsResponse",
+        "type": "object"
+      },
       "CoachLessonRequestAlternativesRequest": {
         "properties": {
           "message": {
@@ -6231,6 +6339,22 @@
             }
           },
           {
+            "in": "header",
+            "name": "X-Expected-Instructor-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Expected-Instructor-Id"
+            }
+          },
+          {
             "description": "Required anti-CSRF marker for provider mutations. The value must be `1`.",
             "example": "1",
             "in": "header",
@@ -6283,6 +6407,83 @@
           }
         ],
         "summary": "Request Lesson Alternatives",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/lesson-requests/{request_token}/alternatives/search": {
+      "post": {
+        "operationId": "find_lesson_request_alternatives_api_coach_lesson_requests__request_token__alternatives_search_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request_token",
+            "required": true,
+            "schema": {
+              "title": "Request Token",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Expected-Instructor-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Expected-Instructor-Id"
+            }
+          },
+          {
+            "description": "Required anti-CSRF marker for provider mutations. The value must be `1`.",
+            "example": "1",
+            "in": "header",
+            "name": "X-CSRF-Protection",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "enum": [
+                "1"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoachLessonRequestAlternativeOptionsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "CoachSessionCookie": []
+          }
+        ],
+        "summary": "Find Lesson Request Alternatives",
         "tags": [
           "coach"
         ]

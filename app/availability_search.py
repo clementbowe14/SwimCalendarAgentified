@@ -148,6 +148,7 @@ def search_one_time_availability(
     build_calendar_source: Callable[[Callable[[], Session]], CalendarBusySource] | None,
     now: datetime | None = None,
     compatibility_day: bool = False,
+    excluded_start: datetime | None = None,
 ) -> AvailabilityRange:
     routing = _BoundedRouting(tools.routing_provider)
     sessions = partial(_search_session, routing.deadline)
@@ -204,6 +205,7 @@ def search_one_time_availability(
             provider, criteria, location, days, busy_periods, routing, policy,
             earliest=None if compatibility_day else timezones.ensure_aware_utc(now or datetime.now(timezones.UTC)),
             limit=None if compatibility_day else criteria.limit,
+            excluded_start=excluded_start,
         )
 
     routing.check_deadline()
@@ -227,6 +229,7 @@ def _find_range_slots(
     *,
     earliest: datetime | None,
     limit: int | None,
+    excluded_start: datetime | None,
 ) -> list[TimeSlotDTO]:
     zone = timezones.get_zone(provider.timezone)
     slots: list[TimeSlotDTO] = []
@@ -249,8 +252,10 @@ def _find_range_slots(
             provider, day.date, day.working_window, location, [*day.events, *external_events],
             policy=policy, duration_mins=criteria.duration_mins,
             routing=routing,
-            slot_filter=lambda start, end: (earliest is None or start >= earliest) and _fits_client_windows(
-                start.astimezone(zone), end, day.client_windows
+            slot_filter=lambda start, end: (
+                start != excluded_start
+                and (earliest is None or start >= earliest)
+                and _fits_client_windows(start.astimezone(zone), end, day.client_windows)
             ),
             slot_limit=None if limit is None else limit - len(slots),
         ))
