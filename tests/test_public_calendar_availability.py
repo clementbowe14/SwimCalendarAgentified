@@ -14,7 +14,7 @@ from app.external_calendar import CalendarBusyInterval, CalendarBusySnapshot, Ex
 from app.google_calendar_busy_source_factory import GoogleCalendarBusySourceFactory
 from app.models import AppointmentDB, InstructorDB, InviteSlotOfferDB, InviteTokenDB, LessonRequestDB, ProviderAccountDB, ProviderWorkingHoursDB
 from app.public_tokens import _replay_lesson_request, require_active_invite
-from tests.public_contract_safety import PUBLIC_SCHEDULING_EVIDENCE_KEYS, flatten_keys
+from tests.public_contract_safety import CLIENT_INVITE_SLOT_KEYS, PUBLIC_SCHEDULING_EVIDENCE_KEYS, flatten_keys
 
 
 INVITE = db.SOFIA_INVITE_TOKEN
@@ -90,7 +90,7 @@ def test_range_search_defaults_to_provider_dates_and_persists_exact_later_day(ap
     assert result["duration_mins"] == 45
     slots = result["slots"]
     assert [slot["start_iso"] for slot in slots] == ["2026-12-01T14:00:00-06:00", "2026-12-03T14:00:00-06:00"]
-    assert all(set(slot) == {"id", "start_iso", "end_iso", "display", "location_address"} for slot in slots)
+    assert all(set(slot) == CLIENT_INVITE_SLOT_KEYS and slot["duration_mins"] == 45 for slot in slots)
     query.assert_called_once()
 
     later = slots[-1]

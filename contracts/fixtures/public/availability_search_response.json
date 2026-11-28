@@ -1,15 +1,15 @@
 {
-  "dialogue_response": "Here are the appointment times available to request.",
+  "duration_mins": 45,
+  "end_date": "2026-09-11",
   "slots": [
     {
       "display": "Sat, Aug 29 at 12:30 PM",
+      "duration_mins": 45,
       "end_iso": "2026-08-29T13:15:00-05:00",
       "id": "slot_contract_0829_1230",
       "location_address": "820 Lakeview Dr, Austin, TX",
-      "recurrence_available": true,
       "start_iso": "2026-08-29T12:30:00-05:00"
     }
   ],
-  "status": "PRESENTING",
-  "unavailable_windows": []
+  "start_date": "2026-08-29"
 }

@@ -39,6 +39,7 @@ export const schedulerSlots: AvailabilitySlot[] = [
     start_iso: "2026-08-29T12:30:00-05:00",
     end_iso: "2026-08-29T13:15:00-05:00",
     display: "Sat, Aug 29 at 12:30 PM",
+    duration_mins: 45,
     location_address: "820 Lakeview Dr, Austin, TX",
   },
   {
@@ -46,6 +47,7 @@ export const schedulerSlots: AvailabilitySlot[] = [
     start_iso: "2026-09-03T16:00:00-05:00",
     end_iso: "2026-09-03T16:45:00-05:00",
     display: "Thu, Sep 3 at 4:00 PM",
+    duration_mins: 45,
     location_address: "Riverside Studio",
   },
   {
@@ -53,6 +55,7 @@ export const schedulerSlots: AvailabilitySlot[] = [
     start_iso: "2026-09-05T11:15:00-05:00",
     end_iso: "2026-09-05T12:00:00-05:00",
     display: "Sat, Sep 5 at 11:15 AM",
+    duration_mins: 45,
     location_address: "820 Lakeview Dr, Austin, TX",
   },
 ];
@@ -67,7 +70,7 @@ export const slotResponse: AvailabilitySearchResponse = {
 export const createRequestedLesson = (slot: AvailabilitySlot): LessonRequest => ({
   id: "request_sofia_001",
   invite_token: inviteEnvelope.invite_token,
-  slot: { ...slot, recurrence_available: true, recurrence: "single", recurrence_count: 1 },
+  slot,
   status: "requested",
   requested_at_iso: "2026-08-27T13:30:00-05:00",
   alternative_slots: [],

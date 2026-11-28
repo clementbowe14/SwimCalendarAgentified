@@ -107,6 +107,14 @@ def build_contract_artifacts() -> dict[str, Any]:
             }
         ],
     }
+    public_slot = {
+        "id": "slot_contract_0829_1230",
+        "start_iso": "2026-08-29T12:30:00-05:00",
+        "end_iso": "2026-08-29T13:15:00-05:00",
+        "display": "Sat, Aug 29 at 12:30 PM",
+        "duration_mins": 45,
+        "location_address": "820 Lakeview Dr, Austin, TX",
+    }
     return {
         "openapi.json": create_app().openapi(),
         "fixtures/public/client_invite_envelope.json": {
@@ -137,32 +145,16 @@ def build_contract_artifacts() -> dict[str, Any]:
             "allowed_durations_mins": [30, 45, 60],
         },
         "fixtures/public/availability_search_response.json": {
-            "status": "PRESENTING",
-            "dialogue_response": "Here are the appointment times available to request.",
-            "slots": [
-                {
-                    "id": "slot_contract_0829_1230",
-                    "start_iso": "2026-08-29T12:30:00-05:00",
-                    "end_iso": "2026-08-29T13:15:00-05:00",
-                    "display": "Sat, Aug 29 at 12:30 PM",
-                    "location_address": "820 Lakeview Dr, Austin, TX",
-                    "recurrence_available": True,
-                }
-            ],
-            "unavailable_windows": [],
+            "start_date": "2026-08-29",
+            "end_date": "2026-09-11",
+            "duration_mins": 45,
+            "slots": [public_slot],
         },
         "fixtures/public/lesson_request_requested.json": {
             "notifications": [],
             "id": "req_contract_pending",
             "invite_token": "invite_sofia_0826",
-            "slot": {
-                "id": "slot_contract_0829_1230",
-                "start_iso": "2026-08-29T12:30:00-05:00",
-                "end_iso": "2026-08-29T13:15:00-05:00",
-                "display": "Sat, Aug 29 at 12:30 PM",
-                "location_address": "820 Lakeview Dr, Austin, TX",
-                "recurrence_available": True,
-            },
+            "slot": public_slot,
             "status": "requested",
             "requested_at_iso": "2026-08-28T16:30:00",
             "confirmation": None,
@@ -174,14 +166,7 @@ def build_contract_artifacts() -> dict[str, Any]:
             ],
             "id": "req_contract_confirmed",
             "invite_token": "invite_sofia_0826",
-            "slot": {
-                "id": "slot_contract_0829_1230",
-                "start_iso": "2026-08-29T12:30:00-05:00",
-                "end_iso": "2026-08-29T13:15:00-05:00",
-                "display": "Sat, Aug 29 at 12:30 PM",
-                "location_address": "820 Lakeview Dr, Austin, TX",
-                "recurrence_available": True,
-            },
+            "slot": public_slot,
             "status": "confirmed",
             "requested_at_iso": "2026-08-28T16:30:00",
             "confirmation": {
@@ -195,14 +180,14 @@ def build_contract_artifacts() -> dict[str, Any]:
             "notifications": [],
             "id": "req_contract_alternatives",
             "invite_token": "invite_sofia_0826",
-            "slot": {
-                "id": "slot_contract_0829_1230",
-                "start_iso": "2026-08-29T12:30:00-05:00",
-                "end_iso": "2026-08-29T13:15:00-05:00",
-                "display": "Sat, Aug 29 at 12:30 PM",
-                "location_address": "820 Lakeview Dr, Austin, TX",
-                "recurrence_available": True,
-            },
+            "slot": public_slot,
+            "alternative_slots": [{
+                **public_slot,
+                "id": "slot_contract_0903_1600",
+                "start_iso": "2026-09-03T16:00:00-05:00",
+                "end_iso": "2026-09-03T16:45:00-05:00",
+                "display": "Thu, Sep 3 at 4:00 PM",
+            }],
             "status": "needs_new_times",
             "requested_at_iso": "2026-08-28T16:30:00",
             "confirmation": None,

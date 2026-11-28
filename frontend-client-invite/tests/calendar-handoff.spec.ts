@@ -7,8 +7,6 @@ async function setup(page: Page, weekly = false) {
   const links = request.confirmation!.calendar_links;
   links.apple = links.ics = "/api/public/lesson-requests/request-token/calendar.ics";
   if (weekly) {
-    request.slot.recurrence = "weekly";
-    request.slot.recurrence_count = 2;
     links.google_events.push({ start_iso: "2026-09-05T17:30:00Z", end_iso: "2026-09-05T18:15:00Z", url: "https://calendar.google.com/calendar/render?action=TEMPLATE&dates=20260905T173000Z%2F20260905T181500Z" });
   }
   let failRefresh = false;

@@ -58,8 +58,8 @@ export function LessonRequestStatusScreen({
                 key={slot.id}
                 onClick={() => onSelectAlternative(slot.id)}
               >
-                <strong>{slot.display}</strong>
-                <span>Available to request</span>
+                <strong><time dateTime={slot.start_iso}>{slot.display}</time></strong>
+                <span>{slot.duration_mins ? `${slot.duration_mins} min · ` : ""}{slot.location_address}</span>
               </button>
             ))}
           </div>

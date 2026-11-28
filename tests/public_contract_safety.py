@@ -2,8 +2,11 @@ from typing import Any
 
 
 PUBLIC_INTERNAL_IDENTIFIER_KEYS = frozenset({"instructor_id", "client_id"})
+CLIENT_INVITE_SLOT_KEYS = frozenset({"id", "start_iso", "end_iso", "display", "duration_mins", "location_address"})
+PUBLIC_RECURRENCE_KEYS = frozenset({"recurrence", "recurrence_available", "recurrence_count"})
 PUBLIC_SCHEDULING_EVIDENCE_KEYS = frozenset(
     {
+        "evidence",
         "travel_time_mins",
         "buffer_mins",
         "distance_miles",
@@ -14,7 +17,7 @@ PUBLIC_SCHEDULING_EVIDENCE_KEYS = frozenset(
     }
 )
 PUBLIC_FORBIDDEN_KEYS = (
-    PUBLIC_INTERNAL_IDENTIFIER_KEYS | PUBLIC_SCHEDULING_EVIDENCE_KEYS
+    PUBLIC_INTERNAL_IDENTIFIER_KEYS | PUBLIC_SCHEDULING_EVIDENCE_KEYS | PUBLIC_RECURRENCE_KEYS
 )
 
 

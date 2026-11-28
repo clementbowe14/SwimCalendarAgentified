@@ -46,8 +46,7 @@ from app.api_schemas import (
     ClientInviteLessonRequestCreate,
     ClientInviteLessonRequestResponse,
     ClientInviteLocation,
-    ClientInviteOneTimeSlot,
-    ClientInviteSchedulerSlot,
+    ClientInviteSlot,
     ClientInviteUnavailableWindow,
 )
 from app.availability_search import search_one_time_availability
@@ -231,16 +230,10 @@ def search_client_invite_availability_range(
             duration_mins=request.duration_mins,
         )
         offers = []
-        response_slots = []
         for slot in result.slots:
             offer_request = persisted_request.model_copy(update={"requested_date": slot.start_time.date()})
             offer = _shape_slot(invite, offer_request, location, slot, result.timezone, one_time_range=True)
             offers.append((offer_request, slot, offer))
-            response_slots.append(ClientInviteOneTimeSlot(
-                id=offer.id, start_iso=offer.start_iso, end_iso=offer.end_iso,
-                display=offer.display,
-                location_address=offer.location_address,
-            ))
         if offers:
             _save_slot_offers(
                 invite, location, request.is_instructor_facility, offers, result.calendar_fence,
@@ -251,7 +244,7 @@ def search_client_invite_availability_range(
                 require_active_invite(session, invite.token, instructor_id=invite.instructor_id)
         return ClientInviteAvailabilityRangeResponse(
             start_date=result.start_date, end_date=result.end_date, duration_mins=request.duration_mins,
-            slots=response_slots,
+            slots=[offer for _, _, offer in offers],
         )
     except ExternalCalendarUnavailable:
         pass
@@ -669,19 +662,17 @@ def _shape_slot(
     timezone_name: str,
     *,
     one_time_range: bool = False,
-) -> ClientInviteSchedulerSlot:
+) -> ClientInviteSlot:
     local_start = timezones.aware_to_local(slot.start_time, timezone_name)
     local_end = timezones.aware_to_local(slot.end_time, timezone_name)
     slot_id = _slot_id(invite.token, request, slot.start_time, range_location=location if one_time_range else None)
-    return ClientInviteSchedulerSlot(
+    return ClientInviteSlot(
         id=slot_id,
         start_iso=local_start,
         end_iso=local_end,
         display=_display_slot(local_start, timezone_label=local_start.tzname() if one_time_range else None),
+        duration_mins=request.duration_mins,
         location_address=location.address,
-        recurrence_available=not one_time_range,
-        recurrence=request.recurrence,
-        recurrence_count=WEEKLY_OCCURRENCE_COUNT if request.recurrence == "weekly" else 1,
     )
 
 
@@ -689,7 +680,7 @@ def _save_slot_offers(
     invite: InviteContext,
     location: ClientInviteLocation,
     is_facility: bool,
-    offers: list[tuple[ClientInviteAvailabilityRequest, TimeSlotDTO, ClientInviteSchedulerSlot]],
+    offers: list[tuple[ClientInviteAvailabilityRequest, TimeSlotDTO, ClientInviteSlot]],
     fence: GoogleCalendarAvailabilityFence | None,
     *,
     session_factory: Callable[[], Session] | None = None,
@@ -719,7 +710,7 @@ def _upsert_slot_offer(
     request: ClientInviteAvailabilityRequest,
     location: ClientInviteLocation,
     slot: TimeSlotDTO,
-    shaped: ClientInviteSchedulerSlot,
+    shaped: ClientInviteSlot,
     is_facility: bool,
 ) -> None:
     existing = session.query(InviteSlotOfferDB).filter_by(id=shaped.id).first()
@@ -742,8 +733,8 @@ def _upsert_slot_offer(
     existing.buffer_mins = slot.buffer_mins
     existing.distance_miles = slot.distance_miles
     existing.recurrence = request.recurrence
-    existing.recurrence_count = shaped.recurrence_count
-    existing.recurrence_available = shaped.recurrence_available
+    existing.recurrence_count = WEEKLY_OCCURRENCE_COUNT if request.recurrence == "weekly" else 1
+    existing.recurrence_available = not is_range_slot_offer(shaped.id)
     existing.lesson_request_id = None
     existing.offer_kind = "search"
     existing.message = None
@@ -759,7 +750,7 @@ def _lesson_request_response(request_token: str) -> ClientInviteLessonRequestRes
     )
     local_start = timezones.storage_to_local(request.slot_start, timezone_name)
     local_end = timezones.storage_to_local(request.slot_end, timezone_name)
-    slot = ClientInviteSchedulerSlot(
+    slot = ClientInviteSlot(
         id=request.original_slot_offer_id or _slot_id_from_request(request),
         start_iso=local_start,
         end_iso=local_end,
@@ -767,10 +758,8 @@ def _lesson_request_response(request_token: str) -> ClientInviteLessonRequestRes
             local_start,
             timezone_label=None if uses_authoritative_timezone else "UTC",
         ),
+        duration_mins=request.duration_mins,
         location_address=request.client_address,
-        recurrence_available=True,
-        recurrence=request.recurrence,
-        recurrence_count=request.recurrence_count,
     )
     status = _public_request_status(request.status)
     if _is_expired(request):
@@ -860,7 +849,7 @@ def _slot_matches_windows(slot: TimeSlotDTO, windows) -> bool:
 
 def _unavailable_windows(
     request: ClientInviteAvailabilityRequest,
-    slots: list[ClientInviteSchedulerSlot],
+    slots: list[ClientInviteSlot],
 ) -> list[ClientInviteUnavailableWindow]:
     if slots:
         return []
@@ -971,14 +960,19 @@ def _public_request_status(status: str) -> str:
     return "requested"
 
 
-def _alternative_slot_responses(request: LessonRequestDB) -> list[ClientInviteSchedulerSlot]:
+def _alternative_slot_responses(request: LessonRequestDB) -> list[ClientInviteSlot]:
     if request.status != "alternatives_sent":
         return []
     session = db.SessionLocal()
     try:
         offers = (
             session.query(InviteSlotOfferDB)
-            .filter_by(lesson_request_id=request.id, offer_kind="alternative")
+            .filter_by(
+                lesson_request_id=request.id,
+                invite_token=request.invite_token,
+                instructor_id=request.instructor_id,
+                offer_kind="alternative",
+            )
             .order_by(InviteSlotOfferDB.slot_start.asc())
             .all()
         )
@@ -1002,18 +996,16 @@ def _offer_slot_response(
     timezone_name: str,
     *,
     timezone_label: Optional[str] = None,
-) -> ClientInviteSchedulerSlot:
+) -> ClientInviteSlot:
     local_start = timezones.storage_to_local(offer.slot_start, timezone_name)
     local_end = timezones.storage_to_local(offer.slot_end, timezone_name)
-    return ClientInviteSchedulerSlot(
+    return ClientInviteSlot(
         id=offer.id,
         start_iso=local_start,
         end_iso=local_end,
         display=_display_slot(local_start, timezone_label=timezone_label),
+        duration_mins=offer.duration_mins,
         location_address=offer.location_address,
-        recurrence_available=offer.recurrence_available,
-        recurrence=offer.recurrence,
-        recurrence_count=offer.recurrence_count,
     )
 
 

@@ -1127,11 +1127,14 @@ class ClientInviteAvailabilityRangeRequest(OneTimeAvailabilityRequest):
     client_name: str = Field(min_length=1, max_length=120)
 
 
-class ClientInviteOneTimeSlot(BaseModel):
+class ClientInviteSlot(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     id: str
     start_iso: datetime
     end_iso: datetime
     display: str
+    duration_mins: int
     location_address: str
 
 
@@ -1139,19 +1142,13 @@ class ClientInviteAvailabilityRangeResponse(BaseModel):
     start_date: date
     end_date: date
     duration_mins: int
-    slots: list[ClientInviteOneTimeSlot]
-
-
-class ClientInviteSchedulerSlot(ClientInviteOneTimeSlot):
-    recurrence_available: bool
-    recurrence: Literal["single", "weekly"] = "single"
-    recurrence_count: int = 1
+    slots: list[ClientInviteSlot]
 
 
 class ClientInviteAvailabilityResponse(BaseModel):
     status: Literal["PRESENTING", "FAILED"]
     dialogue_response: str
-    slots: list[ClientInviteSchedulerSlot]
+    slots: list[ClientInviteSlot]
     unavailable_windows: list[ClientInviteUnavailableWindow]
 
 
@@ -1172,10 +1169,10 @@ class ClientInviteLessonRequestResponse(BaseModel):
     notifications: list[NotificationStatus] = Field(default_factory=list)
     id: str
     invite_token: str
-    slot: ClientInviteSchedulerSlot
+    slot: ClientInviteSlot
     status: Literal["requested", "confirmed", "needs_new_times", "expired"]
     requested_at_iso: datetime
-    alternative_slots: list[ClientInviteSchedulerSlot] = Field(default_factory=list)
+    alternative_slots: list[ClientInviteSlot] = Field(default_factory=list)
     confirmation: Optional[ClientInviteLessonConfirmation] = None
 
 

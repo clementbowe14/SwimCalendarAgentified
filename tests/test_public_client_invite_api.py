@@ -10,8 +10,8 @@ from app.db import SOFIA_INVITE_TOKEN
 from app.models import AppointmentDB, LessonRequestDB
 from tests.db_test_utils import reset_postgres_database
 from tests.public_contract_safety import (
+    CLIENT_INVITE_SLOT_KEYS,
     PUBLIC_FORBIDDEN_KEYS,
-    PUBLIC_SCHEDULING_EVIDENCE_KEYS,
     flatten_keys,
 )
 
@@ -23,8 +23,10 @@ def test_client_invite_openapi_documents_fetch_adapter_contract():
         ("GET", "/api/public/client-invites/{token}"): "ClientInviteEnvelopeResponse",
         ("POST", "/api/public/client-invites/{token}/intake"): "ClientInviteEnvelopeResponse",
         ("POST", "/api/public/client-invites/{token}/slots"): "ClientInviteAvailabilityResponse",
+        ("POST", "/api/public/client-invites/{token}/availability/search"): "ClientInviteAvailabilityRangeResponse",
         ("POST", "/api/public/client-invites/{token}/lesson-requests"): "ClientInviteLessonRequestResponse",
         ("GET", "/api/public/lesson-requests/{request_token}"): "ClientInviteLessonRequestResponse",
+        ("POST", "/api/public/lesson-requests/{request_token}/select-alternative"): "ClientInviteLessonRequestResponse",
         ("GET", "/api/public/lesson-requests/{request_token}/calendar-links"): "ClientInviteCalendarLinks",
     }
 
@@ -100,6 +102,7 @@ def test_client_invite_slots_ignore_spoofed_internal_ids_and_return_slot_ids(cli
     assert payload["status"] == "PRESENTING"
     assert payload["slots"]
     assert payload["slots"][0]["id"].startswith("slot_")
+    assert set(payload["slots"][0]) == CLIENT_INVITE_SLOT_KEYS
     assert "inst_attacker" not in str(payload)
     assert "client_attacker" not in str(payload)
     assert PUBLIC_FORBIDDEN_KEYS.isdisjoint(flatten_keys(payload))
@@ -139,13 +142,16 @@ def test_client_invite_lesson_request_uses_server_issued_slot_offer(client):
     assert payload["slot"]["id"] == slot_id
     assert payload["slot"]["start_iso"].endswith("-05:00")
     assert payload["confirmation"] is None
-    assert PUBLIC_SCHEDULING_EVIDENCE_KEYS.isdisjoint(flatten_keys(payload))
+    assert set(payload["slot"]) == CLIENT_INVITE_SLOT_KEYS
+    assert payload["slot"]["duration_mins"] == 45
+    assert PUBLIC_FORBIDDEN_KEYS.isdisjoint(flatten_keys(payload))
 
     status_response = client.get(f"/api/public/lesson-requests/{payload['id']}")
     assert status_response.status_code == 200
     status_payload = status_response.json()
     assert status_payload["id"] == payload["id"]
-    assert PUBLIC_SCHEDULING_EVIDENCE_KEYS.isdisjoint(flatten_keys(status_payload))
+    assert status_payload["slot"] == payload["slot"]
+    assert PUBLIC_FORBIDDEN_KEYS.isdisjoint(flatten_keys(status_payload))
 
 
 def test_unknown_slot_offer_returns_stable_public_error(client):
