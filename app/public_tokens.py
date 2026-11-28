@@ -5,7 +5,8 @@ from uuid import uuid4
 
 from app import db, timezones
 from app.api_errors import (
-    CalendarAvailabilityUnavailable, InviteExpired, InviteNotFound, LessonRequestNotFound, SlotOfferNotFound,
+    CalendarAvailabilityUnavailable, InviteExpired, InviteNotFound, LessonRequestExpired,
+    LessonRequestNotFound, SlotOfferNotFound,
 )
 from app.config import demo_data_access_enabled_from_env
 from app.models import InstructorDB, InviteSlotOfferDB, InviteTokenDB, LessonRequestDB, ProviderAccountDB
@@ -100,7 +101,7 @@ def require_active_invite(
     if instructor_id is not None:
         query = query.filter_by(instructor_id=instructor_id)
     # Revocation updates non-key fields. Keep foreign-key checks on the invite unblocked.
-    invite = (query.with_for_update(key_share=True) if lock else query).first()
+    invite = (query.populate_existing().with_for_update(key_share=True) if lock else query).first()
     if invite is None or invite.revoked_at is not None or not demo_invite_is_enabled(invite):
         raise InviteNotFound()
     if invite.expires_at <= datetime.utcnow():
@@ -233,8 +234,9 @@ def _replay_lesson_request(existing: LessonRequestDB, requested: LessonRequestDB
     return _lesson_request_record(existing)
 
 
-def require_public_lesson_request(session, request_token: str) -> LessonRequestDB:
-    request = session.query(LessonRequestDB).filter_by(request_token=request_token).first()
+def require_public_lesson_request(session, request_token: str, *, lock: bool = False) -> LessonRequestDB:
+    query = session.query(LessonRequestDB).filter_by(request_token=request_token)
+    request = (query.with_for_update() if lock else query).first()
     if (
         request is None
         or request.invite is None
@@ -243,6 +245,26 @@ def require_public_lesson_request(session, request_token: str) -> LessonRequestD
     ):
         raise LessonRequestNotFound()
     return request
+
+
+def require_active_lesson_request_invite(session, request: LessonRequestDB, *, lock: bool = False) -> InviteTokenDB:
+    try:
+        return require_active_invite(session, request.invite_token, instructor_id=request.instructor_id, lock=lock)
+    except InviteNotFound:
+        raise LessonRequestNotFound() from None
+    except InviteExpired:
+        raise LessonRequestExpired() from None
+
+
+def retire_alternative_offers(session, request: LessonRequestDB, now: datetime) -> None:
+    session.query(InviteSlotOfferDB).filter_by(
+        lesson_request_id=request.id,
+        invite_token=request.invite_token,
+        instructor_id=request.instructor_id,
+        offer_kind="alternative",
+    ).filter(InviteSlotOfferDB.expires_at > now).update(
+        {InviteSlotOfferDB.expires_at: now}, synchronize_session=False,
+    )
 
 
 def resolve_lesson_request_by_idempotency_key(idempotency_key: Optional[str]) -> Optional[LessonRequestRecord]:

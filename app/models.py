@@ -829,6 +829,7 @@ class LessonRequestDB(Base):
     recurrence_count = Column(Integer, nullable=False, default=1)
     original_slot_offer_id = Column(String, ForeignKey("invite_slot_offers.id"), nullable=True)
     confirmed_slot_offer_id = Column(String, ForeignKey("invite_slot_offers.id"), nullable=True)
+    alternative_selected_by_client = Column(Boolean, nullable=False, default=False, server_default=text("false"))
     expires_at = Column(DateTime, nullable=False, default=lambda: datetime.utcnow() + timedelta(hours=24))
     confirmed_at = Column(DateTime, nullable=True)
     declined_at = Column(DateTime, nullable=True)

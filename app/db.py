@@ -893,7 +893,12 @@ def _client_profile_record(client: ClientDB) -> dict:
 
 
 def get_pending_lesson_requests_for_instructor(instructor_id: str) -> List[dict]:
-    session = SessionLocal()
+    with SessionLocal() as session:
+        session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+        return _read_pending_lesson_requests(session, instructor_id)
+
+
+def _read_pending_lesson_requests(session, instructor_id: str) -> List[dict]:
     now = datetime.datetime.utcnow()
     query = session.query(LessonRequestDB).join(
         InviteTokenDB,
@@ -910,7 +915,7 @@ def get_pending_lesson_requests_for_instructor(instructor_id: str) -> List[dict]
         .order_by(LessonRequestDB.created_at.asc())
         .all()
     )
-    result = [
+    return [
         {
             "id": request.id,
             "request_token": request.request_token,
@@ -953,15 +958,24 @@ def get_pending_lesson_requests_for_instructor(instructor_id: str) -> List[dict]
                     "location_type": offer.location_type,
                 }
                 for offer in session.query(InviteSlotOfferDB)
-                .filter_by(lesson_request_id=request.id, offer_kind="alternative")
+                .filter_by(
+                    lesson_request_id=request.id, invite_token=request.invite_token,
+                    instructor_id=request.instructor_id, offer_kind="alternative",
+                )
+                .filter(
+                    (
+                        (InviteSlotOfferDB.expires_at > now)
+                        & InviteSlotOfferDB.notified_at.is_not(None)
+                        & (InviteSlotOfferDB.notified_at == request.alternatives_sent_at)
+                    ) if request.status == "alternatives_sent"
+                    else InviteSlotOfferDB.id == request.original_slot_offer_id
+                )
                 .order_by(InviteSlotOfferDB.slot_start.asc())
                 .all()
             ],
         }
         for request in requests
     ]
-    session.close()
-    return result
 
 def get_scheduler_settings(instructor_id: str) -> Optional[dict]:
     session = SessionLocal()

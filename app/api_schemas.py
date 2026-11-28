@@ -1000,8 +1000,15 @@ class CoachLessonRequestConfirmRequest(BaseModel):
 
 
 class CoachLessonRequestAlternativesRequest(BaseModel):
-    slot_ids: list[str] = Field(default_factory=list)
+    slot_ids: list[Annotated[str, Field(min_length=1, max_length=160)]] = Field(min_length=1, max_length=5)
     message: Optional[str] = Field(default=None, max_length=500)
+
+    @field_validator("slot_ids")
+    @classmethod
+    def validate_distinct_options(cls, slot_ids: list[str]) -> list[str]:
+        if len(slot_ids) != len(set(slot_ids)):
+            raise ValueError("Choose distinct appointment times.")
+        return slot_ids
 
 
 class PublicInviteResponse(BaseModel):

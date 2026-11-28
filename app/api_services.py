@@ -121,7 +121,7 @@ from app.provider_settings import (
     save_provider_configuration,
     service_location_matches,
 )
-from app.public_tokens import is_range_slot_offer
+from app.public_tokens import is_range_slot_offer, require_active_lesson_request_invite, retire_alternative_offers
 from app.routing import (
     GeocodeFailed,
     RouteEstimateFailed,
@@ -1507,43 +1507,41 @@ def _prepare_confirmation_calendar(
 def request_alternatives_for_coach_lesson_request(
     instructor_id: str,
     request_token: str,
-    request: Optional[CoachLessonRequestAlternativesRequest] = None,
+    request: CoachLessonRequestAlternativesRequest,
 ) -> CoachLessonRequestActionResponse:
-    body = request or CoachLessonRequestAlternativesRequest()
     session = db.SessionLocal()
     try:
-        lesson_request = _query_coach_lesson_request(session, instructor_id, request_token).with_for_update().first()
+        lesson_request = _query_coach_lesson_request(session, instructor_id, request_token).with_for_update(
+            of=LessonRequestDB,
+        ).first()
         if lesson_request is None:
             raise LessonRequestNotFound()
         if _is_request_expired(lesson_request):
             raise LessonRequestExpired()
-        if lesson_request.status == "confirmed" or _appointments_for_request(
+        if lesson_request.status not in {"pending", "alternatives_sent"} or _appointments_for_request(
             session,
             instructor_id,
             lesson_request.id,
         ):
-            raise InvalidSchedulingRequest("Confirmed lesson requests cannot be marked for new times.")
+            raise InvalidSchedulingRequest("Only pending requests can be offered new times.")
+        require_active_lesson_request_invite(session, lesson_request)
         provider = _require_coach_provider_setup(lesson_request.instructor_id)
         policy = load_buffer_policy(
             lesson_request.instructor_id,
             operation="send_lesson_request_alternatives",
         )
-        promoted = _promote_alternative_offers(
+        now = _promote_alternative_offers(
             session,
             lesson_request,
-            body,
+            request,
             provider,
             policy,
         )
-        now = datetime.utcnow()
         lesson_request.status = "alternatives_sent"
         lesson_request.alternatives_sent_at = now
         lesson_request.validation_failure_code = None
         lesson_request.validation_failure_details = None
         lesson_request.validation_failed_at = None
-        lesson_request.client_notification_status = "queued"
-        lesson_request.client_notification_message = body.message or "Please choose a new lesson time."
-        lesson_request.client_notified_at = now if promoted or body.message else None
         lesson_request.updated_at = now
         session.commit()
     finally:
@@ -1562,7 +1560,9 @@ def decline_coach_lesson_request(
 ) -> CoachLessonRequestActionResponse:
     session = db.SessionLocal()
     try:
-        lesson_request = _query_coach_lesson_request(session, instructor_id, request_token).with_for_update().first()
+        lesson_request = _query_coach_lesson_request(session, instructor_id, request_token).with_for_update(
+            of=LessonRequestDB,
+        ).first()
         if lesson_request is None:
             raise LessonRequestNotFound()
         if _is_request_expired(lesson_request):
@@ -1604,7 +1604,7 @@ def _load_request_for_confirmation(
     session, instructor_id: str, request_token: str, *, lock: bool = False
 ) -> LessonRequestDB:
     query = _query_coach_lesson_request(session, instructor_id, request_token)
-    lesson_request = (query.with_for_update() if lock else query).first()
+    lesson_request = (query.with_for_update(of=LessonRequestDB) if lock else query).first()
     if lesson_request is None:
         raise LessonRequestNotFound()
     if _is_request_expired(lesson_request):
@@ -1682,8 +1682,16 @@ def _resolve_confirm_offer(
             InviteSlotOfferDB.instructor_id == lesson_request.instructor_id,
             InviteSlotOfferDB.offer_kind == "alternative",
             (
-                (InviteSlotOfferDB.expires_at > datetime.utcnow())
-                | (InviteSlotOfferDB.id == lesson_request.original_slot_offer_id)
+                (
+                    InviteSlotOfferDB.notified_at.is_not(None)
+                    & (lesson_request.status == "alternatives_sent")
+                    & (InviteSlotOfferDB.notified_at == lesson_request.alternatives_sent_at)
+                    & (InviteSlotOfferDB.expires_at > datetime.utcnow())
+                )
+                | (
+                    (InviteSlotOfferDB.id == lesson_request.original_slot_offer_id)
+                    & (lesson_request.status in {"pending", "alternatives_sent"})
+                )
             ),
         )
         .first()
@@ -1742,6 +1750,8 @@ def _request_occurrences(
 
 
 def _apply_offer_to_request(lesson_request: LessonRequestDB, offer: InviteSlotOfferDB) -> None:
+    if lesson_request.original_slot_offer_id != offer.id:
+        lesson_request.alternative_selected_by_client = False
     lesson_request.slot_start = offer.slot_start
     lesson_request.slot_end = offer.slot_end
     lesson_request.requested_date = offer.requested_date
@@ -1913,42 +1923,39 @@ def _promote_alternative_offers(
     request: CoachLessonRequestAlternativesRequest,
     provider: ProviderConfiguration,
     buffer_policy: BufferPolicy,
-) -> list[InviteSlotOfferDB]:
-    if not request.slot_ids:
-        return []
+) -> datetime:
     offers = (
         session.query(InviteSlotOfferDB)
         .filter(
             InviteSlotOfferDB.id.in_(request.slot_ids),
+            InviteSlotOfferDB.invite_token == lesson_request.invite_token,
+            InviteSlotOfferDB.instructor_id == lesson_request.instructor_id,
             InviteSlotOfferDB.offer_kind == "search",
             InviteSlotOfferDB.lesson_request_id.is_(None),
             InviteSlotOfferDB.expires_at > datetime.utcnow(),
         )
         .all()
     )
-    if {offer.id for offer in offers} != set(request.slot_ids):
+    if len(offers) != len(request.slot_ids) or any(
+        not _offer_matches_request_context(offer, lesson_request) for offer in offers
+    ):
+        raise AlternativeSlotContextMismatch()
+    starts = {offer.slot_start for offer in offers}
+    if len(starts) != len(offers) or lesson_request.slot_start in starts:
         raise AlternativeSlotContextMismatch()
     for offer in offers:
-        if not _offer_matches_request_context(offer, lesson_request):
-            raise AlternativeSlotContextMismatch()
         _validate_alternative_offer(offer, provider, buffer_policy)
-    promoted: list[InviteSlotOfferDB] = []
+    invite = require_active_lesson_request_invite(session, lesson_request, lock=True)
     now = datetime.utcnow()
+    expires_at = min(invite.expires_at, lesson_request.expires_at)
+    if expires_at <= now:
+        raise LessonRequestExpired()
+    if any(offer.expires_at <= now for offer in offers):
+        raise AlternativeSlotContextMismatch()
+    retire_alternative_offers(session, lesson_request, now)
     for offer in offers:
-        existing = (
-            session.query(InviteSlotOfferDB)
-            .filter_by(
-                id=_alternative_offer_id(lesson_request.id, offer.id),
-                lesson_request_id=lesson_request.id,
-                offer_kind="alternative",
-            )
-            .first()
-        )
-        if existing is not None:
-            promoted.append(existing)
-            continue
-        alternative = InviteSlotOfferDB(
-            id=_alternative_offer_id(lesson_request.id, offer.id),
+        session.add(InviteSlotOfferDB(
+            id=f"alt_{uuid.uuid4().hex}",
             invite_token=offer.invite_token,
             instructor_id=offer.instructor_id,
             client_name=offer.client_name,
@@ -1971,11 +1978,9 @@ def _promote_alternative_offers(
             offer_kind="alternative",
             message=request.message,
             notified_at=now,
-            expires_at=offer.expires_at,
-        )
-        session.add(alternative)
-        promoted.append(alternative)
-    return promoted
+            expires_at=expires_at,
+        ))
+    return now
 
 
 def _validate_alternative_offer(
@@ -1997,16 +2002,16 @@ def _validate_alternative_offer(
             "The recurring lesson time is no longer available. Find current times and try again."
         )
 
-    base_local = timezones.storage_to_local(offer.slot_start, provider.timezone).replace(
-        tzinfo=None
-    )
+    base_local = timezones.storage_to_local(offer.slot_start, provider.timezone)
     if base_local.date() != offer.requested_date:
         raise SchedulingConflict(
             "The provider timezone changed. Find current times and try again."
         )
     count = offer.recurrence_count if offer.recurrence == "weekly" else 1
     for index in range(count):
-        local_label = base_local + timedelta(days=7 * index)
+        local_label = base_local
+        if offer.recurrence == "weekly":
+            local_label = base_local.replace(tzinfo=None) + timedelta(days=7 * index)
         try:
             requested_start = timezones.validate_local_datetime(
                 local_label,
@@ -2046,11 +2051,6 @@ def _offer_matches_request_context(offer: InviteSlotOfferDB, lesson_request: Les
         and offer.recurrence_count == lesson_request.recurrence_count
         and offer.requested_date == lesson_request.requested_date
     )
-
-
-def _alternative_offer_id(request_id: str, source_slot_id: str) -> str:
-    raw = f"{request_id}:{source_slot_id}".encode("utf-8")
-    return f"alt_{hashlib.sha256(raw).hexdigest()[:16]}"
 
 
 def _load_coach_lesson_request(

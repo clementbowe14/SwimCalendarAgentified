@@ -255,6 +255,15 @@ class AlternativeSlotContextMismatch(ApiException):
         )
 
 
+class AlternativeSelectionConflict(ApiException):
+    def __init__(self):
+        super().__init__(
+            "ALTERNATIVE_SELECTION_CONFLICT",
+            "The available times changed. Refresh your request to see the latest times.",
+            status_code=409,
+        )
+
+
 class InvalidSchedulingRequest(ApiException):
     def __init__(
         self,
