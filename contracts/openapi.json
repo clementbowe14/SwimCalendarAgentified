@@ -1298,7 +1298,7 @@
         "properties": {
           "available_slots": {
             "items": {
-              "$ref": "#/components/schemas/TimeSlotResponse"
+              "$ref": "#/components/schemas/CoachAvailabilitySlotResponse"
             },
             "title": "Available Slots",
             "type": "array"
@@ -1351,6 +1351,57 @@
           "empty_reason"
         ],
         "title": "CoachAvailabilityRangeResponse",
+        "type": "object"
+      },
+      "CoachAvailabilitySlotResponse": {
+        "properties": {
+          "buffer_mins": {
+            "title": "Buffer Mins",
+            "type": "integer"
+          },
+          "display": {
+            "title": "Display",
+            "type": "string"
+          },
+          "distance_miles": {
+            "title": "Distance Miles",
+            "type": "number"
+          },
+          "end_iso": {
+            "format": "date-time",
+            "title": "End Iso",
+            "type": "string"
+          },
+          "evidence": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SlotFeasibilityEvidence"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "start_iso": {
+            "format": "date-time",
+            "title": "Start Iso",
+            "type": "string"
+          },
+          "travel_time_mins": {
+            "title": "Travel Time Mins",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "start_iso",
+          "end_iso",
+          "display",
+          "travel_time_mins",
+          "buffer_mins",
+          "distance_miles",
+          "evidence"
+        ],
+        "title": "CoachAvailabilitySlotResponse",
         "type": "object"
       },
       "CoachAvailabilityWindow": {
@@ -4306,6 +4357,84 @@
           "configured"
         ],
         "title": "RoutingReadinessResponse",
+        "type": "object"
+      },
+      "SlotFeasibilityEvidence": {
+        "properties": {
+          "free_at": {
+            "format": "date-time",
+            "title": "Free At",
+            "type": "string"
+          },
+          "from_shift_start": {
+            "title": "From Shift Start",
+            "type": "boolean"
+          },
+          "gap_end_at": {
+            "format": "date-time",
+            "title": "Gap End At",
+            "type": "string"
+          },
+          "outbound": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SlotOutboundEvidence"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ready_at": {
+            "format": "date-time",
+            "title": "Ready At",
+            "type": "string"
+          },
+          "rounded_ready_at": {
+            "format": "date-time",
+            "title": "Rounded Ready At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "free_at",
+          "from_shift_start",
+          "ready_at",
+          "rounded_ready_at",
+          "gap_end_at",
+          "outbound"
+        ],
+        "title": "SlotFeasibilityEvidence",
+        "type": "object"
+      },
+      "SlotOutboundEvidence": {
+        "properties": {
+          "buffer_mins": {
+            "title": "Buffer Mins",
+            "type": "integer"
+          },
+          "deadline_at": {
+            "format": "date-time",
+            "title": "Deadline At",
+            "type": "string"
+          },
+          "departure_at": {
+            "format": "date-time",
+            "title": "Departure At",
+            "type": "string"
+          },
+          "travel_mins": {
+            "title": "Travel Mins",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "departure_at",
+          "deadline_at",
+          "travel_mins",
+          "buffer_mins"
+        ],
+        "title": "SlotOutboundEvidence",
         "type": "object"
       },
       "TimeSlotResponse": {

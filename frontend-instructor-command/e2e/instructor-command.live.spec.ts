@@ -149,7 +149,14 @@ test.describe("instructor command real-backend integration", () => {
       available_slots: expect.any(Array),
     });
     expect(results.available_slots.length).toBeGreaterThan(0);
+    expect(results.available_slots[0].evidence).toMatchObject({
+      free_at: expect.any(String),
+      ready_at: expect.any(String),
+      rounded_ready_at: expect.any(String),
+      gap_end_at: expect.any(String),
+    });
     await expect(page.getByRole("heading", { name: `${results.available_slots.length} safe options` })).toBeVisible();
+    await expect(page.locator(".slot-card").first()).toContainText("Travel and buffer clear by");
 
     const blockedDate = shiftIsoDate(request.start_date, 10);
     const coachRequest = page.context().request;

@@ -937,6 +937,7 @@ type CoachAvailabilityResponse = {
     travel_time_mins: number;
     buffer_mins: number;
     distance_miles: number;
+    evidence?: TimeSlotDTO["evidence"];
   }>;
 };
 
@@ -1415,6 +1416,7 @@ function mapAvailabilitySlot(
     travel_time_mins: slot.travel_time_mins,
     buffer_mins: slot.buffer_mins,
     distance_miles: slot.distance_miles,
+    ...(slot.evidence === undefined ? {} : { evidence: slot.evidence }),
     target_location: location,
   };
 }

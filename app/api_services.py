@@ -45,6 +45,7 @@ from app.api_schemas import (
     BookLessonResponse,
     CoachAvailabilityRangeRequest,
     CoachAvailabilityRangeResponse,
+    CoachAvailabilitySlotResponse,
     CoachBookLessonRequest,
     CoachBlockerScheduleItemResponse,
     CoachBlockerMutation,
@@ -1029,7 +1030,10 @@ def search_coach_availability_range(
             duration_mins=request.duration_mins,
             timezone=result.timezone,
             location=LocationResponse(**result.location.model_dump()),
-            available_slots=[_slot_response(slot) for slot in result.slots],
+            available_slots=[
+                CoachAvailabilitySlotResponse(**_slot_response(slot).model_dump(), evidence=slot.evidence)
+                for slot in result.slots
+            ],
             empty_reason=result.empty_reason,
         )
     except ExternalCalendarUnavailable:

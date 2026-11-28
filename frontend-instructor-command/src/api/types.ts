@@ -54,6 +54,20 @@ export type LocationInfo = {
   is_instructor_facility: boolean;
 };
 
+export type SlotFeasibilityEvidence = {
+  free_at: string;
+  from_shift_start: boolean;
+  ready_at: string;
+  rounded_ready_at: string;
+  gap_end_at: string;
+  outbound: {
+    departure_at: string;
+    deadline_at: string;
+    travel_mins: number;
+    buffer_mins: number;
+  } | null;
+};
+
 export type TimeSlotDTO = {
   id: Id;
   start_time: string;
@@ -61,6 +75,7 @@ export type TimeSlotDTO = {
   travel_time_mins: number;
   buffer_mins: number;
   distance_miles: number;
+  evidence?: SlotFeasibilityEvidence | null;
   target_location: LocationInfo;
   previous_event_id?: Id | null;
   next_event_id?: Id | null;

@@ -8,6 +8,7 @@ from typing import Annotated, Literal, Optional
 from pydantic import AwareDatetime, BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 from app import timezones
+from app.models import SlotFeasibilityEvidence
 
 
 class HealthResponse(BaseModel):
@@ -932,13 +933,17 @@ class CoachAvailabilityRangeRequest(OneTimeAvailabilityRequest):
     end_date: date = Field()
 
 
+class CoachAvailabilitySlotResponse(TimeSlotResponse):
+    evidence: SlotFeasibilityEvidence | None
+
+
 class CoachAvailabilityRangeResponse(BaseModel):
     start_date: date
     end_date: date
     duration_mins: int
     timezone: str
     location: LocationResponse
-    available_slots: list[TimeSlotResponse]
+    available_slots: list[CoachAvailabilitySlotResponse]
     empty_reason: AvailabilityEmptyReason | None
 
 

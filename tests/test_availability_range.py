@@ -17,7 +17,7 @@ from app.external_calendar import MAX_BUSY_QUERY_WINDOW, CalendarBusyInterval, C
 from app.google_calendar_busy_source_factory import GoogleCalendarBusySourceFactory
 from app.models import AppointmentDB, InstructorDB, ProviderAccountDB, ProviderWorkingHoursDB
 from app.routing_providers import MapboxRoutingProvider
-from app.routing import RoutingTimeout
+from app.routing import RouteEstimate, RoutingTimeout
 from app.scheduler_settings import InvalidSchedulerPolicy
 
 
@@ -120,6 +120,42 @@ def test_bounded_search_filters_whole_slots_and_applies_internal_and_google_busy
         window_end=datetime.fromisoformat("2026-11-27T23:00:00+00:00"),
     )
     geocode.assert_not_called()
+
+
+def test_provider_evidence_reports_the_used_transitions(provider, monkeypatch):
+    previous = _block("previous", "2026-11-24T09:00:00-06:00", "2026-11-24T10:00:00-06:00", located=True)
+    previous.lat = 30.29
+    blocker = _block("personal", "2026-11-24T11:15:00-06:00", "2026-11-24T11:45:00-06:00")
+    following = _block("following", "2026-11-24T12:00:00-06:00", "2026-11-24T13:00:00-06:00", located=True)
+    following.lat = 30.31
+    with db.SessionLocal.begin() as session:
+        session.add_all([previous, blocker, following])
+    route = Mock(side_effect=[RouteEstimate(1.25, 3, 180, "test"), RouteEstimate(2.0, 5, 300, "test")])
+    monkeypatch.setattr(tools.routing_provider, "estimate_route", route)
+
+    response = provider.post(PATH, json={
+        **REQUEST, "end_date": REQUEST["start_date"],
+        "windows": [{"days": ["tuesday"], "start_time": "10:30", "end_time": "11:00"}],
+    })
+
+    assert response.status_code == 200, response.text
+    [slot] = response.json()["available_slots"]
+    assert slot["start_iso"] == "2026-11-24T10:30:00-06:00"
+    assert (slot["travel_time_mins"], slot["buffer_mins"], slot["distance_miles"]) == (3, 10, 1.25)
+    assert slot["evidence"] == {
+        "free_at": "2026-11-24T16:00:00Z",
+        "from_shift_start": False,
+        "ready_at": "2026-11-24T16:13:00Z",
+        "rounded_ready_at": "2026-11-24T16:15:00Z",
+        "gap_end_at": "2026-11-24T17:15:00Z",
+        "outbound": {
+            "departure_at": "2026-11-24T17:45:00Z",
+            "deadline_at": "2026-11-24T18:00:00Z",
+            "travel_mins": 5,
+            "buffer_mins": 10,
+        },
+    }
+    assert route.call_count == 2
 
 
 def test_home_is_geocoded_once_across_multiple_days(provider, monkeypatch):

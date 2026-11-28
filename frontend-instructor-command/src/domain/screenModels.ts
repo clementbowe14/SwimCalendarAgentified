@@ -11,7 +11,7 @@ import type {
   ScheduleItem,
   TimeSlotDTO,
 } from "../api/types.js";
-import { formatShortDate, formatTimeRange, minutesBetween } from "../lib/format.js";
+import { formatShortDate, formatTime, formatTimeRange, minutesBetween } from "../lib/format.js";
 import { PROVIDER_WEEKDAYS } from "./providerSettings.js";
 
 export type AgendaRow = {
@@ -94,8 +94,34 @@ export function slotSafetyFacts(slot: TimeSlotDTO): string {
   return `Travel ${slot.travel_time_mins} min | Buffer ${slot.buffer_mins} min | ${location}`;
 }
 
-export function slotExplanation(_slot: TimeSlotDTO): string {
-  return "Starts on a 15-minute boundary after travel and required buffer time.";
+export function slotExplanation(slot: TimeSlotDTO, timeZone?: string): string {
+  const evidence = slot.evidence;
+  if (!evidence) return "Starts on a 15-minute boundary after travel and required buffer time.";
+
+  const slotDate = formatShortDate(slot.start_time, timeZone);
+  const timeLabel = (iso: string) => {
+    const day = formatShortDate(iso, timeZone);
+    const time = formatTime(iso, timeZone, true);
+    return day === slotDate ? time : `${day} at ${time}`;
+  };
+  const origin = evidence.from_shift_start ? "Shift starts at" : "Free from";
+  const details = [
+    `${origin} ${timeLabel(evidence.free_at)}.`,
+    `Travel and buffer clear by ${timeLabel(evidence.ready_at)}.`,
+  ];
+  if (evidence.rounded_ready_at !== evidence.ready_at) {
+    details.push(`Rounded to ${timeLabel(evidence.rounded_ready_at)}.`);
+  }
+  const outbound = evidence.outbound;
+  if (outbound?.deadline_at !== evidence.gap_end_at) {
+    details.push(`This gap ends at ${timeLabel(evidence.gap_end_at)}.`);
+  }
+  if (outbound) {
+    details.push(
+      `Leave at ${timeLabel(outbound.departure_at)} to allow ${outbound.travel_mins} min for travel and ${outbound.buffer_mins} min for buffer before ${timeLabel(outbound.deadline_at)}.`,
+    );
+  }
+  return details.join(" ");
 }
 
 export function summarizeRequests(requests: LessonRequest[]): RequestSummary {
