@@ -1,6 +1,8 @@
 import datetime
 import math
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Callable, Dict, Optional, Protocol, Tuple
@@ -18,6 +20,16 @@ SUPPORTED_TRAFFIC_MODES = {"none", "typical", "live"}
 route_cache_session_factory: ContextVar[Callable[[], Session] | None] = ContextVar(
     "route_cache_session_factory", default=None,
 )
+_database_route_cache_writes: ContextVar[bool] = ContextVar("database_route_cache_writes", default=True)
+
+
+@contextmanager
+def read_only_database_route_cache() -> Iterator[None]:
+    token = _database_route_cache_writes.set(False)
+    try:
+        yield
+    finally:
+        _database_route_cache_writes.reset(token)
 
 
 @dataclass(frozen=True)
@@ -92,6 +104,8 @@ class DatabaseRouteEstimateCache:
         destination_coords: Tuple[float, float],
         expires_at: datetime.datetime,
     ) -> RouteEstimate:
+        if not _database_route_cache_writes.get():
+            return estimate
         expires_at = timezones.to_utc_storage(expires_at)
         session = (route_cache_session_factory.get() or db.SessionLocal)()
         try:

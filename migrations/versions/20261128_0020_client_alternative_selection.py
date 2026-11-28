@@ -30,4 +30,12 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    op.execute("LOCK TABLE lesson_requests IN ACCESS EXCLUSIVE MODE NOWAIT")
+    if op.get_bind().execute(sa.text("""
+        SELECT EXISTS (
+            SELECT 1 FROM lesson_requests
+            WHERE status = 'confirmed' AND alternative_selected_by_client
+        )
+    """)).scalar_one():
+        raise RuntimeError("Cannot downgrade after confirming a client-selected alternative.")
     op.drop_column("lesson_requests", "alternative_selected_by_client")

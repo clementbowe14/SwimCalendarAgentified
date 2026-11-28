@@ -4,12 +4,14 @@ from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 from threading import Barrier
 
+from alembic import command
+from alembic.config import Config
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 import pytest
 from sqlalchemy.orm import Session
 
-from app import api_services, client_invites, db, timezones
+from app import api_services, client_invites, db, timezones, tools
 from app.api import create_app
 from app.api_errors import ApiException
 from app.api_schemas import (
@@ -32,7 +34,10 @@ from app.models import (
     InviteSlotOfferDB,
     LessonRequestDB,
     NotificationEventDB,
+    RouteEstimateDB,
 )
+from app.routing_cache import CachingRoutingProvider, DatabaseRouteEstimateCache
+from tests.db_test_utils import TEST_DATABASE_URL
 from tests.public_contract_safety import CLIENT_INVITE_SLOT_KEYS
 
 
@@ -427,6 +432,42 @@ def test_replay_releases_request_lock_before_rendering_status(authenticated_api_
 
     monkeypatch.setattr(client_invites, "_lesson_request_response", verify_request_is_unlocked)
     assert select_client_lesson_request_alternative(request_token, selection).slot.id == selection.slot_id
+
+
+def test_selection_verification_does_not_write_to_the_database_route_cache(authenticated_api_client, monkeypatch):
+    request_token, _, alternatives = _create_request_with_alternatives(
+        authenticated_api_client, alternative_count=1,
+    )
+    with db.SessionLocal() as session:
+        routes_before = session.query(RouteEstimateDB.id).count()
+    monkeypatch.setattr(
+        tools, "routing_provider", CachingRoutingProvider(tools.routing_provider, DatabaseRouteEstimateCache()),
+    )
+
+    response = authenticated_api_client.post(
+        f"/api/public/lesson-requests/{request_token}/select-alternative", json={"slot_id": alternatives[0]["id"]},
+    )
+    assert response.status_code == 200, response.text
+    with db.SessionLocal() as session:
+        assert session.query(RouteEstimateDB.id).count() == routes_before
+
+
+def test_downgrade_preserves_confirmed_client_selection_replay(authenticated_api_client, monkeypatch):
+    client = authenticated_api_client
+    request_token, _, alternatives = _create_request_with_alternatives(client, alternative_count=1)
+    public_path = f"/api/public/lesson-requests/{request_token}/select-alternative"
+    selection = {"slot_id": alternatives[0]["id"]}
+    assert client.post(public_path, json=selection).status_code == 200
+    assert client.post(f"/api/coach/lesson-requests/{request_token}/confirm", json={}).status_code == 200
+
+    monkeypatch.setenv("SWIM_DATABASE_URL", TEST_DATABASE_URL)
+    with pytest.raises(RuntimeError, match="confirming a client-selected alternative"):
+        command.downgrade(Config("alembic.ini"), "20261114_0019")
+
+    replay = client.post(public_path, json=selection)
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["status"] == "confirmed"
+    assert replay.json()["slot"]["id"] == selection["slot_id"]
 
 
 def test_alternatives_are_request_bound_and_client_can_select_one(

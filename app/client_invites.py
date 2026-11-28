@@ -97,6 +97,7 @@ from app.routing import (
 )
 from app.engine import BufferPolicy
 from app.scheduler_settings import load_buffer_policy
+from app.routing_cache import read_only_database_route_cache
 
 
 SLOT_OFFER_TTL_MINUTES = 30
@@ -615,7 +616,8 @@ def _select_lesson_request_alternative(request_token: str, slot_id: str) -> None
         provider = _require_public_provider_setup(lesson_request.instructor_id)
         _validate_current_facility_offer(offer, provider)
         policy = load_buffer_policy(lesson_request.instructor_id, operation="client_invite_alternative_selection")
-        location = _validate_offer_occurrences(offer, policy, provider)
+        with read_only_database_route_cache():
+            location = _validate_offer_occurrences(offer, policy, provider)
     except ApiException:
         # Another attempt may have selected and even booked this time during verification.
         if _read_alternative_selection(request_token, slot_id) is None:
