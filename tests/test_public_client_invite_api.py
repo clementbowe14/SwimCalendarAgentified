@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 from typing import Any
 
 from fastapi.testclient import TestClient
@@ -169,6 +170,33 @@ def test_unknown_lesson_request_returns_stable_public_error(client):
 
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "LESSON_REQUEST_NOT_FOUND"
+
+
+@pytest.mark.parametrize(
+    ("stored_status", "expired", "canonical_status", "legacy_status"),
+    [
+        ("pending", False, "requested", "pending"),
+        ("alternatives_sent", False, "needs_new_times", "needs_new_times"),
+        ("declined", False, "needs_new_times", "needs_new_times"),
+        ("alternatives_sent", True, "expired", "expired"),
+        ("confirmed", True, "confirmed", "confirmed"),
+    ],
+)
+def test_request_status_routes_share_lifecycle(client, stored_status, expired, canonical_status, legacy_status):
+    token = "req_sofia_pending_0820"
+    with db.SessionLocal.begin() as session:
+        request = session.query(LessonRequestDB).filter_by(request_token=token).one()
+        request.status = stored_status
+        request.expires_at = datetime.utcnow() + timedelta(days=-1 if expired else 1)
+
+    canonical = client.get(f"/api/public/lesson-requests/{token}")
+    legacy = client.get(f"/api/public/requests/{token}")
+    assert canonical.status_code == legacy.status_code == 200
+    assert canonical.json()["status"] == canonical_status
+    assert legacy.json()["status"] == legacy_status
+    assert legacy.json()["request_token"] == canonical.json()["id"] == token
+    assert legacy.json()["notifications"] == canonical.json()["notifications"]
+    assert PUBLIC_FORBIDDEN_KEYS.isdisjoint(flatten_keys(legacy.json()))
 
 
 def test_calendar_links_are_unavailable_until_request_is_confirmed(client):

@@ -267,7 +267,7 @@ invite_sofia_0826
 Example public invite request:
 
 ```bash
-curl http://127.0.0.1:8000/api/public/invites/demo-invite-token
+curl http://127.0.0.1:8000/api/public/client-invites/demo-invite-token
 ```
 
 Without the explicit demo-data flag, these tokens are not created or served. Requesting a known demo
@@ -283,8 +283,8 @@ VITE_CLIENT_INVITE_API_URL=http://127.0.0.1:8000/api/public
 
 For deliberate local fixture work, start it with `VITE_USE_MOCK_API=true` and no API URL. Missing
 configuration fails instead of silently selecting fixtures, and production builds reject mock mode.
-Only explicit mock mode defaults to the seeded `invite_sofia_0826` token. The backend exposes the matching fetch adapter
-routes under `/api/public/client-invites/{token}` and `/api/public/lesson-requests/{request_token}`.
+Only explicit mock mode defaults to the seeded `invite_sofia_0826` token. The backend exposes the canonical client workflow
+under `/api/public/client-invites/{token}` and `/api/public/lesson-requests/{request_token}`.
 Public routes are scoped by invite/request tokens and do not require clients to submit raw instructor
 or client IDs.
 
@@ -297,17 +297,17 @@ or client IDs.
 - `POST /api/coach/bookings`
 - `POST /api/coach/lesson-requests/{request_token}/confirm` (canonical confirmation; accepts an optional `slot_id`)
 - `POST /api/coach/lesson-requests/{request_token}/approve` (deprecated, bodyless compatibility alias only)
-- `GET /api/public/invites/{token}`
-- `POST /api/public/invites/{token}/availability`
-- `POST /api/public/invites/{token}/requests`
-- `GET /api/public/requests/{request_token}`
 - `GET /api/public/client-invites/{token}`
 - `POST /api/public/client-invites/{token}/intake`
-- `POST /api/public/client-invites/{token}/slots`
+- `POST /api/public/client-invites/{token}/availability/search`
 - `POST /api/public/client-invites/{token}/lesson-requests`
 - `GET /api/public/lesson-requests/{request_token}`
+- `POST /api/public/lesson-requests/{request_token}/select-alternative`
 - `GET /api/public/lesson-requests/{request_token}/calendar-links`
 - `GET /api/public/calendar/{request_token}.ics`
+
+OpenAPI lists the deprecated `/api/public/invites`, `/api/public/requests`, and single-day
+`/api/public/client-invites/{token}/slots` compatibility routes.
 
 Errors use a stable JSON shape:
 

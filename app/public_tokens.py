@@ -233,20 +233,16 @@ def _replay_lesson_request(existing: LessonRequestDB, requested: LessonRequestDB
     return _lesson_request_record(existing)
 
 
-def resolve_lesson_request(request_token: str) -> LessonRequestRecord:
-    session = db.SessionLocal()
-    try:
-        request = session.query(LessonRequestDB).filter_by(request_token=request_token).first()
-        if (
-            not request
-            or request.invite is None
-            or not demo_invite_is_enabled(request.invite)
-            or request.invite.revoked_at is not None
-        ):
-            raise LessonRequestNotFound()
-        return _lesson_request_record(request)
-    finally:
-        session.close()
+def require_public_lesson_request(session, request_token: str) -> LessonRequestDB:
+    request = session.query(LessonRequestDB).filter_by(request_token=request_token).first()
+    if (
+        request is None
+        or request.invite is None
+        or not demo_invite_is_enabled(request.invite)
+        or request.invite.revoked_at is not None
+    ):
+        raise LessonRequestNotFound()
+    return request
 
 
 def resolve_lesson_request_by_idempotency_key(idempotency_key: Optional[str]) -> Optional[LessonRequestRecord]:

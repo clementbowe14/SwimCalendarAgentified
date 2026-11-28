@@ -289,6 +289,26 @@ def test_openapi_contract_includes_public_and_coach_routes():
     assert "requestBody" not in logout_alias
 
 
+def test_openapi_marks_public_compatibility_routes_deprecated():
+    paths = _load_json(CONTRACT_ROOT / "openapi.json")["paths"]
+    for path, method in (
+        ("/invites/{token}", "get"),
+        ("/invites/{token}/availability", "post"),
+        ("/invites/{token}/requests", "post"),
+        ("/requests/{request_token}", "get"),
+        ("/client-invites/{token}/slots", "post"),
+    ):
+        assert paths[f"/api/public{path}"][method]["deprecated"] is True
+
+    for path, method in (
+        ("/client-invites/{token}", "get"),
+        ("/client-invites/{token}/availability/search", "post"),
+        ("/client-invites/{token}/lesson-requests", "post"),
+        ("/lesson-requests/{request_token}", "get"),
+    ):
+        assert not paths[f"/api/public{path}"][method].get("deprecated")
+
+
 def test_openapi_uses_cookie_security_only_for_provider_routes():
     openapi = _load_json(CONTRACT_ROOT / "openapi.json")
     schemes = openapi["components"]["securitySchemes"]

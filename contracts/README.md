@@ -9,7 +9,8 @@ request response identifies the selected slot separately from the choices.
 
 ## Client Invite Public API
 
-The `frontend-client-invite` fetch adapter uses `VITE_CLIENT_INVITE_API_URL` as its base URL. For
+The `frontend-client-invite` fetch adapter uses the canonical routes below and
+`VITE_CLIENT_INVITE_API_URL` as its base URL. For
 local development, set it to `http://127.0.0.1:8000/api/public`. When the backend is deliberately
 started with `SWIM_ENABLE_DEMO_DATA=true`, the seeded invite token is `invite_sofia_0826`.
 
@@ -24,6 +25,7 @@ started with `SWIM_ENABLE_DEMO_DATA=true`, the seeded invite token is `invite_so
 | `getCalendarLinks` | `GET /lesson-requests/{request_token}/calendar-links` | none | `ClientInviteCalendarLinks` |
 
 Calendar clients can download `GET /calendar/{request_token}.ics` after the request is confirmed.
+OpenAPI marks `/invites`, `/requests`, and `/client-invites/{token}/slots` as deprecated.
 The compatibility `/client-invites/{token}/slots` endpoint handles one-time searches. A weekly
 search receives `UNSUPPORTED_RECURRENCE` with a prompt to choose one-time.
 Public errors use the shared `{ "error": { "code", "message", "details" } }` envelope and should not

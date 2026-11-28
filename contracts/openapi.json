@@ -7150,6 +7150,8 @@
     },
     "/api/public/client-invites/{token}/slots": {
       "post": {
+        "deprecated": true,
+        "description": "Use POST /api/public/client-invites/{token}/availability/search to find appointment times.",
         "operationId": "find_client_invite_slots_api_public_client_invites__token__slots_post",
         "parameters": [
           {
@@ -7212,6 +7214,8 @@
     },
     "/api/public/invites/{token}": {
       "get": {
+        "deprecated": true,
+        "description": "Use GET /api/public/client-invites/{token} for the invite envelope.",
         "operationId": "read_invite_api_public_invites__token__get",
         "parameters": [
           {
@@ -7254,6 +7258,8 @@
     },
     "/api/public/invites/{token}/availability": {
       "post": {
+        "deprecated": true,
+        "description": "Use POST /api/public/client-invites/{token}/availability/search to find appointment times.",
         "operationId": "find_invite_availability_api_public_invites__token__availability_post",
         "parameters": [
           {
@@ -7306,6 +7312,8 @@
     },
     "/api/public/invites/{token}/requests": {
       "post": {
+        "deprecated": true,
+        "description": "Use POST /api/public/client-invites/{token}/lesson-requests with an offered slot ID.",
         "operationId": "create_invite_lesson_request_api_public_invites__token__requests_post",
         "parameters": [
           {
@@ -7494,6 +7502,8 @@
     },
     "/api/public/requests/{request_token}": {
       "get": {
+        "deprecated": true,
+        "description": "Use GET /api/public/lesson-requests/{request_token} for the current request state.",
         "operationId": "read_request_status_api_public_requests__request_token__get",
         "parameters": [
           {

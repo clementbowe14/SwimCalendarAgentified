@@ -29,7 +29,6 @@ from app.api_schemas import (
 )
 from app.api_services import (
     create_public_lesson_request,
-    get_public_request_status,
     public_invite_response,
     search_public_availability,
 )
@@ -38,6 +37,7 @@ from app.client_invites import (
     get_client_calendar_links,
     get_client_invite_envelope,
     get_client_lesson_request_status,
+    get_legacy_request_status,
     request_client_invite_lesson_slot,
     search_client_invite_availability_range,
     search_client_invite_slots,
@@ -58,12 +58,22 @@ from app.public_tokens import (
 router = APIRouter(prefix="/api/public", tags=["public"])
 
 
-@router.get("/invites/{token}", response_model=PublicInviteResponse)
+@router.get(
+    "/invites/{token}",
+    response_model=PublicInviteResponse,
+    deprecated=True,
+    description="Use GET /api/public/client-invites/{token} for the invite envelope.",
+)
 def read_invite(token: str) -> PublicInviteResponse:
     return public_invite_response(resolve_invite(token))
 
 
-@router.post("/invites/{token}/availability", response_model=PublicAvailabilitySearchResponse)
+@router.post(
+    "/invites/{token}/availability",
+    response_model=PublicAvailabilitySearchResponse,
+    deprecated=True,
+    description="Use POST /api/public/client-invites/{token}/availability/search to find appointment times.",
+)
 def find_invite_availability(
     token: str,
     request: PublicAvailabilitySearchRequest,
@@ -83,7 +93,12 @@ def find_invite_availability(
         del http_request
 
 
-@router.post("/invites/{token}/requests", response_model=PublicLessonRequestResponse)
+@router.post(
+    "/invites/{token}/requests",
+    response_model=PublicLessonRequestResponse,
+    deprecated=True,
+    description="Use POST /api/public/client-invites/{token}/lesson-requests with an offered slot ID.",
+)
 def create_invite_lesson_request(
     token: str,
     request: PublicLessonRequestCreate,
@@ -91,9 +106,14 @@ def create_invite_lesson_request(
     return create_public_lesson_request(resolve_invite(token), request)
 
 
-@router.get("/requests/{request_token}", response_model=PublicRequestStatusResponse)
+@router.get(
+    "/requests/{request_token}",
+    response_model=PublicRequestStatusResponse,
+    deprecated=True,
+    description="Use GET /api/public/lesson-requests/{request_token} for the current request state.",
+)
 def read_request_status(request_token: str) -> PublicRequestStatusResponse:
-    return get_public_request_status(request_token)
+    return get_legacy_request_status(request_token)
 
 
 @router.get("/client-invites/{token}", response_model=ClientInviteEnvelopeResponse)
@@ -109,6 +129,8 @@ def submit_client_intake(token: str, intake: ClientInviteIntake) -> ClientInvite
 @router.post(
     "/client-invites/{token}/slots",
     response_model=ClientInviteAvailabilityResponse,
+    deprecated=True,
+    description="Use POST /api/public/client-invites/{token}/availability/search to find appointment times.",
     responses={400: {"model": ErrorResponse, "description": "This search supports one-time appointments."}},
 )
 def find_client_invite_slots(
