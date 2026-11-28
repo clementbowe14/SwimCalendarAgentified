@@ -1,9 +1,11 @@
+import asyncio
 import datetime
 import hashlib
 import json
 from collections.abc import Callable
 from typing import Optional
 
+from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
@@ -30,14 +32,16 @@ from app.api_errors import (
 from app.external_calendar import CalendarBusySource, ExternalCalendarUnavailable
 from app.google_calendar_availability_fence import (
     GoogleCalendarAvailabilityFence,
-    claim_google_calendar_availability_fence,
     lock_current_google_calendar_availability_fence,
 )
+from app.google_calendar_busy_source_factory import _classify_direct_control_exception, _raise_control_exception
 from app.api_schemas import (
+    PROVIDER_WEEKDAYS,
     ClientInviteAvailabilityRequest,
     ClientInviteAvailabilityResponse,
     ClientInviteAvailabilityRangeRequest,
     ClientInviteAvailabilityRangeResponse,
+    ClientInviteAvailabilityWindow,
     ClientInviteCalendarLinks,
     ClientInviteEnvelopeResponse,
     ClientInviteIntake,
@@ -48,9 +52,12 @@ from app.api_schemas import (
     ClientInviteLocation,
     ClientInviteSlot,
     ClientInviteUnavailableWindow,
+    PublicAvailabilitySearchRequest,
+    PublicAvailabilitySearchResponse,
     PublicRequestStatusResponse,
+    PublicTimeSlotResponse,
 )
-from app.availability_search import search_one_time_availability
+from app.availability_search import AvailabilityRange, search_one_time_availability
 from app.models import AppointmentDB, InviteIntakeDB, InviteSlotOfferDB, LessonRequestDB, LocationInfo, TimeSlotDTO
 from app.provider_settings import (
     ProviderConfiguration,
@@ -85,8 +92,10 @@ from app.scheduler_settings import load_buffer_policy
 
 SLOT_OFFER_TTL_MINUTES = 30
 WEEKLY_OCCURRENCE_COUNT = 4
-DAY_KEYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+WEEKDAY_ABBREVIATIONS = {day[:3]: day for day in PROVIDER_WEEKDAYS}
 HOME_POOL_ADDRESS_PROMPT = "Enter home pool address"
+_CalendarSourceBuilder = Callable[[Callable[[], Session]], CalendarBusySource]
+_CONTROL_EXCEPTIONS = (asyncio.CancelledError, KeyboardInterrupt, SystemExit, GeneratorExit)
 
 
 def get_client_invite_envelope(invite_token: str) -> ClientInviteEnvelopeResponse:
@@ -132,122 +141,205 @@ def search_client_invite_slots(
     invite: InviteContext,
     request: ClientInviteAvailabilityRequest,
     *,
-    calendar_busy_source: CalendarBusySource | None = None,
+    build_calendar_source: _CalendarSourceBuilder | None,
 ) -> ClientInviteAvailabilityResponse:
-    is_facility = request.location.is_instructor_facility or request.location.address.lower() == "facility"
-    location = _resolve_location(invite.instructor_id, request.location, is_facility)
-    target_location = LocationInfo(**location.model_dump())
-    timezone_name = _instructor_timezone(invite.instructor_id)
-    buffer_policy = (
-        load_buffer_policy(invite.instructor_id, operation="availability")
-        if request.recurrence == "weekly"
-        else None
-    )
-
-    def slots_on(day: datetime.date) -> list[TimeSlotDTO]:
-        with db.SessionLocal() as session:
-            require_active_invite(session, invite.token, instructor_id=invite.instructor_id)
-        return _find_slots(
-            instructor_id=invite.instructor_id,
-            requested_date=day,
-            client_address=location.address,
-            is_instructor_facility=is_facility,
-            duration_mins=request.duration_mins,
-            buffer_policy=buffer_policy,
-            calendar_busy_source=calendar_busy_source,
-            target_location=target_location,
-        )
-
     try:
-        fence = None
-        if calendar_busy_source is not None:
-            fence = claim_google_calendar_availability_fence(db.SessionLocal, instructor_id=invite.instructor_id)
-        slots = slots_on(request.requested_date)
-        filtered_slots = [slot for slot in slots if _slot_matches_windows(slot, request.windows)]
-        if request.recurrence == "weekly" and filtered_slots:
-            for week in range(WEEKLY_OCCURRENCE_COUNT):
-                offset = datetime.timedelta(weeks=week)
-                week_slots = slots if week == 0 else slots_on(request.requested_date + offset)
-                available_intervals = {
-                    (timezones.to_utc_storage(slot.start_time), timezones.to_utc_storage(slot.end_time))
-                    for slot in week_slots
-                }
-                filtered_slots = [
-                    slot for slot in filtered_slots
-                    if _weekly_interval_available(slot, offset, timezone_name, available_intervals)
-                ]
-                if not filtered_slots:
-                    break
-        return _present_slot_offers(invite, request, location, is_facility, filtered_slots, timezone_name, fence)
-    except ExternalCalendarUnavailable:
-        pass
-    raise CalendarAvailabilityUnavailable() from None
-
-
-def _present_slot_offers(
-    invite: InviteContext,
-    request: ClientInviteAvailabilityRequest,
-    location: ClientInviteLocation,
-    is_facility: bool,
-    slots: list[TimeSlotDTO],
-    timezone_name: str,
-    fence: GoogleCalendarAvailabilityFence | None,
-) -> ClientInviteAvailabilityResponse:
-    response_slots = [
-        _shape_slot(invite, request, location, slot, timezone_name)
-        for slot in slots
-    ]
-    _save_slot_offers(
-        invite, location, is_facility,
-        [(request, slot, shaped) for slot, shaped in zip(slots, response_slots)], fence,
-    )
+        address = request.location.address
+        windows = _normalize_compatibility_windows(request.windows)
+        criteria = _single_day_search_request(
+            request.client_name, request.requested_date, request.duration_mins, address,
+            is_facility=request.location.is_instructor_facility or address.casefold() == "facility",
+            windows=windows,
+        )
+        if request.windows and not windows:
+            _require_public_provider_setup(invite.instructor_id)
+            _recheck_search_scope(invite, db.SessionLocal, unprovisioned=build_calendar_source is None)
+            slots = []
+        else:
+            _, slots = _search_invite_availability(
+                invite, criteria, build_calendar_source=build_calendar_source, single_day_request=request,
+            )
+    finally:
+        try:
+            build_calendar_source = None
+        except BaseException:
+            build_calendar_source = None
+            raise
     return ClientInviteAvailabilityResponse(
         status="PRESENTING",
         dialogue_response="Here are the appointment times available to request.",
-        slots=response_slots,
-        unavailable_windows=_unavailable_windows(request, response_slots),
+        slots=slots,
+        unavailable_windows=_unavailable_windows(request, slots),
     )
+
+
+def search_legacy_public_availability(
+    invite: InviteContext,
+    request: PublicAvailabilitySearchRequest,
+    *,
+    build_calendar_source: _CalendarSourceBuilder | None,
+) -> PublicAvailabilitySearchResponse:
+    is_facility = request.location_type == "facility"
+    try:
+        criteria = _single_day_search_request(
+            request.client_name, request.requested_date, request.duration_mins, request.client_address,
+            is_facility=is_facility,
+            windows=[],
+        )
+        result, _ = _search_invite_availability(
+            invite, criteria, build_calendar_source=build_calendar_source, issue_offers=False,
+        )
+    finally:
+        try:
+            build_calendar_source = None
+        except BaseException:
+            build_calendar_source = None
+            raise
+    return PublicAvailabilitySearchResponse(
+        status="PRESENTING",
+        requested_date=result.start_date,
+        duration_mins=request.duration_mins,
+        location_label=result.location.address if is_facility else "Client pool",
+        available_slots=[legacy_slot_response(slot.start_time, slot.end_time) for slot in result.slots],
+    )
+
+
+def _normalize_compatibility_windows(windows: list[ClientInviteAvailabilityWindow]) -> list[dict]:
+    normalized = []
+    try:
+        for window in windows:
+            if not window.days:
+                continue
+            days = {day.casefold() for day in window.days}
+            start_hour, start_minute = map(int, window.start_time.split(":"))
+            end_hour, end_minute = map(int, window.end_time.split(":"))
+            normalized.append({
+                "days": sorted({WEEKDAY_ABBREVIATIONS.get(day, day) for day in days}),
+                "start_time": datetime.time(start_hour, start_minute).isoformat(timespec="minutes"),
+                "end_time": datetime.time(end_hour, end_minute).isoformat(timespec="minutes"),
+            })
+    except ValueError:
+        raise InvalidSchedulingRequest("Check the availability search fields.", details={"field": "windows"}) from None
+    return normalized
+
+
+def _single_day_search_request(
+    client_name: str,
+    day: datetime.date,
+    duration_mins: int,
+    address: str,
+    *,
+    is_facility: bool,
+    windows: list[dict],
+) -> ClientInviteAvailabilityRangeRequest:
+    try:
+        return ClientInviteAvailabilityRangeRequest.model_validate({
+            "client_name": client_name,
+            "start_date": day,
+            "end_date": day,
+            "duration_mins": duration_mins,
+            "client_address": address,
+            "is_instructor_facility": is_facility,
+            "windows": windows,
+        })
+    except ValidationError as exc:
+        field = "windows" if exc.errors(include_input=False)[0]["loc"][:1] == ("windows",) else "client_address"
+    raise InvalidSchedulingRequest("Check the availability search fields.", details={"field": field}) from None
 
 
 def search_client_invite_availability_range(
     invite: InviteContext,
     request: ClientInviteAvailabilityRangeRequest,
     *,
-    build_calendar_source: Callable[[Callable[[], Session]], CalendarBusySource] | None,
+    build_calendar_source: _CalendarSourceBuilder | None,
 ) -> ClientInviteAvailabilityRangeResponse:
     try:
-        if request.duration_mins not in invite.allowed_durations_mins:
+        result, slots = _search_invite_availability(invite, request, build_calendar_source=build_calendar_source)
+    finally:
+        try:
+            build_calendar_source = None
+        except BaseException:
+            build_calendar_source = None
+            raise
+    return ClientInviteAvailabilityRangeResponse(
+        start_date=result.start_date, end_date=result.end_date, duration_mins=request.duration_mins,
+        slots=slots,
+    )
+
+
+def _search_invite_availability(
+    invite: InviteContext,
+    request: ClientInviteAvailabilityRangeRequest,
+    *,
+    build_calendar_source: _CalendarSourceBuilder | None,
+    single_day_request: ClientInviteAvailabilityRequest | None = None,
+    issue_offers: bool = True,
+) -> tuple[AvailabilityRange, list[ClientInviteSlot]]:
+    try:
+        try:
+            return _evaluate_invite_availability(
+                invite, request, build_calendar_source=build_calendar_source,
+                single_day_request=single_day_request, issue_offers=issue_offers,
+            )
+        finally:
+            try: build_calendar_source = None
+            except BaseException:
+                build_calendar_source = None
+                raise
+    except _CONTROL_EXCEPTIONS as interrupted:
+        if interrupted.__cause__ is None and interrupted.__context__ is None and not interrupted.args:
+            raise
+        control, exit_code = _classify_direct_control_exception(interrupted)
+    _raise_control_exception(control, system_exit_code=exit_code)
+
+
+def _evaluate_invite_availability(
+    invite: InviteContext,
+    request: ClientInviteAvailabilityRangeRequest,
+    *,
+    build_calendar_source: _CalendarSourceBuilder | None,
+    single_day_request: ClientInviteAvailabilityRequest | None = None,
+    issue_offers: bool = True,
+) -> tuple[AvailabilityRange, list[ClientInviteSlot]]:
+    compatibility_day = single_day_request is not None or not issue_offers
+    try:
+        if not compatibility_day and request.duration_mins not in invite.allowed_durations_mins:
             raise InvalidSchedulingRequest("Choose one of the available appointment lengths.")
         result = search_one_time_availability(
             invite.instructor_id, request,
             client_address=request.client_address or "",
             is_instructor_facility=request.is_instructor_facility,
             build_calendar_source=build_calendar_source,
+            compatibility_day=compatibility_day,
         )
+        if not issue_offers or not result.slots:
+            _recheck_search_scope(
+                invite, result.session_factory,
+                unprovisioned=compatibility_day and build_calendar_source is None,
+            )
+            return result, []
+
         location = ClientInviteLocation(**result.location.model_dump())
-        persisted_request = ClientInviteAvailabilityRequest(
-            client_name=request.client_name,
-            location=location,
-            requested_date=result.start_date,
-            duration_mins=request.duration_mins,
-        )
+        if single_day_request is not None:
+            # Older offer IDs depend on the original location input. The row uses the resolved location.
+            persisted_request = single_day_request.model_copy(update={"recurrence": "single"})
+        else:
+            persisted_request = ClientInviteAvailabilityRequest(
+                client_name=request.client_name,
+                location=location,
+                requested_date=result.start_date,
+                duration_mins=request.duration_mins,
+            )
         offers = []
         for slot in result.slots:
             offer_request = persisted_request.model_copy(update={"requested_date": slot.start_time.date()})
-            offer = _shape_slot(invite, offer_request, location, slot, result.timezone, one_time_range=True)
+            offer = _shape_slot(invite, offer_request, location, slot, result.timezone, one_time_range=not compatibility_day)
             offers.append((offer_request, slot, offer))
-        if offers:
-            _save_slot_offers(
-                invite, location, request.is_instructor_facility, offers, result.calendar_fence,
-                session_factory=result.session_factory,
-            )
-        else:
-            with result.session_factory() as session:
-                require_active_invite(session, invite.token, instructor_id=invite.instructor_id)
-        return ClientInviteAvailabilityRangeResponse(
-            start_date=result.start_date, end_date=result.end_date, duration_mins=request.duration_mins,
-            slots=[offer for _, _, offer in offers],
+        _save_slot_offers(
+            invite, location, request.is_instructor_facility, offers, result.calendar_fence,
+            session_factory=result.session_factory,
         )
+        return result, [offer for _, _, offer in offers]
     except ExternalCalendarUnavailable:
         pass
     except GeocodeFailed:
@@ -267,8 +359,21 @@ def search_client_invite_availability_range(
             raise AvailabilitySearchBudgetExceeded() from None
         raise
     finally:
-        del build_calendar_source
+        try:
+            build_calendar_source = None
+        except BaseException:
+            build_calendar_source = None
+            raise
     raise CalendarAvailabilityUnavailable() from None
+
+
+def _recheck_search_scope(
+    invite: InviteContext, sessions: Callable[[], Session], *, unprovisioned: bool,
+) -> None:
+    with sessions() as session:
+        if unprovisioned:
+            require_unprovisioned_invite_instructor(session, invite.instructor_id)
+        require_active_invite(session, invite.token, instructor_id=invite.instructor_id)
 
 
 def request_client_invite_lesson_slot(
@@ -842,21 +947,6 @@ def _confirmation_response(
     )
 
 
-def _slot_matches_windows(slot: TimeSlotDTO, windows) -> bool:
-    if not windows:
-        return True
-    day_key = DAY_KEYS[slot.start_time.weekday()]
-    slot_time = slot.start_time.time()
-    for window in windows:
-        if day_key not in window.days:
-            continue
-        start_hour, start_minute = map(int, window.start_time.split(":"))
-        end_hour, end_minute = map(int, window.end_time.split(":"))
-        if datetime.time(start_hour, start_minute) <= slot_time < datetime.time(end_hour, end_minute):
-            return True
-    return False
-
-
 def _unavailable_windows(
     request: ClientInviteAvailabilityRequest,
     slots: list[ClientInviteSlot],
@@ -932,22 +1022,18 @@ def _display_slot(
     )
 
 
-def _weekly_interval_available(
-    slot: TimeSlotDTO,
-    offset: datetime.timedelta,
-    timezone_name: str,
-    available_intervals: set[tuple[datetime.datetime, datetime.datetime]],
-) -> bool:
-    try:
-        start = timezones.validate_local_datetime(slot.start_time.replace(tzinfo=None) + offset, timezone_name)
-        end = timezones.validate_local_datetime(slot.end_time.replace(tzinfo=None) + offset, timezone_name)
-    except (timezones.AmbiguousLocalTimeError, timezones.NonexistentLocalTimeError):
-        return False
-    return (timezones.to_utc_storage(start), timezones.to_utc_storage(end)) in available_intervals
-
-
-def _instructor_timezone(instructor_id: str) -> str:
-    return _instructor_response_timezone(instructor_id)[0]
+def legacy_slot_response(
+    start: datetime.datetime,
+    end: datetime.datetime,
+    *,
+    timezone_label: str | None = None,
+) -> PublicTimeSlotResponse:
+    timezone_suffix = f" {timezone_label}" if timezone_label else ""
+    return PublicTimeSlotResponse(
+        start_iso=start,
+        end_iso=end,
+        display=f"{start:%I:%M %p} - {end:%I:%M %p}{timezone_suffix}",
+    )
 
 
 def _instructor_response_timezone(instructor_id: str) -> tuple[str, bool]:

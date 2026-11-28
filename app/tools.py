@@ -112,6 +112,29 @@ def _query_calendar_busy_source(
             raise
 
 
+def query_scheduling_calendar(
+    source_handoff: list[Optional[CalendarBusySource]],
+    *,
+    instructor_id: str,
+    window_start: datetime.datetime,
+    window_end: datetime.datetime,
+) -> CalendarBusySnapshot:
+    """Borrow the source for one read while its caller owns the handoff."""
+    try:
+        query_handoff = source_handoff.copy()
+        return query_calendar_busy_snapshot(
+            _OneShotCalendarBusySource(query_handoff),
+            instructor_id=instructor_id,
+            window_start=window_start,
+            window_end=window_end,
+        )
+    finally:
+        try: _clear_optional_calendar_busy_source_handoff(locals().get("query_handoff"))
+        except BaseException:
+            _clear_optional_calendar_busy_source_handoff(locals().get("query_handoff"))
+            raise
+
+
 def _build_default_routing_provider():
     try:
         return build_routing_provider()

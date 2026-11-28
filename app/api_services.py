@@ -79,12 +79,9 @@ from app.api_schemas import (
     CoachProviderWorkingHours,
     InstructorProfileResponse,
     LocationResponse,
-    PublicAvailabilitySearchRequest,
-    PublicAvailabilitySearchResponse,
     PublicInviteResponse,
     PublicLessonRequestCreate,
     PublicLessonRequestResponse,
-    PublicTimeSlotResponse,
     TimeSlotResponse,
     ClientInviteCalendarLinks,
 )
@@ -95,6 +92,7 @@ from app.calendar_connections import (
     get_google_calendar_connection_status,
 )
 from app.calendar_handoff import calendar_ics, calendar_links
+from app.client_invites import legacy_slot_response
 from app.config import demo_data_access_enabled_from_env
 from app.external_calendar import (
     CalendarBusySnapshot,
@@ -2079,41 +2077,6 @@ def public_invite_response(invite: InviteContext) -> PublicInviteResponse:
     )
 
 
-def search_public_availability(
-    invite: InviteContext,
-    request: PublicAvailabilitySearchRequest,
-    *,
-    calendar_busy_source: Optional[CalendarBusySource] = None,
-) -> PublicAvailabilitySearchResponse:
-    try: slots = _find_slots(
-            calendar_busy_source=(
-                calendar_busy_source,
-                (calendar_busy_source := None),
-            )[0],
-            instructor_id=invite.instructor_id,
-            requested_date=request.requested_date,
-            client_address=request.client_address,
-            is_instructor_facility=(
-                is_facility := request.location_type == "facility"
-            ),
-            duration_mins=request.duration_mins,
-            public=True,
-        )
-    finally:
-        try: calendar_busy_source = None
-        except BaseException:
-            calendar_busy_source = None
-            raise
-    location = _resolve_location(invite.instructor_id, request.client_address, is_facility)
-    return PublicAvailabilitySearchResponse(
-        status="PRESENTING",
-        requested_date=request.requested_date,
-        duration_mins=request.duration_mins,
-        location_label=location.address if is_facility else "Client pool",
-        available_slots=[_public_slot_response(slot) for slot in slots],
-    )
-
-
 def create_public_lesson_request(
     invite: InviteContext,
     request: PublicLessonRequestCreate,
@@ -2192,7 +2155,7 @@ def create_public_lesson_request(
     return PublicLessonRequestResponse(
         request_token=record.request_token,
         status="pending",
-        selected_slot=_public_slot_response(selected_slot),
+        selected_slot=legacy_slot_response(selected_slot.start_time, selected_slot.end_time),
         message="Your lesson request was sent to the instructor for confirmation.",
     )
 
@@ -2245,15 +2208,7 @@ def _public_lesson_request_replay_response(
         notifications=notifications,
         request_token=existing.request_token,
         status="pending",
-        selected_slot=PublicTimeSlotResponse(
-            start_iso=start_time,
-            end_iso=end_time,
-            display=_format_public_slot_display(
-                start_time,
-                end_time,
-                timezone_label=timezone_label,
-            ),
-        ),
+        selected_slot=legacy_slot_response(start_time, end_time, timezone_label=timezone_label),
         message="Your lesson request was sent to the instructor for confirmation.",
     )
 
@@ -2612,27 +2567,6 @@ def _slot_response(slot: TimeSlotDTO) -> TimeSlotResponse:
         travel_time_mins=slot.travel_time_mins,
         buffer_mins=slot.buffer_mins,
         distance_miles=slot.distance_miles,
-    )
-
-
-def _public_slot_response(slot: TimeSlotDTO) -> PublicTimeSlotResponse:
-    return PublicTimeSlotResponse(
-        start_iso=slot.start_time,
-        end_iso=slot.end_time,
-        display=_format_public_slot_display(slot.start_time, slot.end_time),
-    )
-
-
-def _format_public_slot_display(
-    start_time: datetime,
-    end_time: datetime,
-    *,
-    timezone_label: Optional[str] = None,
-) -> str:
-    timezone_suffix = f" {timezone_label}" if timezone_label else ""
-    return (
-        f"{start_time.strftime('%I:%M %p')} - {end_time.strftime('%I:%M %p')}"
-        f"{timezone_suffix}"
     )
 
 

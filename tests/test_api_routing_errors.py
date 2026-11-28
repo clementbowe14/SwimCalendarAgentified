@@ -107,6 +107,29 @@ def test_public_availability_route_timeout_returns_stable_error():
     assert response.json()["error"]["code"] == "ROUTING_TIMEOUT"
 
 
+def test_public_availability_geocoding_errors_share_the_same_details(api_client, monkeypatch):
+    monkeypatch.setattr(tools, "routing_provider", FailingGeocodeProvider())
+    path = "/api/public"
+    invite = "invite_sofia_0826"
+    address = "Synthetic unmatched pool address"
+    base = {"client_name": "Test Client", "duration_mins": 45}
+    searches = [
+        (f"/invites/{invite}/availability", {"requested_date": "2026-08-20", "client_address": address}),
+        (f"/client-invites/{invite}/slots", {"requested_date": "2026-08-20", "location": {"address": address}}),
+        (f"/client-invites/{invite}/availability/search", {"client_address": address}),
+    ]
+    for route, fields in searches:
+        response = api_client.post(path + route, json={**base, **fields})
+        assert response.status_code == 400, response.text
+        assert response.json() == {
+            "error": {
+                "code": "GEOCODING_FAILED",
+                "message": "The address could not be geocoded.",
+                "details": {"field": "client_address"},
+            },
+        }
+
+
 def test_public_client_slots_geocode_provider_outage_returns_sanitized_503():
     reset_postgres_database()
     tools.configure_routing_provider(UnavailableGeocodeProvider())

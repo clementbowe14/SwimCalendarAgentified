@@ -1,19 +1,22 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 import datetime as dt
 import inspect
 import sys
+from unittest.mock import Mock
 
 import pytest
 
-from app import api_services
+from app import api_services, client_invites
 from app.api_errors import CalendarAvailabilityUnavailable
 from app.api_schemas import (
     AvailabilitySearchRequest,
     LocationResponse,
     PublicAvailabilitySearchRequest,
 )
+from app.availability_search import AvailabilityRange
 from app.external_calendar import (
     ExternalCalendarAuthorizationRequired,
     ExternalCalendarInvalidResponse,
@@ -21,6 +24,7 @@ from app.external_calendar import (
     ExternalCalendarUnavailable,
 )
 from app.public_tokens import InviteContext
+from app.models import LocationInfo
 
 
 THURSDAY = dt.date(2026, 8, 20)
@@ -98,10 +102,8 @@ def _invite() -> InviteContext:
     )
 
 
-@pytest.mark.parametrize("surface", ["coach", "public"])
-def test_availability_services_forward_one_calendar_source(
+def test_coach_availability_forwards_one_calendar_source(
     monkeypatch: pytest.MonkeyPatch,
-    surface: str,
 ) -> None:
     source = object()
     captured_sources: list[object] = []
@@ -117,21 +119,34 @@ def test_availability_services_forward_one_calendar_source(
         lambda *_args, **_kwargs: LOCATION,
     )
 
-    if surface == "coach":
-        response = api_services.search_coach_availability(
-            "inst_calendar_source",
-            _coach_request(),
-            calendar_busy_source=source,
-        )
-    else:
-        response = api_services.search_public_availability(
-            _invite(),
-            _public_request(),
-            calendar_busy_source=source,
-        )
+    response = api_services.search_coach_availability(
+        "inst_calendar_source",
+        _coach_request(),
+        calendar_busy_source=source,
+    )
 
     assert response.available_slots == []
     assert captured_sources == [source]
+
+
+def test_public_compatibility_search_forwards_one_calendar_builder(monkeypatch):
+    builder = Mock()
+    evaluate = Mock(return_value=AvailabilityRange(
+        THURSDAY, THURSDAY, "America/Chicago", LocationInfo(**LOCATION.model_dump()),
+        [], "no_safe_slots", None, nullcontext,
+    ))
+    check_invite = Mock()
+    monkeypatch.setattr(client_invites, "search_one_time_availability", evaluate)
+    monkeypatch.setattr(client_invites, "require_active_invite", check_invite)
+
+    response = client_invites.search_legacy_public_availability(
+        _invite(), _public_request(), build_calendar_source=builder,
+    )
+
+    assert response.available_slots == []
+    evaluate.assert_called_once()
+    assert evaluate.call_args.kwargs["build_calendar_source"] is builder
+    check_invite.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -188,10 +203,8 @@ def test_calendar_failures_map_to_one_stable_api_error(
     assert all(source not in frame.values() for frame in api_frames)
 
 
-@pytest.mark.parametrize("surface", ["coach", "public"])
-def test_service_failure_tracebacks_do_not_retain_calendar_source(
+def test_coach_service_failure_tracebacks_do_not_retain_calendar_source(
     monkeypatch: pytest.MonkeyPatch,
-    surface: str,
 ) -> None:
     source = object()
 
@@ -201,18 +214,11 @@ def test_service_failure_tracebacks_do_not_retain_calendar_source(
     monkeypatch.setattr(api_services, "_find_slots", fail)
 
     with pytest.raises(CalendarAvailabilityUnavailable) as captured:
-        if surface == "coach":
-            api_services.search_coach_availability(
-                "inst_calendar_source",
-                _coach_request(),
-                calendar_busy_source=source,
-            )
-        else:
-            api_services.search_public_availability(
-                _invite(),
-                _public_request(),
-                calendar_busy_source=source,
-            )
+        api_services.search_coach_availability(
+            "inst_calendar_source",
+            _coach_request(),
+            calendar_busy_source=source,
+        )
 
     service_frames = []
     current = captured.value.__traceback__
@@ -222,6 +228,61 @@ def test_service_failure_tracebacks_do_not_retain_calendar_source(
         current = current.tb_next
     assert service_frames
     assert all(source not in frame.values() for frame in service_frames)
+
+
+@pytest.mark.parametrize(
+    "interrupt_line",
+    [None, "result = search_one_time_availability(", "build_calendar_source = None"],
+    ids=["provider-failure", "evaluation", "cleanup"],
+)
+def test_public_compatibility_search_tracebacks_release_calendar_builder(monkeypatch, interrupt_line):
+    builder = Mock()
+    failure = ExternalCalendarTimeout()
+    evaluator = Mock(
+        side_effect=failure if interrupt_line is None else None,
+        return_value=AvailabilityRange(
+            THURSDAY, THURSDAY, "America/Chicago", LocationInfo(**LOCATION.model_dump()),
+            [], "no_safe_slots", None, nullcontext,
+        ),
+    )
+    monkeypatch.setattr(client_invites, "search_one_time_availability", evaluator)
+    monkeypatch.setattr(client_invites, "require_active_invite", Mock())
+    error_type = CalendarAvailabilityUnavailable if interrupt_line is None else KeyboardInterrupt
+    interrupted = False
+    target = client_invites._evaluate_invite_availability
+
+    if interrupt_line is not None:
+        source_lines, start = inspect.getsourcelines(target)
+        target_line = start + next(i for i, line in enumerate(source_lines) if interrupt_line in line)
+
+        def interrupt(frame, event, _argument):
+            nonlocal interrupted
+            if not interrupted and event == "line" and frame.f_code is target.__code__ and frame.f_lineno == target_line:
+                interrupted = True
+                raise KeyboardInterrupt()
+            return interrupt
+
+    try:
+        if interrupt_line is not None:
+            sys.settrace(interrupt)
+        with pytest.raises(error_type) as captured:
+            client_invites.search_legacy_public_availability(
+                _invite(), _public_request(), build_calendar_source=builder,
+            )
+    finally:
+        if interrupt_line is not None:
+            sys.settrace(None)
+
+    assert interrupted == (interrupt_line is not None)
+    assert _exception_chain(captured.value) == (captured.value,)
+    frames = []
+    current = captured.value.__traceback__
+    while current is not None:
+        if current.tb_frame.f_code.co_filename.endswith("/app/client_invites.py"):
+            frames.append(current.tb_frame.f_locals)
+        current = current.tb_next
+    assert frames
+    assert all(not _contains_identity(frame_locals, builder) for frame_locals in frames)
 
 
 @pytest.mark.parametrize(
@@ -236,16 +297,6 @@ def test_service_failure_tracebacks_do_not_retain_calendar_source(
             "search_coach_availability",
             "try: calendar_busy_source = None",
             "coach",
-        ),
-        (
-            "search_public_availability",
-            "try: slots = _find_slots(",
-            "public",
-        ),
-        (
-            "search_public_availability",
-            "try: calendar_busy_source = None",
-            "public",
         ),
         (
             "_find_slots",
@@ -308,12 +359,6 @@ def test_control_interruption_does_not_retain_calendar_source(
                 target(
                     "inst_calendar_source",
                     _coach_request(),
-                    calendar_busy_source=source,
-                )
-            elif surface == "public":
-                target(
-                    _invite(),
-                    _public_request(),
                     calendar_busy_source=source,
                 )
             else:

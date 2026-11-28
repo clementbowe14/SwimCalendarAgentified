@@ -4,6 +4,7 @@ from functools import partial
 
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import PlainTextResponse
+from sqlalchemy.orm import Session
 from starlette.datastructures import State
 
 from app import db
@@ -30,7 +31,6 @@ from app.api_schemas import (
 from app.api_services import (
     create_public_lesson_request,
     public_invite_response,
-    search_public_availability,
 )
 from app.client_invites import (
     get_client_calendar_ics,
@@ -41,6 +41,7 @@ from app.client_invites import (
     request_client_invite_lesson_slot,
     search_client_invite_availability_range,
     search_client_invite_slots,
+    search_legacy_public_availability,
     select_client_lesson_request_alternative,
     submit_client_invite_intake,
 )
@@ -50,7 +51,6 @@ from app.models import ProviderAccountDB
 from app.public_tokens import (
     InviteContext,
     require_active_invite,
-    require_unprovisioned_invite_instructor,
     resolve_invite,
 )
 
@@ -82,15 +82,10 @@ def find_invite_availability(
     try:
         invite = resolve_invite(token)
         with _invite_calendar_builder(http_request.app.state, invite) as build:
-            source = build() if build is not None else None
-            result = search_public_availability(invite, request, calendar_busy_source=source)
-            with db.SessionLocal() as session:
-                if source is None:
-                    require_unprovisioned_invite_instructor(session, invite.instructor_id)
-                require_active_invite(session, invite.token, instructor_id=invite.instructor_id)
-            return result
+            return search_legacy_public_availability(invite, request, build_calendar_source=build)
     finally:
-        del http_request
+        invite = build = None
+        del token, request, http_request
 
 
 @router.post(
@@ -143,10 +138,10 @@ def find_client_invite_slots(
         if request.recurrence == "weekly":
             raise UnsupportedRecurrence()
         with _invite_calendar_builder(http_request.app.state, invite) as build:
-            source = build() if build is not None else None
-            return search_client_invite_slots(invite, request, calendar_busy_source=source)
+            return search_client_invite_slots(invite, request, build_calendar_source=build)
     finally:
-        del http_request
+        invite = build = None
+        del token, request, http_request
 
 
 @router.post(
@@ -186,9 +181,20 @@ def _invite_calendar_builder(
         with db.SessionLocal() as session:
             owner = session.query(ProviderAccountDB.id).filter_by(instructor_id=invite.instructor_id).scalar()
         # A legacy instructor without a provider account cannot have an external connection.
-        yield partial(google_calendar_availability_source, state, invite.instructor_id) if owner else None
+        yield partial(_calendar_source_for_active_invite, state, invite) if owner else None
     finally:
         permits.release()
+
+
+def _calendar_source_for_active_invite(
+    state: State, invite: InviteContext, sessions: Callable[[], Session]
+) -> CalendarBusySource:
+    try:
+        with sessions() as session:
+            require_active_invite(session, invite.token, instructor_id=invite.instructor_id)
+        return google_calendar_availability_source(state, invite.instructor_id, sessions)
+    finally:
+        del state, invite
 
 
 @router.post("/client-invites/{token}/lesson-requests", response_model=ClientInviteLessonRequestResponse)
