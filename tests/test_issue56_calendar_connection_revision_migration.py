@@ -23,12 +23,13 @@ def use_test_database_for_alembic(monkeypatch):
     monkeypatch.setenv("SWIM_DATABASE_URL", TEST_DATABASE_URL)
 
 
-def test_calendar_revision_is_the_only_alembic_head():
+def test_calendar_revision_is_in_the_single_migration_chain():
     script = ScriptDirectory.from_config(_config())
     assert script.get_revision(CALENDAR_REVISION).down_revision == (
         PREVIOUS_REVISION
     )
-    assert script.get_heads() == [CALENDAR_REVISION]
+    head = script.get_current_head()
+    assert CALENDAR_REVISION in {revision.revision for revision in script.iterate_revisions(head, "base")}
 
 
 def test_schema_and_model_define_one_nonnegative_bigint_fence(
@@ -198,6 +199,7 @@ def test_zero_valued_downgrade_and_reupgrade_round_trip(
 def test_nonzero_downgrade_refuses_without_disclosure_or_data_loss(
     migrated_postgres_db,
 ):
+    starting_revision = _current_revision()
     account_id = _demo_account_id()
     with db.engine.begin() as connection:
         connection.execute(
@@ -216,7 +218,7 @@ def test_nonzero_downgrade_refuses_without_disclosure_or_data_loss(
         column["name"]
         for column in inspect(db.engine).get_columns(TABLE_NAME)
     }
-    assert _current_revision() == CALENDAR_REVISION
+    assert _current_revision() == starting_revision
     assert _demo_revision() == 7
 
 
@@ -254,6 +256,7 @@ def test_failed_downgrade_rolls_back_constraint_column_and_revision(
     migrated_postgres_db,
     monkeypatch,
 ):
+    starting_revision = _current_revision()
     original_drop_column = Operations.drop_column
 
     def fail_revision_column_drop(self, table_name, column_name, *args, **kwargs):
@@ -278,7 +281,7 @@ def test_failed_downgrade_rolls_back_constraint_column_and_revision(
     assert CHECK_NAME in {
         check["name"] for check in inspector.get_check_constraints(TABLE_NAME)
     }
-    assert _current_revision() == CALENDAR_REVISION
+    assert _current_revision() == starting_revision
 
 
 def test_upgrade_lock_contention_preserves_previous_schema_and_revision(
@@ -308,6 +311,7 @@ def test_upgrade_lock_contention_preserves_previous_schema_and_revision(
 def test_downgrade_lock_contention_preserves_fence_and_revision(
     migrated_postgres_db,
 ):
+    starting_revision = _current_revision()
     with db.engine.connect() as locking_connection:
         transaction = locking_connection.begin()
         try:
@@ -324,7 +328,7 @@ def test_downgrade_lock_contention_preserves_fence_and_revision(
         column["name"]
         for column in inspect(db.engine).get_columns(TABLE_NAME)
     }
-    assert _current_revision() == CALENDAR_REVISION
+    assert _current_revision() == starting_revision
     assert _demo_revision() == 0
 
 
