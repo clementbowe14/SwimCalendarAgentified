@@ -17,7 +17,9 @@ COACH_AVAILABILITY_RANGE_PATH = "/api/coach/availability/search"
 def is_availability_search_path(path: str) -> bool:
     path = path.rstrip("/")
     return path == COACH_AVAILABILITY_RANGE_PATH or (
-        path.startswith("/api/public/client-invites/") and path.endswith("/availability/search")
+        path.startswith("/api/public/client-invites/") and path.endswith(("/availability/search", "/slots"))
+    ) or (
+        path.startswith("/api/public/invites/") and path.endswith("/availability")
     )
 
 

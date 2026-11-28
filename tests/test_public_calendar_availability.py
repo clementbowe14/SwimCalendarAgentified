@@ -7,12 +7,10 @@ from unittest.mock import Mock
 import pytest
 
 from app import availability_search, client_invites, db, tools
-from app.api_errors import CalendarAvailabilityUnavailable
-from app.api_schemas import ClientInviteAvailabilityRequest
 from app.auth import seed_demo_provider_account
 from app.calendar_connections import replace_google_calendar_connection
 from app.calendar_credentials import CalendarCredentialCipher
-from app.external_calendar import CalendarBusyInterval, CalendarBusySnapshot, ExternalCalendarTimeout
+from app.external_calendar import CalendarBusyInterval, CalendarBusySnapshot
 from app.google_calendar_busy_source_factory import GoogleCalendarBusySourceFactory
 from app.models import AppointmentDB, InstructorDB, InviteSlotOfferDB, InviteTokenDB, LessonRequestDB, ProviderAccountDB, ProviderWorkingHoursDB
 from app.public_tokens import _replay_lesson_request, require_active_invite
@@ -263,6 +261,15 @@ def test_range_validation_keeps_contact_inputs_out_of_the_response(api_client):
     assert all(value not in response.text for value in (address, RANGE_PAYLOAD["client_name"]))
 
 
+@pytest.mark.parametrize("path,payload", [(LEGACY_PATH, LEGACY_PAYLOAD), (SLOTS_PATH, SLOT_PAYLOAD)])
+def test_compatibility_search_validation_keeps_inputs_out_of_the_response(api_client, path, payload):
+    private_value = "Private client address"
+    response = api_client.post(path, json={**payload, "duration_mins": private_value})
+    assert response.status_code == 422
+    assert response.headers["cache-control"] == "private, no-store"
+    assert private_value not in response.text
+
+
 @pytest.mark.parametrize("field", ["invite_token", "instructor_id", "original_slot_offer_id"])
 def test_request_replay_requires_the_same_invite_provider_and_offer(field):
     context = {
@@ -307,40 +314,46 @@ def test_public_search_excludes_busy_slots_without_explaining_why(
     assert query.call_args.kwargs["instructor_id"] == "inst_001"
 
 
-@pytest.mark.parametrize("unavailable", [False, True], ids=["busy-fourth-week", "timeout-fourth-week"])
-def test_weekly_planner_checks_each_needed_week_before_saving(
-    api_client, monkeypatch, unavailable
+def test_public_search_routes_offer_the_same_times_and_only_save_redeemable_offers(
+    api_client, monkeypatch, assert_public_payload_safe,
 ):
-    _connect()
-    days = []
-    load_policy = Mock(wraps=client_invites.load_buffer_policy)
-    monkeypatch.setattr(client_invites, "load_buffer_policy", load_policy)
-
-    def query_busy(*, instructor_id, window_start, window_end):
-        days.append(window_start.date().isoformat())
-        if len(days) < 4:
-            return CalendarBusySnapshot("verified", ())
-        if unavailable:
-            raise ExternalCalendarTimeout()
-        return CalendarBusySnapshot("verified", (CalendarBusyInterval(window_start, window_end),))
-
-    source = SimpleNamespace(query_busy_periods=query_busy)
-    invite = client_invites.resolve_invite(INVITE)
-    criteria = ClientInviteAvailabilityRequest(**{**SLOT_PAYLOAD, "recurrence": "weekly"})
+    _set_range_clock(monkeypatch, "2026-08-20T05:00:00+00:00")
+    geocode = Mock(wraps=tools.routing_provider.geocode)
+    monkeypatch.setattr(tools.routing_provider, "geocode", geocode)
+    date = BASE_PAYLOAD["requested_date"]
+    range_payload = {
+        "client_name": BASE_PAYLOAD["client_name"], "client_address": ADDRESS,
+        "start_date": date, "end_date": date, "duration_mins": 45, "limit": 48,
+    }
     with db.SessionLocal() as session:
         total_offers = session.query(InviteSlotOfferDB).count()
 
-    if unavailable:
-        with pytest.raises(CalendarAvailabilityUnavailable):
-            client_invites.search_client_invite_slots(invite, criteria, calendar_busy_source=source)
-    else:
-        response = client_invites.search_client_invite_slots(invite, criteria, calendar_busy_source=source)
-        assert response.slots == []
-
-    assert days == ["2026-08-20", "2026-08-27", "2026-09-03", "2026-09-10"]
-    load_policy.assert_called_once_with("inst_001", operation="availability")
+    legacy = api_client.post(LEGACY_PATH, json=LEGACY_PAYLOAD)
+    assert legacy.status_code == 200, legacy.text
     with db.SessionLocal() as session:
         assert session.query(InviteSlotOfferDB).count() == total_offers
+
+    single_day = api_client.post(SLOTS_PATH, json=SLOT_PAYLOAD)
+    canonical = api_client.post(RANGE_PATH, json=range_payload)
+    assert single_day.status_code == canonical.status_code == 200
+    legacy_slots = legacy.json()["available_slots"]
+    day_slots, range_slots = single_day.json()["slots"], canonical.json()["slots"]
+    intervals = [(slot["start_iso"], slot["end_iso"]) for slot in legacy_slots]
+    assert intervals
+    for slots in (day_slots, range_slots):
+        assert [(slot["start_iso"], slot["end_iso"]) for slot in slots] == intervals
+        assert_public_payload_safe(slots)
+    with db.SessionLocal() as session:
+        assert session.query(InviteSlotOfferDB).count() == total_offers + len(day_slots) + len(range_slots)
+    assert geocode.call_count == 3
+
+
+def test_compatibility_windows_require_the_whole_lesson_and_keep_the_original_window_labels(api_client):
+    window = {"id": "narrow", "days": ["Thu"], "start_time": "14:00", "end_time": "14:30"}
+    result = api_client.post(SLOTS_PATH, json={**SLOT_PAYLOAD, "windows": [window]})
+    assert result.status_code == 200, result.text
+    assert result.json()["slots"] == []
+    assert result.json()["unavailable_windows"] == [{"id": "narrow", "label": "Thu 14:00-14:30"}]
 
 
 def test_legacy_weekly_search_gives_a_one_time_recovery_without_creating_offers(api_client, monkeypatch):
@@ -441,15 +454,15 @@ def test_invite_search_retries_if_calendar_is_enabled_during_legacy_search(
         account = session.query(ProviderAccountDB).filter_by(instructor_id="inst_001").one()
         session.delete(account)
         total_offers = session.query(InviteSlotOfferDB).count()
-    find = tools.find_available_swim_slots
+    find = tools.slots_for_working_day
 
-    def provision_after_search(**kwargs):
-        slots = find(**kwargs)
+    def provision_after_search(*args, **kwargs):
+        slots = find(*args, **kwargs)
         seed_demo_provider_account()
         _connect()
         return slots
 
-    monkeypatch.setattr(tools, "find_available_swim_slots", provision_after_search)
+    monkeypatch.setattr(tools, "slots_for_working_day", provision_after_search)
 
     response = api_client.post(path, json=payload)
 
@@ -463,15 +476,15 @@ def test_single_day_public_search_rejects_a_changed_calendar_generation(api_clie
     _connect()
     query = Mock(return_value=CalendarBusySnapshot("verified", ()))
     _mock_google(monkeypatch, query)
-    find_slots = client_invites._find_slots
+    find_slots = tools.slots_for_working_day
 
-    def find_slots_with_reconnect(**kwargs):
-        slots = find_slots(**kwargs)
-        if kwargs["requested_date"].isoformat() == "2026-08-20":
+    def find_slots_with_reconnect(provider, requested_date, *args, **kwargs):
+        slots = find_slots(provider, requested_date, *args, **kwargs)
+        if requested_date.isoformat() == "2026-08-20":
             _connect()
         return slots
 
-    monkeypatch.setattr(client_invites, "_find_slots", find_slots_with_reconnect)
+    monkeypatch.setattr(tools, "slots_for_working_day", find_slots_with_reconnect)
     with db.SessionLocal() as session:
         total_offers = session.query(InviteSlotOfferDB).count()
 
@@ -521,7 +534,7 @@ def test_public_calendar_busy_limit_rejects_without_calling_google(api_client, m
             session.delete(account)
     factory = _mock_google(monkeypatch, Mock())
     claim = Mock(side_effect=AssertionError("Capacity limit should run before calendar lifecycle locks"))
-    monkeypatch.setattr(client_invites, "claim_google_calendar_availability_fence", claim)
+    monkeypatch.setattr(availability_search, "claim_google_calendar_availability_fence", claim)
     permits = api_client.app.state.public_calendar_reads
     for _ in range(4):
         assert permits.acquire(blocking=False)

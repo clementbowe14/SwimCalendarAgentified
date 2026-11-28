@@ -148,6 +148,7 @@ def search_one_time_availability(
     is_instructor_facility: bool,
     build_calendar_source: Callable[[Callable[[], Session]], CalendarBusySource] | None,
     now: datetime | None = None,
+    compatibility_day: bool = False,
 ) -> AvailabilityRange:
     routing = _BoundedRouting(tools.routing_provider)
     sessions = partial(_search_session, routing.deadline)
@@ -161,7 +162,11 @@ def search_one_time_availability(
             today = timezones.requested_local_date(now or datetime.now(timezones.UTC), provider.timezone)
             start_date = criteria.start_date or today
             end_date = criteria.end_date or today + timedelta(days=PILOT_AVAILABILITY_DAYS - 1)
-            if start_date < today or (end_date - today).days >= PILOT_AVAILABILITY_DAYS:
+            # Compatibility callers request the complete set of starts for a specific day.
+            if compatibility_day:
+                if criteria.start_date is None or start_date != end_date:
+                    raise InvalidSchedulingRequest("Choose one date.")
+            elif start_date < today or (end_date - today).days >= PILOT_AVAILABILITY_DAYS:
                 raise InvalidSchedulingRequest("Choose dates within the next 14 days, including today.")
             working_days, empty_reason = _working_days(provider, criteria, (start_date, end_date), routing)
             if working_days and build_calendar_source is not None:
@@ -189,7 +194,11 @@ def search_one_time_availability(
 
     slots: list[TimeSlotDTO] = []
     if policy is not None:
-        slots = _find_range_slots(provider, criteria, location, days, busy_periods, routing, policy, now=now)
+        slots = _find_range_slots(
+            provider, criteria, location, days, busy_periods, routing, policy,
+            earliest=None if compatibility_day else timezones.ensure_aware_utc(now or datetime.now(timezones.UTC)),
+            limit=None if compatibility_day else criteria.limit,
+        )
 
     routing.check_deadline()
     if fence is not None:
@@ -210,9 +219,9 @@ def _find_range_slots(
     routing: _BoundedRouting,
     policy: BufferPolicy,
     *,
-    now: datetime | None,
+    earliest: datetime | None,
+    limit: int | None,
 ) -> list[TimeSlotDTO]:
-    earliest = timezones.ensure_aware_utc(now or datetime.now(timezones.UTC))
     zone = timezones.get_zone(provider.timezone)
     slots: list[TimeSlotDTO] = []
     event_count = sum(len(day.events) for day in days)
@@ -234,12 +243,12 @@ def _find_range_slots(
             provider, day.date, day.working_window, location, [*day.events, *external_events],
             policy=policy, duration_mins=criteria.duration_mins,
             routing=routing,
-            slot_filter=lambda start, end: start >= earliest and _fits_client_windows(
+            slot_filter=lambda start, end: (earliest is None or start >= earliest) and _fits_client_windows(
                 start.astimezone(zone), end, day.client_windows
             ),
-            slot_limit=criteria.limit - len(slots),
+            slot_limit=None if limit is None else limit - len(slots),
         ))
-        if len(slots) == criteria.limit:
+        if limit is not None and len(slots) == limit:
             break
     return slots
 
