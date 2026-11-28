@@ -1,5 +1,4 @@
 export type LessonLocationType = "home" | "facility";
-export type BookingRecurrence = "single" | "weekly";
 export type RequestStatus =
   | "draft"
   | "searching"
@@ -49,13 +48,8 @@ export type AvailabilitySlot = {
   start_iso: string;
   end_iso: string;
   display: string;
+  duration_mins: number;
   location_address: string;
-};
-
-export type SchedulerSlot = AvailabilitySlot & {
-  recurrence_available: boolean;
-  recurrence: BookingRecurrence;
-  recurrence_count: number;
 };
 
 export type AvailabilitySearchResponse = {
@@ -69,10 +63,10 @@ export type LessonRequest = {
   notifications: NotificationStatus[];
   id: string;
   invite_token: string;
-  slot: SchedulerSlot;
+  slot: AvailabilitySlot;
   status: RequestStatus;
   requested_at_iso: string;
-  alternative_slots: SchedulerSlot[];
+  alternative_slots: AvailabilitySlot[];
   confirmation: LessonConfirmation | null;
 };
 

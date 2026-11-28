@@ -113,6 +113,14 @@ class SlotOfferNotFound(ApiException):
         )
 
 
+class UnsupportedRecurrence(ApiException):
+    def __init__(self):
+        super().__init__(
+            "UNSUPPORTED_RECURRENCE",
+            "Weekly availability search is unavailable. Choose One time and try again.",
+        )
+
+
 class CalendarLinksUnavailable(ApiException):
     def __init__(self):
         super().__init__(

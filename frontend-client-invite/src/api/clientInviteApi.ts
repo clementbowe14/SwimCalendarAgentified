@@ -76,6 +76,7 @@ export class MockClientInviteApi implements ClientInviteApi {
     this.offeredSlots = schedulerSlots.slice(0, request.limit).map((slot) => ({
       ...slot,
       end_iso: new Date(Date.parse(slot.start_iso) + request.duration_mins * 60_000).toISOString(),
+      duration_mins: request.duration_mins,
       location_address: locationAddress ?? slot.location_address,
     }));
 

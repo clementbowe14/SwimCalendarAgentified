@@ -50,7 +50,7 @@ export function SlotResultsScreen({
             {response.slots.map((slot) => (
               <SlotCard
                 slot={slot}
-                durationMins={response.duration_mins}
+                durationMins={slot.duration_mins ?? response.duration_mins}
                 selected={selectedSlotId === slot.id}
                 disabled={requesting}
                 key={slot.id}

@@ -45,7 +45,10 @@ test.describe("live backend calendar and notification handoff", () => {
     expect(createdResponse.ok()).toBeTruthy();
     const created = await createdResponse.json() as LessonRequest;
     expect(created.notifications).toEqual([]);
-    expect(created.slot.recurrence).toBe("single");
+    expect(created.slot.duration_mins).toBe(45);
+    expect(Object.keys(created.slot).sort()).toEqual(
+      ["display", "duration_mins", "end_iso", "id", "location_address", "start_iso"],
+    );
     const selectedOccurrence = eventInstants(created.slot);
     const persistedResponse = await request.get(
       `${apiBase}/lesson-requests/${encodeURIComponent(created.id)}`,

@@ -27,6 +27,7 @@ from app.models import (
     LessonRequestDB,
     NotificationEventDB,
 )
+from tests.public_contract_safety import CLIENT_INVITE_SLOT_KEYS
 
 
 SEEDED_REQUEST_TOKEN = "req_sofia_pending_0820"
@@ -243,6 +244,7 @@ def test_alternatives_are_request_bound_and_client_can_select_one(
     payload = public_status.json()
     assert payload["status"] == "needs_new_times"
     assert [slot["id"] for slot in payload["alternative_slots"]]
+    assert set(payload["alternative_slots"][0]) == CLIENT_INVITE_SLOT_KEYS
     assert_public_payload_safe(payload)
 
     selection = api_client.post(
@@ -254,6 +256,23 @@ def test_alternatives_are_request_bound_and_client_can_select_one(
     assert selection.json()["status"] == "requested"
     assert selection.json()["slot"]["id"] == payload["alternative_slots"][0]["id"]
     assert_public_payload_safe(selection.json())
+
+
+def test_public_alternatives_exclude_offers_from_another_invite_or_provider(authenticated_api_client):
+    request_token, _, alternatives = _create_request_with_alternatives(
+        authenticated_api_client, requested_date="2026-08-21", alternative_count=3,
+    )
+    with db.SessionLocal.begin() as session:
+        session.add(InstructorDB(
+            id="inst_other", name="Other provider", main_address="10 Example Road", lat=30.25, lng=-97.75,
+        ))
+        session.flush()
+        session.get(InviteSlotOfferDB, alternatives[1]["id"]).invite_token = db.DEMO_INVITE_TOKEN
+        session.get(InviteSlotOfferDB, alternatives[2]["id"]).instructor_id = "inst_other"
+
+    status = authenticated_api_client.get(f"/api/public/lesson-requests/{request_token}")
+    assert status.status_code == 200, status.text
+    assert status.json()["alternative_slots"] == [alternatives[0]]
 
 
 def test_selected_alternative_identity_survives_snapshot_confirmation_and_public_status(
@@ -878,24 +897,7 @@ def _create_search_offer_ids(api_client) -> list[str]:
 
 
 def _create_weekly_offer_id(api_client) -> str:
-    response = api_client.post(
-        "/api/public/client-invites/invite_sofia_0826/slots",
-        json={
-            "client_name": "Sofia Martinez",
-            "location": {
-                "address": "450 North Blvd, Austin, TX",
-                "lat": 30.33,
-                "lng": -97.72,
-                "is_instructor_facility": False,
-            },
-            "requested_date": "2026-08-21",
-            "duration_mins": 45,
-            "recurrence": "weekly",
-            "windows": [{"id": "all_day", "days": ["Fri"], "start_time": "08:00", "end_time": "18:00"}],
-        },
-    )
-    assert response.status_code == 200
-    return response.json()["slots"][0]["id"]
+    return _create_offer_ids(api_client, requested_date="2026-08-21", recurrence="weekly", minimum=1)[0]
 
 
 def _change_offer_duration(slot_id: str, *, duration_mins: int) -> None:
@@ -965,7 +967,7 @@ def _create_offer_ids(
             },
             "requested_date": requested_date,
             "duration_mins": 45,
-            "recurrence": recurrence,
+            "recurrence": "single",
             "windows": [
                 {
                     "id": "all_day",
@@ -979,6 +981,12 @@ def _create_offer_ids(
     assert response.status_code == 200, response.text
     slot_ids = [slot["id"] for slot in response.json()["slots"]]
     assert len(slot_ids) >= minimum
+    if recurrence == "weekly":
+        with db.SessionLocal.begin() as session:
+            for slot_id in slot_ids:
+                offer = session.get(InviteSlotOfferDB, slot_id)
+                offer.recurrence = "weekly"
+                offer.recurrence_count = 4
     return slot_ids
 
 

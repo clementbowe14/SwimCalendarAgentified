@@ -1,4 +1,14 @@
 {
+  "alternative_slots": [
+    {
+      "display": "Thu, Sep 3 at 4:00 PM",
+      "duration_mins": 45,
+      "end_iso": "2026-09-03T16:45:00-05:00",
+      "id": "slot_contract_0903_1600",
+      "location_address": "820 Lakeview Dr, Austin, TX",
+      "start_iso": "2026-09-03T16:00:00-05:00"
+    }
+  ],
   "confirmation": null,
   "id": "req_contract_alternatives",
   "invite_token": "invite_sofia_0826",
@@ -6,10 +16,10 @@
   "requested_at_iso": "2026-08-28T16:30:00",
   "slot": {
     "display": "Sat, Aug 29 at 12:30 PM",
+    "duration_mins": 45,
     "end_iso": "2026-08-29T13:15:00-05:00",
     "id": "slot_contract_0829_1230",
     "location_address": "820 Lakeview Dr, Austin, TX",
-    "recurrence_available": true,
     "start_iso": "2026-08-29T12:30:00-05:00"
   },
   "status": "needs_new_times"

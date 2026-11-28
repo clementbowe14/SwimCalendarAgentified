@@ -7,7 +7,7 @@ from pydantic import TypeAdapter
 from app.api_schemas import (
     AvailabilitySearchResponse,
     BookLessonResponse,
-    ClientInviteAvailabilityResponse,
+    ClientInviteAvailabilityRangeResponse,
     ClientInviteCalendarLinks,
     ClientInviteEnvelopeResponse,
     ClientInviteLessonRequestResponse,
@@ -26,12 +26,12 @@ from app.api_schemas import (
     InviteNotificationResponse,
 )
 from scripts.export_contracts import CONTRACT_ROOT, check_contracts
-from tests.public_contract_safety import PUBLIC_FORBIDDEN_KEYS, flatten_keys
+from tests.public_contract_safety import CLIENT_INVITE_SLOT_KEYS, PUBLIC_FORBIDDEN_KEYS, flatten_keys
 
 
 FIXTURE_SCHEMAS = {
     "fixtures/public/client_invite_envelope.json": ClientInviteEnvelopeResponse,
-    "fixtures/public/availability_search_response.json": ClientInviteAvailabilityResponse,
+    "fixtures/public/availability_search_response.json": ClientInviteAvailabilityRangeResponse,
     "fixtures/public/lesson_request_requested.json": ClientInviteLessonRequestResponse,
     "fixtures/public/lesson_request_confirmed.json": ClientInviteLessonRequestResponse,
     "fixtures/public/lesson_request_needs_new_times.json": ClientInviteLessonRequestResponse,
@@ -412,16 +412,7 @@ def test_public_fixtures_do_not_leak_private_identifiers_or_schedule_details():
 def test_public_slot_schema_omits_internal_scheduling_evidence():
     openapi = _load_json(CONTRACT_ROOT / "openapi.json")
     expected_properties = {
-        "ClientInviteSchedulerSlot": {
-            "id",
-            "start_iso",
-            "end_iso",
-            "display",
-            "location_address",
-            "recurrence_available",
-            "recurrence",
-            "recurrence_count",
-        },
+        "ClientInviteSlot": CLIENT_INVITE_SLOT_KEYS,
         "PublicTimeSlotResponse": {"start_iso", "end_iso", "display"},
         "ClientInviteUnavailableWindow": {"id", "label"},
     }

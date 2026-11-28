@@ -140,6 +140,7 @@ test.describe("one-time availability search", () => {
         start_iso: "2027-01-30T10:15:00-06:00",
         end_iso: "2027-01-30T10:45:00-06:00",
         display: "Sat, Jan 30 at 10:15 AM",
+        duration_mins: 30,
         location_address: "42 Server Lane",
       },
       {
@@ -147,6 +148,7 @@ test.describe("one-time availability search", () => {
         start_iso: "2027-02-04T16:30:00-06:00",
         end_iso: "2027-02-04T17:00:00-06:00",
         display: "Thu, Feb 4 at 4:30 PM",
+        duration_mins: 30,
         location_address: "42 Server Lane",
       },
     ],
@@ -154,6 +156,7 @@ test.describe("one-time availability search", () => {
 
   test("submits weekday preferences and requests the selected later-day offer", async ({ page }) => {
     const laterSlot = rangeResponse.slots[1];
+    const requested = { ...createRequestedLesson(laterSlot), invite_token: serverEnvelope.invite_token };
     let releaseSearch = () => {};
     const searchGate = new Promise<void>((resolve) => { releaseSearch = resolve; });
     await page.route(apiPattern, async (route) => {
@@ -163,12 +166,13 @@ test.describe("one-time availability search", () => {
         return route.fulfill({ json: rangeResponse });
       }
       if (path.endsWith("/lesson-requests")) {
-        return route.fulfill({
-          json: { ...createRequestedLesson(laterSlot), invite_token: serverEnvelope.invite_token },
-        });
+        return route.fulfill({ json: requested });
       }
       return route.fulfill({ json: serverEnvelope });
     });
+    await page.route(`http://127.0.0.1:3109/api/public/lesson-requests/${requested.id}`, (route) =>
+      route.fulfill({ json: { ...requested, status: "needs_new_times", alternative_slots: [rangeResponse.slots[0]] } }),
+    );
 
     await page.goto("/?invite_token=server-invite-token");
     await page.getByRole("button", { name: "Continue to availability" }).click();
@@ -199,6 +203,7 @@ test.describe("one-time availability search", () => {
     const laterCard = page.getByRole("button", { name: /Thu, Feb 4 at 4:30 PM/ });
     await expect(laterCard).toContainText("42 Server Lane");
     await expect(laterCard).toContainText("30 min");
+    await expect(laterCard).not.toContainText(/travel|buffer|distance|weekly/i);
     await expect(laterCard).toHaveAttribute("aria-pressed", "false");
     await laterCard.click();
     await expect(laterCard).toHaveAttribute("aria-pressed", "true");
@@ -209,6 +214,10 @@ test.describe("one-time availability search", () => {
       idempotency_key: `invite-request:server-invite-token:${laterSlot.id}`,
     });
     await expect(page.getByRole("status")).toContainText(laterSlot.display);
+    await page.getByRole("button", { name: "Check confirmation" }).click();
+    const alternative = page.getByRole("button", { name: /Sat, Jan 30 at 10:15 AM/ });
+    await expect(alternative).toContainText("30 min · 42 Server Lane");
+    await expect(alternative).not.toContainText(/travel|buffer|distance|weekly/i);
   });
 
   test("keeps the searched dates visible when no times are returned", async ({ page }) => {

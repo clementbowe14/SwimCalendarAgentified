@@ -4,6 +4,8 @@ This directory contains generated OpenAPI and curated JSON fixtures for frontend
 
 Public fixtures represent token-scoped client invite flows. They must not include raw instructor IDs,
 raw client IDs, private schedule details, internal appointment IDs, or provider error payloads.
+Client slots share the offer ID, start and end times, display label, duration, and address. The
+request response identifies the selected slot separately from the choices.
 
 ## Client Invite Public API
 
@@ -15,12 +17,15 @@ started with `SWIM_ENABLE_DEMO_DATA=true`, the seeded invite token is `invite_so
 | --- | --- | --- | --- |
 | `getInvite` | `GET /client-invites/{token}` | none | `ClientInviteEnvelopeResponse` |
 | `submitIntake` | `POST /client-invites/{token}/intake` | `ClientInviteIntake` | `ClientInviteEnvelopeResponse` |
-| `findAvailableSlots` | `POST /client-invites/{token}/slots` | `ClientInviteAvailabilityRequest` | `ClientInviteAvailabilityResponse` |
+| `findAvailableSlots` | `POST /client-invites/{token}/availability/search` | `ClientInviteAvailabilityRangeRequest` | `ClientInviteAvailabilityRangeResponse` |
 | `requestLessonSlot` | `POST /client-invites/{token}/lesson-requests` | `ClientInviteLessonRequestCreate` | `ClientInviteLessonRequestResponse` |
 | `getLessonRequestStatus` | `GET /lesson-requests/{request_token}` | none | `ClientInviteLessonRequestResponse` |
+| `selectAlternativeSlot` | `POST /lesson-requests/{request_token}/select-alternative` | `ClientInviteAlternativeSelectionRequest` | `ClientInviteLessonRequestResponse` |
 | `getCalendarLinks` | `GET /lesson-requests/{request_token}/calendar-links` | none | `ClientInviteCalendarLinks` |
 
 Calendar clients can download `GET /calendar/{request_token}.ics` after the request is confirmed.
+The compatibility `/client-invites/{token}/slots` endpoint handles one-time searches. A weekly
+search receives `UNSUPPORTED_RECURRENCE` with a prompt to choose one-time.
 Public errors use the shared `{ "error": { "code", "message", "details" } }` envelope and should not
 include private coach schedule identifiers or route provider payloads.
 

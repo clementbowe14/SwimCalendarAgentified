@@ -107,6 +107,14 @@ def build_contract_artifacts() -> dict[str, Any]:
             }
         ],
     }
+    public_slot = {
+        "id": "slot_contract_0829_1230",
+        "start_iso": "2026-08-29T12:30:00-05:00",
+        "end_iso": "2026-08-29T13:15:00-05:00",
+        "display": "Sat, Aug 29 at 12:30 PM",
+        "duration_mins": 45,
+        "location_address": "820 Lakeview Dr, Austin, TX",
+    }
     return {
         "openapi.json": create_app().openapi(),
         "fixtures/public/client_invite_envelope.json": {
@@ -137,32 +145,16 @@ def build_contract_artifacts() -> dict[str, Any]:
             "allowed_durations_mins": [30, 45, 60],
         },
         "fixtures/public/availability_search_response.json": {
-            "status": "PRESENTING",
-            "dialogue_response": "Here are the appointment times available to request.",
-            "slots": [
-                {
-                    "id": "slot_contract_0829_1230",
-                    "start_iso": "2026-08-29T12:30:00-05:00",
-                    "end_iso": "2026-08-29T13:15:00-05:00",
-                    "display": "Sat, Aug 29 at 12:30 PM",
-                    "location_address": "820 Lakeview Dr, Austin, TX",
-                    "recurrence_available": True,
-                }
-            ],
-            "unavailable_windows": [],
+            "start_date": "2026-08-29",
+            "end_date": "2026-09-11",
+            "duration_mins": 45,
+            "slots": [public_slot],
         },
         "fixtures/public/lesson_request_requested.json": {
             "notifications": [],
             "id": "req_contract_pending",
             "invite_token": "invite_sofia_0826",
-            "slot": {
-                "id": "slot_contract_0829_1230",
-                "start_iso": "2026-08-29T12:30:00-05:00",
-                "end_iso": "2026-08-29T13:15:00-05:00",
-                "display": "Sat, Aug 29 at 12:30 PM",
-                "location_address": "820 Lakeview Dr, Austin, TX",
-                "recurrence_available": True,
-            },
+            "slot": public_slot,
             "status": "requested",
             "requested_at_iso": "2026-08-28T16:30:00",
             "confirmation": None,
@@ -174,14 +166,7 @@ def build_contract_artifacts() -> dict[str, Any]:
             ],
             "id": "req_contract_confirmed",
             "invite_token": "invite_sofia_0826",
-            "slot": {
-                "id": "slot_contract_0829_1230",
-                "start_iso": "2026-08-29T12:30:00-05:00",
-                "end_iso": "2026-08-29T13:15:00-05:00",
-                "display": "Sat, Aug 29 at 12:30 PM",
-                "location_address": "820 Lakeview Dr, Austin, TX",
-                "recurrence_available": True,
-            },
+            "slot": public_slot,
             "status": "confirmed",
             "requested_at_iso": "2026-08-28T16:30:00",
             "confirmation": {
@@ -195,14 +180,14 @@ def build_contract_artifacts() -> dict[str, Any]:
             "notifications": [],
             "id": "req_contract_alternatives",
             "invite_token": "invite_sofia_0826",
-            "slot": {
-                "id": "slot_contract_0829_1230",
-                "start_iso": "2026-08-29T12:30:00-05:00",
-                "end_iso": "2026-08-29T13:15:00-05:00",
-                "display": "Sat, Aug 29 at 12:30 PM",
-                "location_address": "820 Lakeview Dr, Austin, TX",
-                "recurrence_available": True,
-            },
+            "slot": public_slot,
+            "alternative_slots": [{
+                **public_slot,
+                "id": "slot_contract_0903_1600",
+                "start_iso": "2026-09-03T16:00:00-05:00",
+                "end_iso": "2026-09-03T16:45:00-05:00",
+                "display": "Thu, Sep 3 at 4:00 PM",
+            }],
             "status": "needs_new_times",
             "requested_at_iso": "2026-08-28T16:30:00",
             "confirmation": None,
@@ -570,6 +555,8 @@ This directory contains generated OpenAPI and curated JSON fixtures for frontend
 
 Public fixtures represent token-scoped client invite flows. They must not include raw instructor IDs,
 raw client IDs, private schedule details, internal appointment IDs, or provider error payloads.
+Client slots share the offer ID, start and end times, display label, duration, and address. The
+request response identifies the selected slot separately from the choices.
 
 ## Client Invite Public API
 
@@ -581,12 +568,15 @@ started with `SWIM_ENABLE_DEMO_DATA=true`, the seeded invite token is `invite_so
 | --- | --- | --- | --- |
 | `getInvite` | `GET /client-invites/{token}` | none | `ClientInviteEnvelopeResponse` |
 | `submitIntake` | `POST /client-invites/{token}/intake` | `ClientInviteIntake` | `ClientInviteEnvelopeResponse` |
-| `findAvailableSlots` | `POST /client-invites/{token}/slots` | `ClientInviteAvailabilityRequest` | `ClientInviteAvailabilityResponse` |
+| `findAvailableSlots` | `POST /client-invites/{token}/availability/search` | `ClientInviteAvailabilityRangeRequest` | `ClientInviteAvailabilityRangeResponse` |
 | `requestLessonSlot` | `POST /client-invites/{token}/lesson-requests` | `ClientInviteLessonRequestCreate` | `ClientInviteLessonRequestResponse` |
 | `getLessonRequestStatus` | `GET /lesson-requests/{request_token}` | none | `ClientInviteLessonRequestResponse` |
+| `selectAlternativeSlot` | `POST /lesson-requests/{request_token}/select-alternative` | `ClientInviteAlternativeSelectionRequest` | `ClientInviteLessonRequestResponse` |
 | `getCalendarLinks` | `GET /lesson-requests/{request_token}/calendar-links` | none | `ClientInviteCalendarLinks` |
 
 Calendar clients can download `GET /calendar/{request_token}.ics` after the request is confirmed.
+The compatibility `/client-invites/{token}/slots` endpoint handles one-time searches. A weekly
+search receives `UNSUPPORTED_RECURRENCE` with a prompt to choose one-time.
 Public errors use the shared `{ "error": { "code", "message", "details" } }` envelope and should not
 include private coach schedule identifiers or route provider payloads.
 
