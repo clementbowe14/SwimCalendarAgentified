@@ -28,17 +28,15 @@ from app.api_schemas import (
     PublicLessonRequestResponse,
     PublicRequestStatusResponse,
 )
-from app.api_services import (
-    create_public_lesson_request,
-    public_invite_response,
-)
 from app.client_invites import (
     get_client_calendar_ics,
     get_client_calendar_links,
     get_client_invite_envelope,
     get_client_lesson_request_status,
+    get_legacy_invite,
     get_legacy_request_status,
     request_client_invite_lesson_slot,
+    request_legacy_lesson_at_start,
     search_client_invite_availability_range,
     search_client_invite_slots,
     search_legacy_public_availability,
@@ -65,7 +63,7 @@ router = APIRouter(prefix="/api/public", tags=["public"])
     description="Use GET /api/public/client-invites/{token} for the invite envelope.",
 )
 def read_invite(token: str) -> PublicInviteResponse:
-    return public_invite_response(resolve_invite(token))
+    return get_legacy_invite(token)
 
 
 @router.post(
@@ -98,7 +96,7 @@ def create_invite_lesson_request(
     token: str,
     request: PublicLessonRequestCreate,
 ) -> PublicLessonRequestResponse:
-    return create_public_lesson_request(resolve_invite(token), request)
+    return request_legacy_lesson_at_start(token, request)
 
 
 @router.get(

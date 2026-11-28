@@ -27,6 +27,7 @@ from app.api_errors import (
     RoutingEstimateFailed as RoutingEstimateFailedApiError,
     RoutingProviderUnavailable as RoutingProviderUnavailableApiError,
     RoutingTimeout as RoutingTimeoutApiError,
+    SchedulingConflict,
     SlotOfferNotFound,
 )
 from app.external_calendar import CalendarBusySource, ExternalCalendarUnavailable
@@ -52,8 +53,12 @@ from app.api_schemas import (
     ClientInviteLocation,
     ClientInviteSlot,
     ClientInviteUnavailableWindow,
+    CoachProviderLocationResponse,
     PublicAvailabilitySearchRequest,
     PublicAvailabilitySearchResponse,
+    PublicInviteResponse,
+    PublicLessonRequestCreate,
+    PublicLessonRequestResponse,
     PublicRequestStatusResponse,
     PublicTimeSlotResponse,
 )
@@ -63,12 +68,14 @@ from app.provider_settings import (
     ProviderConfiguration,
     ProviderNotFound,
     ProviderSetupIncomplete,
+    load_provider_configuration,
     require_provider_setup,
     service_location_matches,
 )
 from app.public_tokens import (
     RANGE_SLOT_OFFER_PREFIX,
     InviteContext,
+    LessonRequestRecord,
     create_lesson_request,
     demo_invite_is_enabled,
     is_range_slot_offer,
@@ -101,6 +108,21 @@ _CONTROL_EXCEPTIONS = (asyncio.CancelledError, KeyboardInterrupt, SystemExit, Ge
 def get_client_invite_envelope(invite_token: str) -> ClientInviteEnvelopeResponse:
     invite = resolve_invite(invite_token)
     return _envelope_response(invite, _load_or_default_intake(invite))
+
+
+def get_legacy_invite(invite_token: str) -> PublicInviteResponse:
+    invite = resolve_invite(invite_token)
+    return PublicInviteResponse(
+        invite_token=invite.token,
+        instructor_name=invite.instructor_name,
+        business_name=invite.business_name,
+        location_label=invite.location_label,
+        service_name=invite.service_name,
+        service_location=_public_service_location(invite),
+        preferred_duration_mins=invite.preferred_duration_mins,
+        allowed_durations_mins=list(invite.allowed_durations_mins),
+        expires_at=invite.expires_at,
+    )
 
 
 def submit_client_invite_intake(
@@ -200,7 +222,7 @@ def search_legacy_public_availability(
         requested_date=result.start_date,
         duration_mins=request.duration_mins,
         location_label=result.location.address if is_facility else "Client pool",
-        available_slots=[legacy_slot_response(slot.start_time, slot.end_time) for slot in result.slots],
+        available_slots=[_legacy_slot_response(slot.start_time, slot.end_time) for slot in result.slots],
     )
 
 
@@ -400,32 +422,150 @@ def request_client_invite_lesson_slot(
     provider = _require_public_provider_setup(offer.instructor_id)
     _validate_current_facility_offer(offer, provider)
     policy = load_buffer_policy(invite.instructor_id, operation="client_invite_request_creation")
-    location = _validate_offer_occurrences(offer, policy, provider.timezone)
+    location = _validate_offer_occurrences(offer, policy, provider)
+    slot = TimeSlotDTO(
+        start_time=offer.slot_start,
+        end_time=offer.slot_end,
+        travel_time_mins=offer.travel_time_mins,
+        buffer_mins=offer.buffer_mins,
+        distance_miles=offer.distance_miles,
+    )
+    record = _create_request_for_slot(
+        invite, slot, location,
+        client_name=offer.client_name,
+        requested_date=offer.requested_date,
+        duration_mins=offer.duration_mins,
+        idempotency_key=idempotency_key,
+        offer=offer,
+    )
+    return _lesson_request_response(record.request_token)
+
+
+def request_legacy_lesson_at_start(
+    invite_token: str,
+    request: PublicLessonRequestCreate,
+) -> PublicLessonRequestResponse:
+    invite = resolve_invite(invite_token)
     try:
-        record = create_lesson_request(
+        provider = load_provider_configuration(invite.instructor_id)
+    except ProviderNotFound:
+        raise ResourceNotFound("The instructor could not be found.") from None
+    existing = resolve_lesson_request_by_idempotency_key(request.idempotency_key)
+    response_timezone = provider.timezone
+    uses_fallback_timezone = False
+    try:
+        if not provider.timezone or not provider.timezone.strip():
+            raise timezones.InvalidTimezoneError("Provider timezone is blank.")
+        requested_start = timezones.validate_local_datetime(request.slot_start, provider.timezone)
+        requested_date = requested_start.date()
+    except timezones.InvalidTimezoneError:
+        if existing is None or request.slot_start.utcoffset() is None:
+            raise ProviderSetupRequired(public=True) from None
+        requested_start = request.slot_start
+        requested_date = request.requested_date
+        response_timezone = "UTC"
+        uses_fallback_timezone = True
+    except (timezones.AmbiguousLocalTimeError, timezones.NonexistentLocalTimeError):
+        raise InvalidSchedulingRequest("The requested local time is invalid for the instructor timezone.") from None
+
+    notifications = []
+    if existing is not None:
+        _validate_legacy_request_replay(existing, invite, request, requested_start, requested_date)
+        record = existing
+        with db.SessionLocal() as session:
+            notifications = public_notifications(session, record.id)
+    else:
+        if not provider.setup_complete:
+            raise ProviderSetupRequired(public=True)
+        policy = load_buffer_policy(invite.instructor_id, operation="public_request_creation")
+        location, slot = _revalidate_requested_start(
+            provider,
+            requested_start,
+            request.duration_mins,
+            policy,
+            address=request.client_address,
+            at_facility=request.location_type == "facility",
+        )
+        if slot is None:
+            raise SchedulingConflict(details={
+                "requested_start": requested_start.isoformat(),
+                "requested_date": requested_date.isoformat(),
+            })
+        record = _create_request_for_slot(
+            invite, slot, location,
+            client_name=request.client_name,
+            requested_date=requested_date,
+            duration_mins=request.duration_mins,
+            idempotency_key=request.idempotency_key,
+        )
+
+    return PublicLessonRequestResponse(
+        notifications=notifications,
+        request_token=record.request_token,
+        status="pending",
+        selected_slot=_legacy_slot_response(
+            timezones.storage_to_local(record.selected_slot_start, response_timezone),
+            timezones.storage_to_local(record.selected_slot_end, response_timezone),
+            timezone_label="UTC" if uses_fallback_timezone else None,
+        ),
+        message="Your lesson request was sent to the instructor for confirmation.",
+    )
+
+
+def _validate_legacy_request_replay(
+    existing: LessonRequestRecord,
+    invite: InviteContext,
+    request: PublicLessonRequestCreate,
+    requested_start: datetime.datetime,
+    requested_date: datetime.date,
+) -> None:
+    if (
+        existing.invite_token != invite.token
+        or existing.instructor_id != invite.instructor_id
+        or existing.client_name != request.client_name
+        or (request.location_type != "facility" and existing.client_address != request.client_address)
+        or existing.requested_date != requested_date
+        or timezones.to_utc_storage(existing.selected_slot_start) != timezones.to_utc_storage(requested_start)
+        or existing.duration_mins != request.duration_mins
+        or existing.location_type != request.location_type
+    ):
+        raise IdempotencyConflict()
+
+
+def _create_request_for_slot(
+    invite: InviteContext,
+    slot: TimeSlotDTO,
+    location: LocationInfo,
+    *,
+    client_name: str,
+    requested_date: datetime.date,
+    duration_mins: int,
+    idempotency_key: str | None,
+    offer: InviteSlotOfferDB | None = None,
+) -> LessonRequestRecord:
+    try:
+        return create_lesson_request(
             invite_token=invite.token,
             instructor_id=invite.instructor_id,
-            client_name=offer.client_name,
+            client_name=client_name,
             client_address=location.address,
-            requested_date=offer.requested_date,
-            selected_slot_start=offer.slot_start,
-            selected_slot_end=offer.slot_end,
-            duration_mins=offer.duration_mins,
-            travel_time_mins=offer.travel_time_mins,
-            buffer_mins=offer.buffer_mins,
-            distance_miles=offer.distance_miles,
-            location_type=offer.location_type,
+            requested_date=requested_date,
+            selected_slot_start=slot.start_time,
+            selected_slot_end=slot.end_time,
+            duration_mins=duration_mins,
+            travel_time_mins=slot.travel_time_mins,
+            buffer_mins=slot.buffer_mins,
+            distance_miles=slot.distance_miles,
+            location_type="facility" if location.is_instructor_facility else "home",
             lat=location.lat,
             lng=location.lng,
             idempotency_key=idempotency_key,
-            recurrence=offer.recurrence,
-            recurrence_count=offer.recurrence_count,
-            original_slot_offer_id=offer.id,
-            expires_at=min(datetime.datetime.utcnow() + datetime.timedelta(hours=24), invite.expires_at),
+            recurrence=offer.recurrence if offer is not None else "single",
+            recurrence_count=offer.recurrence_count if offer is not None else 1,
+            original_slot_offer_id=offer.id if offer is not None else None,
         )
-    except db.IdempotencyKeyConflictError as exc:
-        raise IdempotencyConflict() from exc
-    return _lesson_request_response(record.request_token)
+    except db.IdempotencyKeyConflictError:
+        raise IdempotencyConflict() from None
 
 
 def get_client_lesson_request_status(request_token: str) -> ClientInviteLessonRequestResponse:
@@ -499,7 +639,7 @@ def select_client_lesson_request_alternative(
             lesson_request.instructor_id,
             operation="client_invite_alternative_selection",
         )
-        location = _validate_offer_occurrences(offer, policy, provider.timezone)
+        location = _validate_offer_occurrences(offer, policy, provider)
         lesson_request.slot_start = offer.slot_start
         lesson_request.slot_end = offer.slot_end
         lesson_request.requested_date = offer.requested_date
@@ -537,69 +677,68 @@ def get_client_calendar_ics(request_token: str) -> str:
     return calendar_ics(appointments)
 
 
-def _find_slots(
-    instructor_id: str,
-    requested_date: datetime.date,
-    client_address: str,
-    is_instructor_facility: bool,
+def _revalidate_requested_start(
+    provider: ProviderConfiguration,
+    requested_start: datetime.datetime,
     duration_mins: int,
-    buffer_policy: Optional[BufferPolicy] = None,
+    policy: BufferPolicy,
     *,
-    calendar_busy_source: CalendarBusySource | None = None,
-    requested_start: datetime.datetime | None = None,
-    target_location: LocationInfo | None = None,
-) -> list[TimeSlotDTO]:
+    address: str,
+    at_facility: bool,
+    location: LocationInfo | None = None,
+) -> tuple[LocationInfo, TimeSlotDTO | None]:
     try:
-        return tools.find_available_swim_slots(
-            instructor_id=instructor_id,
-            date_str=requested_date.isoformat(),
-            client_address=client_address,
-            is_instructor_facility=is_instructor_facility,
+        location = location or tools.resolve_availability_location(provider, address, at_facility)
+        slots = tools.find_available_swim_slots(
+            instructor_id=provider.id,
+            date_str=requested_start.date().isoformat(),
+            client_address=location.address,
+            is_instructor_facility=at_facility,
             duration_mins=duration_mins,
-            buffer_policy=buffer_policy,
-            calendar_busy_source=calendar_busy_source,
+            buffer_policy=policy,
             requested_start=requested_start,
-            target_location=target_location,
+            target_location=location,
         )
+        instant = timezones.to_utc_storage(requested_start)
+        return location, next((slot for slot in slots if timezones.to_utc_storage(slot.start_time) == instant), None)
     except ExternalCalendarUnavailable:
         pass
-    except GeocodeFailed as exc:
-        raise GeocodingFailedApiError({"field": "location.address"}) from exc
-    except RoutingTimeout as exc:
-        raise RoutingTimeoutApiError() from exc
-    except RoutingProviderUnavailable as exc:
-        raise RoutingProviderUnavailableApiError() from exc
-    except RoutingProviderNotConfigured as exc:
-        raise RoutingConfigurationError() from exc
-    except RouteEstimateFailed as exc:
-        raise RoutingEstimateFailedApiError() from exc
-    except ProviderSetupIncomplete as exc:
-        raise ProviderSetupRequired(public=True) from exc
+    except GeocodeFailed:
+        raise GeocodingFailedApiError({"field": "client_address"}) from None
+    except RoutingTimeout:
+        raise RoutingTimeoutApiError() from None
+    except RoutingProviderUnavailable:
+        raise RoutingProviderUnavailableApiError() from None
+    except RoutingProviderNotConfigured:
+        raise RoutingConfigurationError() from None
+    except RouteEstimateFailed:
+        raise RoutingEstimateFailedApiError() from None
+    except ProviderSetupIncomplete:
+        raise ProviderSetupRequired(public=True) from None
     except ValueError as exc:
         message = str(exc)
         if "not found" in message.lower():
-            raise ResourceNotFound("The instructor could not be found.") from exc
-        raise InvalidSchedulingRequest("The scheduling request could not be evaluated.") from exc
+            raise ResourceNotFound("The instructor could not be found.") from None
+        raise InvalidSchedulingRequest("The scheduling request could not be evaluated.") from None
     raise CalendarAvailabilityUnavailable() from None
 
 
 def _validate_offer_occurrences(
     offer: InviteSlotOfferDB,
     buffer_policy: BufferPolicy,
-    timezone_name: str,
+    provider: ProviderConfiguration,
 ) -> LocationInfo:
+    timezone_name = provider.timezone
     base_local = timezones.storage_to_local(offer.slot_start, timezone_name)
     count = offer.recurrence_count if offer.recurrence == "weekly" else 1
     if base_local.date() != offer.requested_date:
         raise InvalidSchedulingRequest("The selected lesson time is no longer available.")
     at_facility = offer.location_type == "facility"
+    location = None
     if at_facility or is_range_slot_offer(offer.id):
         location = LocationInfo(
             address=offer.location_address, lat=offer.lat, lng=offer.lng, is_instructor_facility=at_facility,
         )
-    else:
-        resolved = _resolve_location(offer.instructor_id, ClientInviteLocation(address=offer.location_address), False)
-        location = LocationInfo(**resolved.model_dump())
     for index in range(count):
         occurrence = base_local
         if offer.recurrence == "weekly":
@@ -613,19 +752,13 @@ def _validate_offer_occurrences(
                 raise InvalidSchedulingRequest(
                     "The selected lesson time is no longer available."
                 ) from exc
-        slots = _find_slots(
-            instructor_id=offer.instructor_id,
-            requested_date=occurrence.date(),
-            client_address=offer.client_address,
-            is_instructor_facility=offer.location_type == "facility",
-            duration_mins=offer.duration_mins,
-            buffer_policy=buffer_policy,
-            requested_start=occurrence,
-            target_location=location,
+        location, slot = _revalidate_requested_start(
+            provider, occurrence, offer.duration_mins, buffer_policy,
+            address=offer.location_address, at_facility=at_facility, location=location,
         )
-        occurrence_storage = timezones.to_utc_storage(occurrence)
-        if not any(timezones.to_utc_storage(slot.start_time) == occurrence_storage for slot in slots):
+        if slot is None:
             raise InvalidSchedulingRequest("The selected lesson time is no longer available.")
+    assert location is not None
     return location
 
 
@@ -651,46 +784,6 @@ def _require_public_provider_setup(instructor_id: str) -> ProviderConfiguration:
         raise ResourceNotFound("The instructor could not be found.") from exc
     except ProviderSetupIncomplete as exc:
         raise ProviderSetupRequired(public=True) from exc
-
-
-def _resolve_location(
-    instructor_id: str,
-    location: ClientInviteLocation,
-    is_facility: bool,
-) -> ClientInviteLocation:
-    try:
-        provider = require_provider_setup(instructor_id)
-    except ProviderNotFound as exc:
-        raise ResourceNotFound("The instructor could not be found.")
-    except ProviderSetupIncomplete as exc:
-        raise ProviderSetupRequired(public=True) from exc
-    if is_facility:
-        if provider.service_location is None:
-            raise ProviderSetupRequired(public=True)
-        return ClientInviteLocation(
-            address=provider.service_location.address,
-            lat=provider.service_location.lat,
-            lng=provider.service_location.lng,
-            is_instructor_facility=True,
-        )
-    try:
-        lat, lng = tools.routing_provider.geocode(location.address)
-    except GeocodeFailed as exc:
-        raise GeocodingFailedApiError({"field": "location.address"}) from exc
-    except RoutingTimeout as exc:
-        raise RoutingTimeoutApiError() from exc
-    except RoutingProviderUnavailable as exc:
-        raise RoutingProviderUnavailableApiError() from exc
-    except RoutingProviderNotConfigured as exc:
-        raise RoutingConfigurationError() from exc
-    except RouteEstimateFailed as exc:
-        raise RoutingEstimateFailedApiError() from exc
-    return ClientInviteLocation(
-        address=location.address,
-        lat=lat,
-        lng=lng,
-        is_instructor_facility=False,
-    )
 
 
 def _load_or_default_intake(invite: InviteContext) -> ClientInviteIntake:
@@ -723,20 +816,19 @@ def _envelope_response(invite: InviteContext, intake: ClientInviteIntake) -> Cli
         instructor_name=invite.instructor_name,
         business_name=invite.business_name,
         service_name=invite.service_name,
-        service_location=(
-            {
-                "address": invite.service_location.address,
-                "lat": invite.service_location.lat,
-                "lng": invite.service_location.lng,
-            }
-            if invite.service_location is not None
-            else None
-        ),
+        service_location=_public_service_location(invite),
         expires_at_iso=invite.expires_at,
         intake=intake,
         preferred_duration_mins=invite.preferred_duration_mins,
         allowed_durations_mins=list(invite.allowed_durations_mins),
     )
+
+
+def _public_service_location(invite: InviteContext) -> CoachProviderLocationResponse | None:
+    service = invite.service_location
+    if service is None:
+        return None
+    return CoachProviderLocationResponse(address=service.address, lat=service.lat, lng=service.lng)
 
 
 def _project_authoritative_facility_intake(
@@ -1022,7 +1114,7 @@ def _display_slot(
     )
 
 
-def legacy_slot_response(
+def _legacy_slot_response(
     start: datetime.datetime,
     end: datetime.datetime,
     *,

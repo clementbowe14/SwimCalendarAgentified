@@ -4,8 +4,7 @@ import datetime as dt
 
 from fastapi.testclient import TestClient
 
-from app import db, timezones
-import app.client_invites as client_invites
+from app import db, timezones, tools
 from app.models import (
     AppointmentDB,
     InstructorDB,
@@ -220,24 +219,23 @@ def test_public_weekly_request_rejects_nonexistent_dst_occurrence_without_insert
         before_count = session.query(LessonRequestDB).count()
         session.commit()
 
+    checked_dates = []
+
     def available_slot_for_date(
-        *, requested_date: dt.date, duration_mins: int, **_kwargs
+        *, date_str: str, requested_start: dt.datetime, duration_mins: int, **_kwargs
     ) -> list[TimeSlotDTO]:
-        local_start = timezones.validate_local_datetime(
-            dt.datetime.combine(requested_date, dt.time(2, 30)),
-            timezone_name,
-        )
+        checked_dates.append(date_str)
         return [
             TimeSlotDTO(
-                start_time=local_start,
-                end_time=local_start + dt.timedelta(minutes=duration_mins),
+                start_time=requested_start,
+                end_time=requested_start + dt.timedelta(minutes=duration_mins),
                 travel_time_mins=10,
                 buffer_mins=10,
                 distance_miles=3.0,
             )
         ]
 
-    monkeypatch.setattr(client_invites, "_find_slots", available_slot_for_date)
+    monkeypatch.setattr(tools, "find_available_swim_slots", available_slot_for_date)
 
     response = api_client.post(
         f"/api/public/client-invites/{INVITE_TOKEN}/lesson-requests",
@@ -249,6 +247,7 @@ def test_public_weekly_request_rejects_nonexistent_dst_occurrence_without_insert
         "code": "INVALID_SCHEDULING_REQUEST",
         "message": "The selected lesson time is no longer available.",
     }
+    assert checked_dates == ["2027-02-21", "2027-02-28", "2027-03-07"]
     with db.SessionLocal() as session:
         assert session.query(LessonRequestDB).count() == before_count
 
