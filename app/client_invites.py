@@ -48,6 +48,7 @@ from app.api_schemas import (
     ClientInviteLocation,
     ClientInviteSlot,
     ClientInviteUnavailableWindow,
+    PublicRequestStatusResponse,
 )
 from app.availability_search import search_one_time_availability
 from app.models import AppointmentDB, InviteIntakeDB, InviteSlotOfferDB, LessonRequestDB, LocationInfo, TimeSlotDTO
@@ -66,6 +67,7 @@ from app.public_tokens import (
     is_range_slot_offer,
     require_active_invite,
     require_active_search_offer,
+    require_public_lesson_request,
     require_unprovisioned_invite_instructor,
     resolve_invite,
     resolve_lesson_request_by_idempotency_key,
@@ -323,6 +325,24 @@ def request_client_invite_lesson_slot(
 
 def get_client_lesson_request_status(request_token: str) -> ClientInviteLessonRequestResponse:
     return _lesson_request_response(request_token)
+
+
+def get_legacy_request_status(request_token: str) -> PublicRequestStatusResponse:
+    with db.SessionLocal() as session:
+        request = require_public_lesson_request(session, request_token)
+        status = _public_request_status(request)
+        messages = {
+            "requested": "Your lesson request is waiting for instructor confirmation.",
+            "confirmed": "Your lesson request was confirmed by the instructor.",
+            "needs_new_times": "The instructor needs you to choose new lesson times.",
+            "expired": "This lesson request has expired. Please choose a new time.",
+        }
+        return PublicRequestStatusResponse(
+            request_token=request.request_token,
+            status="pending" if status == "requested" else status,
+            message=messages[status],
+            notifications=public_notifications(session, request.id),
+        )
 
 
 def select_client_lesson_request_alternative(
@@ -761,9 +781,6 @@ def _lesson_request_response(request_token: str) -> ClientInviteLessonRequestRes
         duration_mins=request.duration_mins,
         location_address=request.client_address,
     )
-    status = _public_request_status(request.status)
-    if _is_expired(request):
-        status = "expired"
     confirmation = _confirmation_response(request, appointments) if appointments else None
     with db.SessionLocal() as session:
         notifications = public_notifications(session, request.id)
@@ -771,7 +788,7 @@ def _lesson_request_response(request_token: str) -> ClientInviteLessonRequestRes
         id=request.request_token,
         invite_token=request.invite_token,
         slot=slot,
-        status=status,
+        status=_public_request_status(request),
         requested_at_iso=request.created_at,
         alternative_slots=_alternative_slot_responses(request),
         confirmation=confirmation,
@@ -782,14 +799,7 @@ def _lesson_request_response(request_token: str) -> ClientInviteLessonRequestRes
 def _load_request_and_appointments(request_token: str) -> tuple[LessonRequestDB, list[AppointmentDB]]:
     session = db.SessionLocal()
     try:
-        request = session.query(LessonRequestDB).filter_by(request_token=request_token).first()
-        if (
-            request is None
-            or request.invite is None
-            or not demo_invite_is_enabled(request.invite)
-            or request.invite.revoked_at is not None
-        ):
-            raise LessonRequestNotFound()
+        request = require_public_lesson_request(session, request_token)
         appointments = (
             session.query(AppointmentDB)
             .filter_by(request_id=request.id, instructor_id=request.instructor_id,
@@ -952,10 +962,12 @@ def _instructor_response_timezone(instructor_id: str) -> tuple[str, bool]:
         return "UTC", False
 
 
-def _public_request_status(status: str) -> str:
-    if status in {"accepted", "confirmed"}:
+def _public_request_status(request: LessonRequestDB) -> str:
+    if _is_expired(request):
+        return "expired"
+    if request.status in {"accepted", "confirmed"}:
         return "confirmed"
-    if status in {"alternatives_sent", "declined", "cancelled"}:
+    if request.status in {"alternatives_sent", "declined", "cancelled"}:
         return "needs_new_times"
     return "requested"
 

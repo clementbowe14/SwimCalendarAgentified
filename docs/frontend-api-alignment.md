@@ -41,13 +41,14 @@ Neglected frontend tests by screen/component:
 
 ## Client Invite
 
-Current API calls wired or expected:
+The frontend uses the canonical client invite workflow.
 
 - `GET /api/public/client-invites/{token}` for invite envelope loading.
 - `POST /api/public/client-invites/{token}/intake` for client-entered intake details.
-- `POST /api/public/client-invites/{token}/slots` for token-scoped availability search.
+- `POST /api/public/client-invites/{token}/availability/search` for token-scoped availability search.
 - `POST /api/public/client-invites/{token}/lesson-requests` for idempotent request creation.
 - `GET /api/public/lesson-requests/{request_token}` for request status.
+- `POST /api/public/lesson-requests/{request_token}/select-alternative` for selecting a replacement time.
 - `GET /api/public/lesson-requests/{request_token}/calendar-links` for calendar handoff.
 - `GET /api/public/calendar/{request_token}.ics` for direct ICS download.
 

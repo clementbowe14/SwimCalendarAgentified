@@ -84,7 +84,6 @@ from app.api_schemas import (
     PublicInviteResponse,
     PublicLessonRequestCreate,
     PublicLessonRequestResponse,
-    PublicRequestStatusResponse,
     PublicTimeSlotResponse,
     TimeSlotResponse,
     ClientInviteCalendarLinks,
@@ -134,7 +133,6 @@ from app.public_tokens import (
     create_lesson_request,
     is_range_slot_offer,
     resolve_lesson_request_by_idempotency_key,
-    resolve_lesson_request,
 )
 from app.routing import (
     GeocodeFailed,
@@ -2260,22 +2258,6 @@ def _public_lesson_request_replay_response(
     )
 
 
-def get_public_request_status(request_token: str) -> PublicRequestStatusResponse:
-    record = resolve_lesson_request(request_token)
-    from app.notifications import public_notifications
-    with db.SessionLocal() as session:
-        notifications = public_notifications(session, record.id)
-    status = _legacy_public_request_status(record.status)
-    if record.status != "confirmed" and record.expires_at <= datetime.utcnow():
-        status = "expired"
-    return PublicRequestStatusResponse(
-        request_token=record.request_token,
-        status=status,
-        message=_legacy_public_request_message(status),
-        notifications=notifications,
-    )
-
-
 def _load_coach_lesson_request(
     instructor_id: str,
     request_token: str,
@@ -2310,24 +2292,6 @@ def _mark_lesson_request_status(request_id: str, status: str) -> None:
         session.commit()
     finally:
         session.close()
-
-
-def _legacy_public_request_status(status: str) -> str:
-    if status in {"accepted", "confirmed"}:
-        return "confirmed"
-    if status in {"alternatives_sent", "declined", "cancelled"}:
-        return "needs_new_times"
-    return "pending"
-
-
-def _legacy_public_request_message(status: str) -> str:
-    if status == "confirmed":
-        return "Your lesson request was confirmed by the instructor."
-    if status == "needs_new_times":
-        return "The instructor needs you to choose new lesson times."
-    if status == "expired":
-        return "This lesson request has expired. Please choose a new time."
-    return "Your lesson request is waiting for instructor confirmation."
 
 
 def _find_slots(
