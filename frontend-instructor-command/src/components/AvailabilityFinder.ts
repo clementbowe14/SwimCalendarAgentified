@@ -188,7 +188,7 @@ function renderSlot(slot: TimeSlotDTO, timezone: string): string {
       <div>
         <strong>${escapeHtml(formatShortDate(slot.start_time, timezone))} ${escapeHtml(time)}</strong>
         <span>${escapeHtml(slotSafetyFacts(slot) + distance)}</span>
-        <p>${escapeHtml(slotExplanation(slot))}</p>
+        <p>${escapeHtml(slotExplanation(slot, timezone))}</p>
       </div>
       <button class="secondary-action" type="button" data-slot-id="${escapeHtml(slot.id)}" data-calendar-focus="slot:${escapeHtml(slot.id)}">Book lesson</button>
     </article>

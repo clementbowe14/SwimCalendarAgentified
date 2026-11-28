@@ -61,6 +61,17 @@ def test_committed_contract_artifacts_are_current():
     assert check_contracts() == []
 
 
+def test_provider_range_contract_exposes_evidence_on_authenticated_slots():
+    openapi = _load_json(CONTRACT_ROOT / "openapi.json")
+    operation = openapi["paths"]["/api/coach/availability/search"]["post"]
+    assert operation["security"] == [{"CoachSessionCookie": []}]
+    schemas = openapi["components"]["schemas"]
+    slots = schemas["CoachAvailabilityRangeResponse"]["properties"]["available_slots"]
+    assert slots["items"]["$ref"] == "#/components/schemas/CoachAvailabilitySlotResponse"
+    slot = schemas["CoachAvailabilitySlotResponse"]["properties"]
+    assert {"distance_miles", "travel_time_mins", "buffer_mins", "evidence"} <= set(slot)
+
+
 def test_google_calendar_oauth_contract():
     openapi = _load_json(CONTRACT_ROOT / "openapi.json")
     start = openapi["paths"]["/api/coach/calendar-connections/google/authorize"]["post"]

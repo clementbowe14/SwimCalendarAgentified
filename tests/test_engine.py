@@ -94,6 +94,14 @@ def test_first_lesson_start_location(engine, routing):
     dist, travel = routing.get_distance_and_travel_time((main_loc.lat, main_loc.lng), (target_loc.lat, target_loc.lng))
     expected_earliest = engine.apply_15min_ceiling(day_start + datetime.timedelta(minutes=travel))
     assert first_slot.start_time == expected_earliest
+    evidence = first_slot.evidence
+    assert evidence is not None
+    assert (evidence.from_shift_start, evidence.free_at, evidence.gap_end_at) == (True, day_start, day_end)
+    assert evidence.ready_at == day_start + datetime.timedelta(minutes=travel)
+    assert evidence.search_start_at is None
+    assert evidence.rounded_start_at == (first_slot.start_time if evidence.ready_at < expected_earliest else None)
+    assert slots[1].evidence.rounded_start_at is None
+    assert evidence.outbound is None
 
 
 class RecordingRoutingProvider(BaseRoutingProvider):

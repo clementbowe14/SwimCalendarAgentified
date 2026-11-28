@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Callable, List, Optional, Tuple
 
 from app import timezones
-from app.models import LocationInfo, TimeSlotDTO
+from app.models import LocationInfo, SlotFeasibilityEvidence, SlotOutboundEvidence, TimeSlotDTO
 from app.routing import BaseRoutingProvider
 
 
@@ -314,29 +314,38 @@ class SwimSchedulerConstraintEngine:
                 return slots
             gap_start = matching_start
         transition = self.inbound_transition(position, target_coords)
-        raw_start = max(gap_start, position.free_at + transition.duration)
+        ready_at = max(day_start, position.free_at + transition.duration)
+        rounded_ready_at = self.buffer_policy.ceil_datetime(ready_at, self.timezone_name, allow_repeated_hour=True)
+        raw_start = max(gap_start, ready_at)
         current_candidate = self.buffer_policy.ceil_datetime(raw_start, self.timezone_name, allow_repeated_hour=True)
+        search_start_at = gap_start if gap_start > rounded_ready_at else None
+        was_filtered_out = False
         # A locationless blocker is still a temporal boundary. Location only
         # controls whether outbound travel to the next event must fit.
         while current_candidate + lesson_delta <= latest_gap_end:
             candidate_end = current_candidate + lesson_delta
             if slot_filter is not None and not slot_filter(current_candidate, candidate_end):
+                was_filtered_out = True
                 current_candidate += increment
                 continue
+            if was_filtered_out:
+                search_start_at = current_candidate
+                was_filtered_out = False
+            outbound = None
             if next_coords is not None:
                 route_departure = outbound_departure_time or candidate_end
                 route_deadline = outbound_deadline or next_start_time
-                fits = self._outbound_fits(target_coords, next_coords, route_departure, route_deadline)
+                outbound = self._outbound_evidence(target_coords, next_coords, route_departure, route_deadline)
                 if (
-                    not fits and outbound_departure_time is not None
+                    outbound is None and outbound_departure_time is not None
                     and next_shift_start is not None and route_deadline >= next_shift_start
                     and next_coords == base_coordinates
                 ):
                     # The return can finish before the first locationless block.
-                    fits = self._outbound_fits(
+                    outbound = self._outbound_evidence(
                         target_coords, base_coordinates, candidate_end, min(next_start_time, next_shift_start),
                     )
-                if not fits:
+                if outbound is None:
                     current_candidate += increment
                     continue
 
@@ -347,6 +356,17 @@ class SwimSchedulerConstraintEngine:
                     travel_time_mins=transition.travel_mins,
                     buffer_mins=transition.buffer_mins,
                     distance_miles=transition.distance_miles,
+                    evidence=SlotFeasibilityEvidence(
+                        free_at=position.free_at,
+                        from_shift_start=position.is_shift_start,
+                        ready_at=ready_at,
+                        search_start_at=search_start_at,
+                        rounded_start_at=(
+                            current_candidate if current_candidate == rounded_ready_at and current_candidate > ready_at else None
+                        ),
+                        gap_end_at=latest_gap_end,
+                        outbound=outbound,
+                    ),
                 )
             )
             if slot_limit is not None and len(slots) == slot_limit:
@@ -355,20 +375,27 @@ class SwimSchedulerConstraintEngine:
 
         return slots
 
-    def _outbound_fits(
+    def _outbound_evidence(
         self,
         origin: Tuple[float, float],
         destination: Tuple[float, float],
         departure: datetime.datetime,
         deadline: datetime.datetime,
-    ) -> bool:
+    ) -> SlotOutboundEvidence | None:
         if departure > deadline:
-            return False
+            return None
         distance, travel = self.routing.get_distance_and_travel_time(
             origin, destination, departure_time=departure,
         )
         buffer = self.buffer_policy.distance_buffer_minutes(distance)
-        return departure + datetime.timedelta(minutes=travel + buffer) <= deadline
+        if departure + datetime.timedelta(minutes=travel + buffer) > deadline:
+            return None
+        return SlotOutboundEvidence(
+            departure_at=departure,
+            deadline_at=deadline,
+            travel_mins=travel,
+            buffer_mins=buffer,
+        )
 
 
 def event_coordinates(event: dict) -> Optional[Tuple[float, float]]:

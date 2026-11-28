@@ -1024,12 +1024,31 @@ class LocationInfo(BaseModel):
     lng: float
     is_instructor_facility: bool = False
 
+
+class SlotOutboundEvidence(BaseModel):
+    departure_at: datetime
+    deadline_at: datetime
+    travel_mins: int
+    buffer_mins: int
+
+
+class SlotFeasibilityEvidence(BaseModel):
+    free_at: datetime
+    from_shift_start: bool
+    ready_at: datetime
+    search_start_at: datetime | None
+    rounded_start_at: datetime | None
+    gap_end_at: datetime
+    outbound: SlotOutboundEvidence | None
+
+
 class TimeSlotDTO(BaseModel):
     start_time: datetime
     end_time: datetime
     travel_time_mins: int
     buffer_mins: int
     distance_miles: float
+    evidence: SlotFeasibilityEvidence | None = None
 
     def format_display(self) -> str:
         return f"{self.start_time.strftime('%I:%M %p')} - {self.end_time.strftime('%I:%M %p')} (Travel: {self.travel_time_mins}m, Buffer: {self.buffer_mins}m, Dist: {self.distance_miles:.1f}mi)"

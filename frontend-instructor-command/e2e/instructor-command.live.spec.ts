@@ -149,7 +149,13 @@ test.describe("instructor command real-backend integration", () => {
       available_slots: expect.any(Array),
     });
     expect(results.available_slots.length).toBeGreaterThan(0);
+    expect(results.available_slots[0].evidence).toMatchObject({
+      free_at: expect.any(String),
+      ready_at: expect.any(String),
+      gap_end_at: expect.any(String),
+    });
     await expect(page.getByRole("heading", { name: `${results.available_slots.length} safe options` })).toBeVisible();
+    await expect(page.locator(".slot-card").first()).toContainText("Travel and buffer clear");
 
     const blockedDate = shiftIsoDate(request.start_date, 10);
     const coachRequest = page.context().request;
@@ -356,14 +362,20 @@ test.describe("instructor command real-backend integration", () => {
 
     for (const width of [375, 320]) {
       await page.setViewportSize({ width, height: 720 });
-      const overflow = await page.evaluate(() => Math.max(
-        document.documentElement.scrollWidth - document.documentElement.clientWidth,
-        document.body.scrollWidth - document.body.clientWidth,
-      ));
+      // Read one layout while background requests can rerender Settings.
+      const { overflow, controlHeights } = await page.evaluate(() => ({
+        overflow: Math.max(
+          document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          document.body.scrollWidth - document.body.clientWidth,
+        ),
+        controlHeights: Array.from(
+          document.querySelectorAll("[data-provider-form] :is(input, select, button)"),
+          (control) => control.getBoundingClientRect().height,
+        ),
+      }));
       expect(overflow).toBeLessThanOrEqual(1);
-      for (const control of await page.locator("[data-provider-form] input, [data-provider-form] select, [data-provider-form] button").all()) {
-        expect((await control.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
-      }
+      expect(controlHeights.length).toBeGreaterThan(0);
+      expect(Math.min(...controlHeights)).toBeGreaterThanOrEqual(44);
     }
   });
 

@@ -17,7 +17,7 @@ from app.external_calendar import MAX_BUSY_QUERY_WINDOW, CalendarBusyInterval, C
 from app.google_calendar_busy_source_factory import GoogleCalendarBusySourceFactory
 from app.models import AppointmentDB, InstructorDB, ProviderAccountDB, ProviderWorkingHoursDB
 from app.routing_providers import MapboxRoutingProvider
-from app.routing import RoutingTimeout
+from app.routing import RouteEstimate, RoutingTimeout
 from app.scheduler_settings import InvalidSchedulerPolicy
 
 
@@ -122,6 +122,65 @@ def test_bounded_search_filters_whole_slots_and_applies_internal_and_google_busy
     geocode.assert_not_called()
 
 
+def test_provider_evidence_reports_the_used_transitions(provider, monkeypatch):
+    previous = _block("previous", "2026-11-24T09:00:00-06:00", "2026-11-24T10:00:00-06:00", located=True)
+    previous.lat = 30.29
+    blocker = _block("personal", "2026-11-24T11:15:00-06:00", "2026-11-24T11:45:00-06:00")
+    following = _block("following", "2026-11-24T12:00:00-06:00", "2026-11-24T13:00:00-06:00", located=True)
+    following.lat = 30.31
+    with db.SessionLocal.begin() as session:
+        session.add_all([previous, blocker, following])
+    route = Mock(side_effect=[RouteEstimate(1.25, 3, 180, "test"), RouteEstimate(2.0, 5, 300, "test")])
+    monkeypatch.setattr(tools.routing_provider, "estimate_route", route)
+
+    response = provider.post(PATH, json={
+        **REQUEST, "end_date": REQUEST["start_date"],
+        "windows": [{"days": ["tuesday"], "start_time": "10:30", "end_time": "11:00"}],
+    })
+
+    assert response.status_code == 200, response.text
+    [slot] = response.json()["available_slots"]
+    assert slot["start_iso"] == "2026-11-24T10:30:00-06:00"
+    assert (slot["travel_time_mins"], slot["buffer_mins"], slot["distance_miles"]) == (3, 10, 1.25)
+    assert slot["evidence"] == {
+        "free_at": "2026-11-24T16:00:00Z",
+        "from_shift_start": False,
+        "ready_at": "2026-11-24T16:13:00Z",
+        "search_start_at": "2026-11-24T16:30:00Z",
+        "rounded_start_at": None,
+        "gap_end_at": "2026-11-24T17:15:00Z",
+        "outbound": {
+            "departure_at": "2026-11-24T17:45:00Z",
+            "deadline_at": "2026-11-24T18:00:00Z",
+            "travel_mins": 5,
+            "buffer_mins": 10,
+        },
+    }
+    assert route.call_count == 2
+
+
+def test_provider_evidence_reports_the_later_window_when_travel_rules_out_the_first(provider, monkeypatch):
+    _set_clock(monkeypatch, datetime.fromisoformat("2026-11-24T13:00:00+00:00"))
+    monkeypatch.setattr(tools.routing_provider, "geocode", Mock(return_value=(30.29, -97.75)))
+    route = Mock(return_value=RouteEstimate(1.25, 3, 180, "test"))
+    monkeypatch.setattr(tools.routing_provider, "estimate_route", route)
+    response = provider.post(PATH, json={
+        **REQUEST, "end_date": REQUEST["start_date"], "limit": 1,
+        "is_instructor_facility": False, "client_address": "20 Main Street",
+        "windows": [
+            {"days": ["tuesday"], "start_time": "08:00", "end_time": "08:30"},
+            {"days": ["tuesday"], "start_time": "10:30", "end_time": "11:00"},
+        ],
+    })
+    assert response.status_code == 200, response.text
+    [slot] = response.json()["available_slots"]
+    assert slot["start_iso"] == "2026-11-24T10:30:00-06:00"
+    assert slot["evidence"]["ready_at"] == "2026-11-24T14:03:00Z"
+    assert slot["evidence"]["search_start_at"] == "2026-11-24T16:30:00Z"
+    assert slot["evidence"]["rounded_start_at"] is None
+    assert route.call_count == 1
+
+
 def test_home_is_geocoded_once_across_multiple_days(provider, monkeypatch):
     coords = (30.255, -97.655)
     geocode = Mock(return_value=coords)
@@ -175,6 +234,9 @@ def test_rounding_after_a_blocker_can_offer_the_repeated_hour(provider, monkeypa
     assert starts == [
         "2026-11-01T01:00:00-06:00", "2026-11-01T01:15:00-06:00", "2026-11-01T01:30:00-06:00",
     ]
+    evidence = response.json()["available_slots"][0]["evidence"]
+    assert evidence["search_start_at"] is None
+    assert evidence["rounded_start_at"] == "2026-11-01T07:00:00Z"
     booked = provider.post("/api/coach/bookings", json={
         "client_name": "Repeated hour client", "client_address": SERVICE_ADDRESS,
         "start_time": starts[0], "duration_mins": 30, "is_instructor_facility": True,
