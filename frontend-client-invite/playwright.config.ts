@@ -37,7 +37,7 @@ const modeConfig: Record<ClientInviteE2EMode, Pick<PlaywrightTestConfig, "testMa
     projects: browserProjects("http://127.0.0.1:3001"),
   },
   intercepted: {
-    testMatch: ["**/calendar-handoff.spec.ts", "**/http-bootstrap.spec.ts"],
+    testMatch: ["**/alternative-recovery.spec.ts", "**/calendar-handoff.spec.ts", "**/http-bootstrap.spec.ts"],
     webServer: {
       command: "npm run dev -- --port 3003 --strictPort",
       url: "http://127.0.0.1:3003",
