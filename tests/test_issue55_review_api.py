@@ -70,8 +70,8 @@ def test_stale_facility_alternative_is_rejected_before_any_mutation(
             client_name=lesson_request.client_name,
             client_address=stale_address,
             requested_date=requested_date,
-            slot_start=start,
-            slot_end=end,
+            slot_start=start + dt.timedelta(hours=1),
+            slot_end=end + dt.timedelta(hours=1),
             duration_mins=45,
             location_type="facility",
             location_address=stale_address,
@@ -129,7 +129,7 @@ def test_alternative_workflow_requires_provider_setup_before_status_mutation(
 
     response = authenticated_api_client.post(
         "/api/coach/lesson-requests/req_sofia_pending_0820/alternatives",
-        json={},
+        json={"slot_ids": ["slot_unused"]},
     )
 
     assert response.status_code == 409, response.text

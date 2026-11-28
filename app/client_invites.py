@@ -13,6 +13,7 @@ from app import db, timezones, tools
 from app.calendar_handoff import calendar_ics, calendar_links
 from app.notifications import public_notifications
 from app.api_errors import (
+    AlternativeSelectionConflict,
     AvailabilitySearchBudgetExceeded,
     CalendarAvailabilityUnavailable,
     CalendarLinksUnavailable,
@@ -20,7 +21,6 @@ from app.api_errors import (
     IdempotencyConflict,
     InvalidSchedulingRequest,
     LessonRequestExpired,
-    LessonRequestNotFound,
     ProviderSetupRequired,
     ResourceNotFound,
     RoutingConfigurationError,
@@ -77,14 +77,15 @@ from app.public_tokens import (
     InviteContext,
     LessonRequestRecord,
     create_lesson_request,
-    demo_invite_is_enabled,
     is_range_slot_offer,
     require_active_invite,
+    require_active_lesson_request_invite,
     require_active_search_offer,
     require_public_lesson_request,
     require_unprovisioned_invite_instructor,
     resolve_invite,
     resolve_lesson_request_by_idempotency_key,
+    retire_alternative_offers,
 )
 from app.routing import (
     GeocodeFailed,
@@ -599,29 +600,7 @@ def select_client_lesson_request_alternative(
 ) -> ClientInviteLessonRequestResponse:
     session = db.SessionLocal()
     try:
-        lesson_request = (
-            session.query(LessonRequestDB)
-            .filter_by(request_token=request_token)
-            .with_for_update()
-            .first()
-        )
-        if (
-            lesson_request is None
-            or lesson_request.invite is None
-            or not demo_invite_is_enabled(lesson_request.invite)
-            or lesson_request.invite.revoked_at is not None
-        ):
-            raise LessonRequestNotFound()
-        has_appointment = (
-            session.query(AppointmentDB.id)
-            .filter_by(request_id=lesson_request.id)
-            .first()
-            is not None
-        )
-        if lesson_request.status not in {"pending", "alternatives_sent"} or has_appointment:
-            raise InvalidSchedulingRequest("Confirmed lesson requests cannot select another time.")
-        if _is_expired(lesson_request):
-            raise LessonRequestExpired()
+        lesson_request = require_public_lesson_request(session, request_token, lock=True)
         offer = (
             session.query(InviteSlotOfferDB)
             .filter(
@@ -630,12 +609,22 @@ def select_client_lesson_request_alternative(
                 InviteSlotOfferDB.invite_token == lesson_request.invite_token,
                 InviteSlotOfferDB.instructor_id == lesson_request.instructor_id,
                 InviteSlotOfferDB.offer_kind == "alternative",
-                InviteSlotOfferDB.expires_at > datetime.datetime.utcnow(),
             )
             .first()
         )
         if offer is None:
             raise SlotOfferNotFound()
+        if lesson_request.status in {"pending", "confirmed"} and lesson_request.original_slot_offer_id == offer.id:
+            return _lesson_request_response(request_token)
+        if _is_expired(lesson_request):
+            raise LessonRequestExpired()
+        if lesson_request.status == "confirmed" or session.query(AppointmentDB.id).filter_by(
+            request_id=lesson_request.id, instructor_id=lesson_request.instructor_id,
+        ).first() is not None:
+            raise InvalidSchedulingRequest("Confirmed lesson requests cannot select another time.")
+        if lesson_request.status != "alternatives_sent" or offer.expires_at <= datetime.datetime.utcnow():
+            raise AlternativeSelectionConflict()
+        require_active_lesson_request_invite(session, lesson_request)
         provider = _require_public_provider_setup(lesson_request.instructor_id)
         _validate_current_facility_offer(offer, provider)
         policy = load_buffer_policy(
@@ -643,6 +632,13 @@ def select_client_lesson_request_alternative(
             operation="client_invite_alternative_selection",
         )
         location = _validate_offer_occurrences(offer, policy, provider)
+        invite = require_active_lesson_request_invite(session, lesson_request, lock=True)
+        now = datetime.datetime.utcnow()
+        if lesson_request.expires_at <= now:
+            raise LessonRequestExpired()
+        if offer.expires_at <= now:
+            raise AlternativeSelectionConflict()
+        retire_alternative_offers(session, lesson_request, now)
         lesson_request.slot_start = offer.slot_start
         lesson_request.slot_end = offer.slot_end
         lesson_request.requested_date = offer.requested_date
@@ -658,10 +654,10 @@ def select_client_lesson_request_alternative(
         lesson_request.validation_failure_details = None
         lesson_request.validation_failed_at = None
         lesson_request.expires_at = min(
-            datetime.datetime.utcnow() + datetime.timedelta(hours=24),
-            lesson_request.invite.expires_at,
+            now + datetime.timedelta(hours=24),
+            invite.expires_at,
         )
-        lesson_request.updated_at = datetime.datetime.utcnow()
+        lesson_request.updated_at = now
         session.commit()
     finally:
         session.close()
@@ -1154,7 +1150,12 @@ def _public_request_status(request: LessonRequestDB) -> str:
 
 
 def _alternative_slot_responses(request: LessonRequestDB) -> list[ClientInviteSlot]:
-    if request.status != "alternatives_sent":
+    now = datetime.datetime.utcnow()
+    if (
+        request.status != "alternatives_sent"
+        or request.expires_at <= now
+        or request.invite.expires_at <= now
+    ):
         return []
     session = db.SessionLocal()
     try:
@@ -1166,6 +1167,7 @@ def _alternative_slot_responses(request: LessonRequestDB) -> list[ClientInviteSl
                 instructor_id=request.instructor_id,
                 offer_kind="alternative",
             )
+            .filter(InviteSlotOfferDB.expires_at > now)
             .order_by(InviteSlotOfferDB.slot_start.asc())
             .all()
         )

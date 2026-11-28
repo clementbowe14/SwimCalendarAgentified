@@ -580,7 +580,7 @@ def confirm_lesson_request(
 @router.post("/lesson-requests/{request_token}/alternatives", response_model=CoachLessonRequestActionResponse)
 def request_lesson_alternatives(
     request_token: str,
-    request: CoachLessonRequestAlternativesRequest = CoachLessonRequestAlternativesRequest(),
+    request: CoachLessonRequestAlternativesRequest,
     coach: CoachContext = Depends(get_current_coach),
 ) -> CoachLessonRequestActionResponse:
     return request_alternatives_for_coach_lesson_request(coach.instructor_id, request_token, request)

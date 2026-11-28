@@ -2723,12 +2723,19 @@
           },
           "slot_ids": {
             "items": {
+              "maxLength": 160,
+              "minLength": 1,
               "type": "string"
             },
+            "maxItems": 5,
+            "minItems": 1,
             "title": "Slot Ids",
             "type": "array"
           }
         },
+        "required": [
+          "slot_ids"
+        ],
         "title": "CoachLessonRequestAlternativesRequest",
         "type": "object"
       },
@@ -6242,13 +6249,11 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/CoachLessonRequestAlternativesRequest",
-                "default": {
-                  "slot_ids": []
-                }
+                "$ref": "#/components/schemas/CoachLessonRequestAlternativesRequest"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
