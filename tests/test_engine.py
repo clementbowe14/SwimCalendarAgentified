@@ -98,7 +98,9 @@ def test_first_lesson_start_location(engine, routing):
     assert evidence is not None
     assert (evidence.from_shift_start, evidence.free_at, evidence.gap_end_at) == (True, day_start, day_end)
     assert evidence.ready_at == day_start + datetime.timedelta(minutes=travel)
-    assert evidence.rounded_ready_at == first_slot.start_time
+    assert evidence.search_start_at is None
+    assert evidence.rounded_start_at == (first_slot.start_time if evidence.ready_at < expected_earliest else None)
+    assert slots[1].evidence.rounded_start_at is None
     assert evidence.outbound is None
 
 

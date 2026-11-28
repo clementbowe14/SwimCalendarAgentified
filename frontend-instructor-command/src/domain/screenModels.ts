@@ -105,12 +105,17 @@ export function slotExplanation(slot: TimeSlotDTO, timeZone?: string): string {
     return day === slotDate ? time : `${day} at ${time}`;
   };
   const origin = evidence.from_shift_start ? "Shift starts at" : "Free from";
+  const ready = new Date(evidence.ready_at);
+  const readyRelation = ready.getUTCSeconds() || ready.getUTCMilliseconds() ? "just after" : "by";
   const details = [
     `${origin} ${timeLabel(evidence.free_at)}.`,
-    `Travel and buffer clear by ${timeLabel(evidence.ready_at)}.`,
+    `Travel and buffer clear ${readyRelation} ${timeLabel(evidence.ready_at)}.`,
   ];
-  if (evidence.rounded_ready_at !== evidence.ready_at) {
-    details.push(`Rounded to ${timeLabel(evidence.rounded_ready_at)}.`);
+  if (evidence.search_start_at) {
+    details.push(`This search allows starts from ${timeLabel(evidence.search_start_at)}.`);
+  }
+  if (evidence.rounded_start_at) {
+    details.push(`Rounded to ${timeLabel(evidence.rounded_start_at)}.`);
   }
   const outbound = evidence.outbound;
   if (outbound?.deadline_at !== evidence.gap_end_at) {

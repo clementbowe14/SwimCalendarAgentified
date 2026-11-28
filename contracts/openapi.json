@@ -4390,17 +4390,37 @@
             "title": "Ready At",
             "type": "string"
           },
-          "rounded_ready_at": {
-            "format": "date-time",
-            "title": "Rounded Ready At",
-            "type": "string"
+          "rounded_start_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rounded Start At"
+          },
+          "search_start_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Search Start At"
           }
         },
         "required": [
           "free_at",
           "from_shift_start",
           "ready_at",
-          "rounded_ready_at",
+          "search_start_at",
+          "rounded_start_at",
           "gap_end_at",
           "outbound"
         ],

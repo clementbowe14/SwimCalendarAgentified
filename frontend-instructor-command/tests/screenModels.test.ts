@@ -59,7 +59,8 @@ test("Availability Finder builds backend-shaped slot requests and renders safety
     free_at: "2026-08-29T14:30:00Z",
     from_shift_start: false,
     ready_at: "2026-08-29T14:55:00Z",
-    rounded_ready_at: "2026-08-29T15:00:00Z",
+    search_start_at: "2026-08-29T15:00:00Z",
+    rounded_start_at: null,
     gap_end_at: "2026-08-29T16:30:00Z",
     outbound: {
       departure_at: "2026-08-29T17:00:00Z",
@@ -78,7 +79,7 @@ test("Availability Finder builds backend-shaped slot requests and renders safety
   assert.match(result.available_slots[0].start_time, /^2026-08-29T10:00:00-05:00$/);
   assert.match(html, /Travel 8 min/);
   assert.match(html, /15 min rounding/);
-  assert.match(html, /Travel and buffer clear by 9:55 AM CDT\. Rounded to 10:00 AM CDT\./);
+  assert.match(html, /Travel and buffer clear by 9:55 AM CDT\. This search allows starts from 10:00 AM CDT\./);
   assert.match(html, /This gap ends at 11:30 AM CDT\./);
   assert.match(html, /Leave at 12:00 PM CDT to allow 8 min for travel and 10 min for buffer before 12:30 PM CDT/);
 });
@@ -90,13 +91,14 @@ test("Finder evidence distinguishes the two occurrences of a repeated hour", () 
     evidence: {
       free_at: "2026-11-01T06:47:00Z",
       from_shift_start: false,
-      ready_at: "2026-11-01T06:57:00Z",
-      rounded_ready_at: "2026-11-01T07:00:00Z",
+      ready_at: "2026-11-01T06:57:01Z",
+      search_start_at: null,
+      rounded_start_at: "2026-11-01T07:00:00Z",
       gap_end_at: "2026-11-01T08:00:00Z",
       outbound: null,
     },
   }, "America/Chicago");
-  assert.match(explanation, /1:57 AM CDT\. Rounded to 1:00 AM CST\./);
+  assert.match(explanation, /clear just after 1:57 AM CDT\. Rounded to 1:00 AM CST\./);
 });
 
 test("Client Detail renders contact, availability, notes, and next lesson state", () => {

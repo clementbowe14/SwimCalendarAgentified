@@ -58,7 +58,8 @@ export type SlotFeasibilityEvidence = {
   free_at: string;
   from_shift_start: boolean;
   ready_at: string;
-  rounded_ready_at: string;
+  search_start_at: string | null;
+  rounded_start_at: string | null;
   gap_end_at: string;
   outbound: {
     departure_at: string;

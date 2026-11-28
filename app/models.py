@@ -1036,7 +1036,8 @@ class SlotFeasibilityEvidence(BaseModel):
     free_at: datetime
     from_shift_start: bool
     ready_at: datetime
-    rounded_ready_at: datetime
+    search_start_at: datetime | None
+    rounded_start_at: datetime | None
     gap_end_at: datetime
     outbound: SlotOutboundEvidence | None
 

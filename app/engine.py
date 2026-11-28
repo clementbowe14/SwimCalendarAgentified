@@ -354,7 +354,10 @@ class SwimSchedulerConstraintEngine:
                         free_at=position.free_at,
                         from_shift_start=position.is_shift_start,
                         ready_at=ready_at,
-                        rounded_ready_at=rounded_ready_at,
+                        search_start_at=gap_start if gap_start > rounded_ready_at else None,
+                        rounded_start_at=(
+                            current_candidate if current_candidate == rounded_ready_at and current_candidate > ready_at else None
+                        ),
                         gap_end_at=latest_gap_end,
                         outbound=outbound,
                     ),

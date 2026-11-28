@@ -146,7 +146,8 @@ def test_provider_evidence_reports_the_used_transitions(provider, monkeypatch):
         "free_at": "2026-11-24T16:00:00Z",
         "from_shift_start": False,
         "ready_at": "2026-11-24T16:13:00Z",
-        "rounded_ready_at": "2026-11-24T16:15:00Z",
+        "search_start_at": "2026-11-24T16:30:00Z",
+        "rounded_start_at": None,
         "gap_end_at": "2026-11-24T17:15:00Z",
         "outbound": {
             "departure_at": "2026-11-24T17:45:00Z",
@@ -211,6 +212,9 @@ def test_rounding_after_a_blocker_can_offer_the_repeated_hour(provider, monkeypa
     assert starts == [
         "2026-11-01T01:00:00-06:00", "2026-11-01T01:15:00-06:00", "2026-11-01T01:30:00-06:00",
     ]
+    evidence = response.json()["available_slots"][0]["evidence"]
+    assert evidence["search_start_at"] is None
+    assert evidence["rounded_start_at"] == "2026-11-01T07:00:00Z"
     booked = provider.post("/api/coach/bookings", json={
         "client_name": "Repeated hour client", "client_address": SERVICE_ADDRESS,
         "start_time": starts[0], "duration_mins": 30, "is_instructor_facility": True,
