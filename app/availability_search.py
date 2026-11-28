@@ -189,8 +189,11 @@ def search_one_time_availability(
             raise AvailabilitySearchBudgetExceeded() from None
         raise
     finally:
-        calendar_busy_source = None
-        build_calendar_source = None
+        try:
+            calendar_busy_source = build_calendar_source = None
+        except BaseException:
+            calendar_busy_source = build_calendar_source = None
+            raise
 
     slots: list[TimeSlotDTO] = []
     if policy is not None:

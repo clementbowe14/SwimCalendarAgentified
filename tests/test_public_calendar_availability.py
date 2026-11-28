@@ -356,6 +356,37 @@ def test_compatibility_windows_require_the_whole_lesson_and_keep_the_original_wi
     assert result.json()["unavailable_windows"] == [{"id": "narrow", "label": "Thu 14:00-14:30"}]
 
 
+def test_compatibility_windows_accept_unpadded_hours_and_repeated_weekdays(api_client):
+    window = {"id": "morning", "days": ["Thu", "Thu"], "start_time": "8:00", "end_time": "13:00"}
+    response = api_client.post(SLOTS_PATH, json={**SLOT_PAYLOAD, "windows": [window]})
+    assert response.status_code == 200, response.text
+    assert response.json()["slots"]
+
+
+def test_compatibility_facility_alias_keeps_its_own_offer(api_client, monkeypatch):
+    envelope = api_client.get(f"/api/public/client-invites/{INVITE}").json()
+    facility = envelope["service_location"]
+    monkeypatch.setattr(tools.routing_provider, "geocode", lambda _address: (facility["lat"], facility["lng"]))
+    searches = [
+        api_client.post(SLOTS_PATH, json={**BASE_PAYLOAD, "location": {"address": "facility"}}),
+        api_client.post(SLOTS_PATH, json={**BASE_PAYLOAD, "location": {"address": facility["address"]}}),
+    ]
+    for response in searches:
+        assert response.status_code == 200, response.text
+
+    at_facility = searches[0].json()["slots"][0]
+    at_home = next(slot for slot in searches[1].json()["slots"] if slot["start_iso"] == at_facility["start_iso"])
+    assert at_facility["id"] != at_home["id"]
+    selected = api_client.post(
+        f"/api/public/client-invites/{INVITE}/lesson-requests", json={"slot_id": at_facility["id"]},
+    )
+    assert selected.status_code == 200, selected.text
+    with db.SessionLocal() as session:
+        request = session.query(LessonRequestDB).filter_by(request_token=selected.json()["id"]).one()
+        assert request.location_type == "facility"
+        assert request.client_address == facility["address"]
+
+
 def test_legacy_weekly_search_gives_a_one_time_recovery_without_creating_offers(api_client, monkeypatch):
     _connect()
     factory = _mock_google(monkeypatch, Mock(return_value=CalendarBusySnapshot("verified", ())))
@@ -410,6 +441,38 @@ def test_inflight_invite_revocation_stops_calendar_search(api_client, monkeypatc
         assert session.query(InviteSlotOfferDB).count() == total_offers
 
 
+@pytest.mark.parametrize("path,payload", [
+    (SLOTS_PATH, SLOT_PAYLOAD),
+    (LEGACY_PATH, LEGACY_PAYLOAD),
+    (RANGE_PATH, {**RANGE_PAYLOAD, "client_address": ADDRESS, "is_instructor_facility": False}),
+])
+@pytest.mark.parametrize("field,status,code", [
+    ("revoked_at", 404, "INVITE_NOT_FOUND"),
+    ("expires_at", 410, "INVITE_EXPIRED"),
+])
+def test_public_search_rechecks_invite_before_calendar_io(api_client, monkeypatch, path, payload, field, status, code):
+    _set_range_clock(monkeypatch, "2026-08-20T05:00:00+00:00")
+    _connect()
+    factory = _mock_google(monkeypatch, Mock(return_value=CalendarBusySnapshot("verified", ())))
+    geocode = tools.routing_provider.geocode
+
+    def invalidate_during_geocoding(address):
+        with db.SessionLocal.begin() as session:
+            setattr(session.get(InviteTokenDB, INVITE), field, datetime(2025, 1, 1))
+        return geocode(address)
+
+    monkeypatch.setattr(tools.routing_provider, "geocode", invalidate_during_geocoding)
+    with db.SessionLocal() as session:
+        total_offers = session.query(InviteSlotOfferDB).count()
+    response = api_client.post(path, json=payload)
+
+    assert response.status_code == status, response.text
+    assert response.json()["error"]["code"] == code
+    factory.assert_not_called()
+    with db.SessionLocal() as session:
+        assert session.query(InviteSlotOfferDB).count() == total_offers
+
+
 def test_legacy_instructor_without_an_account_keeps_working(api_client, monkeypatch):
     factory = _mock_google(monkeypatch, Mock())
     with db.SessionLocal.begin() as session:
@@ -447,8 +510,9 @@ def test_offer_invite_lock_allows_notification_foreign_key_check(migrated_postgr
 
 
 @pytest.mark.parametrize(("path", "payload"), [(SLOTS_PATH, SLOT_PAYLOAD), (LEGACY_PATH, LEGACY_PAYLOAD)])
+@pytest.mark.parametrize("empty_result", [False, True], ids=["result", "empty-result"])
 def test_invite_search_retries_if_calendar_is_enabled_during_legacy_search(
-    api_client, monkeypatch, path, payload
+    api_client, monkeypatch, path, payload, empty_result
 ):
     with db.SessionLocal.begin() as session:
         account = session.query(ProviderAccountDB).filter_by(instructor_id="inst_001").one()
@@ -460,7 +524,7 @@ def test_invite_search_retries_if_calendar_is_enabled_during_legacy_search(
         slots = find(*args, **kwargs)
         seed_demo_provider_account()
         _connect()
-        return slots
+        return [] if empty_result else slots
 
     monkeypatch.setattr(tools, "slots_for_working_day", provision_after_search)
 

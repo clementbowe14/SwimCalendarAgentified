@@ -39,6 +39,7 @@ from app.api_schemas import (
     ClientInviteAvailabilityResponse,
     ClientInviteAvailabilityRangeRequest,
     ClientInviteAvailabilityRangeResponse,
+    ClientInviteAvailabilityWindow,
     ClientInviteCalendarLinks,
     ClientInviteEnvelopeResponse,
     ClientInviteIntake,
@@ -144,20 +145,17 @@ def search_client_invite_slots(
         criteria = _single_day_search_request(
             request.client_name, request.requested_date, request.duration_mins, address,
             is_facility=request.location.is_instructor_facility or address.casefold() == "facility",
-            windows=[
-                {
-                    "days": [WEEKDAY_ABBREVIATIONS.get(day.casefold(), day.casefold()) for day in window.days],
-                    "start_time": window.start_time,
-                    "end_time": window.end_time,
-                }
-                for window in request.windows
-            ],
+            windows=_normalize_compatibility_windows(request.windows),
         )
         _, slots = _search_invite_availability(
-            invite, criteria, build_calendar_source=build_calendar_source, compatibility_day=True,
+            invite, criteria, build_calendar_source=build_calendar_source, single_day_request=request,
         )
     finally:
-        del build_calendar_source
+        try:
+            build_calendar_source = None
+        except BaseException:
+            build_calendar_source = None
+            raise
     return ClientInviteAvailabilityResponse(
         status="PRESENTING",
         dialogue_response="Here are the appointment times available to request.",
@@ -180,10 +178,14 @@ def search_legacy_public_availability(
             windows=[],
         )
         result, _ = _search_invite_availability(
-            invite, criteria, build_calendar_source=build_calendar_source, compatibility_day=True, issue_offers=False,
+            invite, criteria, build_calendar_source=build_calendar_source, issue_offers=False,
         )
     finally:
-        del build_calendar_source
+        try:
+            build_calendar_source = None
+        except BaseException:
+            build_calendar_source = None
+            raise
     return PublicAvailabilitySearchResponse(
         status="PRESENTING",
         requested_date=result.start_date,
@@ -191,6 +193,23 @@ def search_legacy_public_availability(
         location_label=result.location.address if is_facility else "Client pool",
         available_slots=[legacy_slot_response(slot.start_time, slot.end_time) for slot in result.slots],
     )
+
+
+def _normalize_compatibility_windows(windows: list[ClientInviteAvailabilityWindow]) -> list[dict]:
+    normalized = []
+    try:
+        for window in windows:
+            days = {day.casefold() for day in window.days}
+            start_hour, start_minute = map(int, window.start_time.split(":"))
+            end_hour, end_minute = map(int, window.end_time.split(":"))
+            normalized.append({
+                "days": sorted({WEEKDAY_ABBREVIATIONS.get(day, day) for day in days}),
+                "start_time": datetime.time(start_hour, start_minute).isoformat(timespec="minutes"),
+                "end_time": datetime.time(end_hour, end_minute).isoformat(timespec="minutes"),
+            })
+    except ValueError:
+        raise InvalidSchedulingRequest("Check the availability search fields.", details={"field": "windows"}) from None
+    return normalized
 
 
 def _single_day_search_request(
@@ -226,7 +245,11 @@ def search_client_invite_availability_range(
     try:
         result, slots = _search_invite_availability(invite, request, build_calendar_source=build_calendar_source)
     finally:
-        del build_calendar_source
+        try:
+            build_calendar_source = None
+        except BaseException:
+            build_calendar_source = None
+            raise
     return ClientInviteAvailabilityRangeResponse(
         start_date=result.start_date, end_date=result.end_date, duration_mins=request.duration_mins,
         slots=slots,
@@ -238,9 +261,10 @@ def _search_invite_availability(
     request: ClientInviteAvailabilityRangeRequest,
     *,
     build_calendar_source: _CalendarSourceBuilder | None,
-    compatibility_day: bool = False,
+    single_day_request: ClientInviteAvailabilityRequest | None = None,
     issue_offers: bool = True,
 ) -> tuple[AvailabilityRange, list[ClientInviteSlot]]:
+    compatibility_day = single_day_request is not None or not issue_offers
     try:
         if not compatibility_day and request.duration_mins not in invite.allowed_durations_mins:
             raise InvalidSchedulingRequest("Choose one of the available appointment lengths.")
@@ -253,18 +277,22 @@ def _search_invite_availability(
         )
         if not issue_offers or not result.slots:
             with result.session_factory() as session:
-                if result.slots and build_calendar_source is None:
+                if compatibility_day and build_calendar_source is None:
                     require_unprovisioned_invite_instructor(session, invite.instructor_id)
                 require_active_invite(session, invite.token, instructor_id=invite.instructor_id)
             return result, []
 
         location = ClientInviteLocation(**result.location.model_dump())
-        persisted_request = ClientInviteAvailabilityRequest(
-            client_name=request.client_name,
-            location=location,
-            requested_date=result.start_date,
-            duration_mins=request.duration_mins,
-        )
+        if single_day_request is not None:
+            # Older offer IDs depend on the original location input. The row uses the resolved location.
+            persisted_request = single_day_request.model_copy(update={"recurrence": "single"})
+        else:
+            persisted_request = ClientInviteAvailabilityRequest(
+                client_name=request.client_name,
+                location=location,
+                requested_date=result.start_date,
+                duration_mins=request.duration_mins,
+            )
         offers = []
         for slot in result.slots:
             offer_request = persisted_request.model_copy(update={"requested_date": slot.start_time.date()})
@@ -294,7 +322,11 @@ def _search_invite_availability(
             raise AvailabilitySearchBudgetExceeded() from None
         raise
     finally:
-        del build_calendar_source
+        try:
+            build_calendar_source = None
+        except BaseException:
+            build_calendar_source = None
+            raise
     raise CalendarAvailabilityUnavailable() from None
 
 

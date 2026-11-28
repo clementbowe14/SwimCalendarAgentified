@@ -4,6 +4,7 @@ from functools import partial
 
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import PlainTextResponse
+from sqlalchemy.orm import Session
 from starlette.datastructures import State
 
 from app import db
@@ -49,6 +50,7 @@ from app.external_calendar import CalendarBusySource
 from app.models import ProviderAccountDB
 from app.public_tokens import (
     InviteContext,
+    require_active_invite,
     resolve_invite,
 )
 
@@ -179,9 +181,20 @@ def _invite_calendar_builder(
         with db.SessionLocal() as session:
             owner = session.query(ProviderAccountDB.id).filter_by(instructor_id=invite.instructor_id).scalar()
         # A legacy instructor without a provider account cannot have an external connection.
-        yield partial(google_calendar_availability_source, state, invite.instructor_id) if owner else None
+        yield partial(_calendar_source_for_active_invite, state, invite) if owner else None
     finally:
         permits.release()
+
+
+def _calendar_source_for_active_invite(
+    state: State, invite: InviteContext, sessions: Callable[[], Session]
+) -> CalendarBusySource:
+    try:
+        with sessions() as session:
+            require_active_invite(session, invite.token, instructor_id=invite.instructor_id)
+        return google_calendar_availability_source(state, invite.instructor_id, sessions)
+    finally:
+        del state, invite
 
 
 @router.post("/client-invites/{token}/lesson-requests", response_model=ClientInviteLessonRequestResponse)
