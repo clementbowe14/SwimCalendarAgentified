@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 import hashlib
 import json
@@ -33,6 +34,7 @@ from app.google_calendar_availability_fence import (
     GoogleCalendarAvailabilityFence,
     lock_current_google_calendar_availability_fence,
 )
+from app.google_calendar_busy_source_factory import _classify_direct_control_exception, _raise_control_exception
 from app.api_schemas import (
     PROVIDER_WEEKDAYS,
     ClientInviteAvailabilityRequest,
@@ -93,6 +95,7 @@ WEEKLY_OCCURRENCE_COUNT = 4
 WEEKDAY_ABBREVIATIONS = {day[:3]: day for day in PROVIDER_WEEKDAYS}
 HOME_POOL_ADDRESS_PROMPT = "Enter home pool address"
 _CalendarSourceBuilder = Callable[[Callable[[], Session]], CalendarBusySource]
+_CONTROL_EXCEPTIONS = (asyncio.CancelledError, KeyboardInterrupt, SystemExit, GeneratorExit)
 
 
 def get_client_invite_envelope(invite_token: str) -> ClientInviteEnvelopeResponse:
@@ -265,6 +268,32 @@ def search_client_invite_availability_range(
 
 
 def _search_invite_availability(
+    invite: InviteContext,
+    request: ClientInviteAvailabilityRangeRequest,
+    *,
+    build_calendar_source: _CalendarSourceBuilder | None,
+    single_day_request: ClientInviteAvailabilityRequest | None = None,
+    issue_offers: bool = True,
+) -> tuple[AvailabilityRange, list[ClientInviteSlot]]:
+    try:
+        try:
+            return _evaluate_invite_availability(
+                invite, request, build_calendar_source=build_calendar_source,
+                single_day_request=single_day_request, issue_offers=issue_offers,
+            )
+        finally:
+            try: build_calendar_source = None
+            except BaseException:
+                build_calendar_source = None
+                raise
+    except _CONTROL_EXCEPTIONS as interrupted:
+        if interrupted.__cause__ is None and interrupted.__context__ is None and not interrupted.args:
+            raise
+        control, exit_code = _classify_direct_control_exception(interrupted)
+    _raise_control_exception(control, system_exit_code=exit_code)
+
+
+def _evaluate_invite_availability(
     invite: InviteContext,
     request: ClientInviteAvailabilityRangeRequest,
     *,

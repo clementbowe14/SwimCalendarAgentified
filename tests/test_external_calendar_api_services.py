@@ -249,7 +249,7 @@ def test_public_compatibility_search_tracebacks_release_calendar_builder(monkeyp
     monkeypatch.setattr(client_invites, "require_active_invite", Mock())
     error_type = CalendarAvailabilityUnavailable if interrupt_line is None else KeyboardInterrupt
     interrupted = False
-    target = client_invites._search_invite_availability
+    target = client_invites._evaluate_invite_availability
 
     if interrupt_line is not None:
         source_lines, start = inspect.getsourcelines(target)

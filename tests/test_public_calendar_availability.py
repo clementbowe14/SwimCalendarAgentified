@@ -14,7 +14,7 @@ from app.api_schemas import PublicAvailabilitySearchRequest
 from app.auth import seed_demo_provider_account
 from app.calendar_connections import replace_google_calendar_connection
 from app.calendar_credentials import CalendarCredentialCipher
-from app.external_calendar import CalendarBusyInterval, CalendarBusySnapshot
+from app.external_calendar import CalendarBusyInterval, CalendarBusySnapshot, ExternalCalendarTimeout
 from app.google_calendar_busy_source_factory import GoogleCalendarBusySourceFactory
 from app.google_calendar_availability_source import GoogleCalendarAvailabilitySource
 from app.models import AppointmentDB, InstructorDB, InviteSlotOfferDB, InviteTokenDB, LessonRequestDB, ProviderAccountDB, ProviderWorkingHoursDB
@@ -514,38 +514,61 @@ def test_shared_public_search_releases_its_source_on_calendar_interruption(api_c
     assert "query_calendar_busy_snapshot" in _check_calendar_source_traceback(captured.value)
 
 
-@pytest.mark.parametrize("target,line_fragment", [
-    (availability_search._read_busy_periods, "start = min("),
-    (availability_search._read_busy_periods, "return periods"),
-    (tools.query_scheduling_calendar, "try:"),
-    (tools.query_scheduling_calendar, "query_handoff = source_handoff.copy()"),
-    (tools.query_scheduling_calendar, "try: _clear_optional_calendar_busy_source_handoff("),
-    (availability_search.search_one_time_availability, "try: source_handoff.clear()"),
+@pytest.mark.parametrize("target,line_fragment,provider_timeout", [
+    (availability_search._read_busy_periods, "start = min(", False),
+    (availability_search._read_busy_periods, "return periods", False),
+    (tools.query_scheduling_calendar, "try:", False),
+    (tools.query_scheduling_calendar, "query_handoff = source_handoff.copy()", False),
+    (tools.query_scheduling_calendar, "try: _clear_optional_calendar_busy_source_handoff(", False),
+    (availability_search.search_one_time_availability, "try: source_handoff.clear()", False),
+    (availability_search.search_one_time_availability, "try: source_handoff.clear()", True),
+    (client_invites._evaluate_invite_availability, "        pass", True),
 ])
 @pytest.mark.parametrize("interruption", [KeyboardInterrupt, asyncio.CancelledError])
 def test_public_calendar_source_is_released_at_scheduling_boundaries(
-    api_client, monkeypatch, target, line_fragment, interruption,
+    api_client, monkeypatch, target, line_fragment, provider_timeout, interruption,
 ):
     _connect()
-    _mock_google(monkeypatch, Mock(return_value=CalendarBusySnapshot("verified", ())))
+    query = Mock(
+        side_effect=ExternalCalendarTimeout() if provider_timeout else None,
+        return_value=CalendarBusySnapshot("verified", ()),
+    )
+    _mock_google(monkeypatch, query)
     lines, first_line = inspect.getsourcelines(target)
     target_line = first_line + next(i for i, line in enumerate(lines) if line_fragment in line)
     invite = resolve_invite(INVITE)
     request = PublicAvailabilitySearchRequest.model_validate(LEGACY_PAYLOAD)
+    interrupted = False
 
     def interrupt(frame, event, _arg):
+        nonlocal interrupted
         if event == "line" and frame.f_code is target.__code__ and frame.f_lineno == target_line:
+            interrupted = True
             raise interruption()
         return interrupt
 
-    with _invite_calendar_builder(api_client.app.state, invite) as builder:
-        try:
-            sys.settrace(interrupt)
-            with pytest.raises(interruption) as captured:
-                client_invites.search_legacy_public_availability(invite, request, build_calendar_source=builder)
-        finally:
-            sys.settrace(None)
-    assert target.__name__ in _check_calendar_source_traceback(captured.value)
+    def run_interrupted_search():
+        with _invite_calendar_builder(api_client.app.state, invite) as builder:
+            try:
+                sys.settrace(interrupt)
+                with pytest.raises(interruption) as captured:
+                    client_invites.search_legacy_public_availability(invite, request, build_calendar_source=builder)
+            finally:
+                sys.settrace(None)
+        return captured.value
+
+    # The trace hook can interrupt Python's own exception bookkeeping. Keep it off the test runner thread.
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        error = worker.submit(run_interrupted_search).result(timeout=10)
+    assert interrupted
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    frames = _check_calendar_source_traceback(error)
+    if provider_timeout:
+        query.assert_called_once()
+        assert target.__name__ not in frames
+    else:
+        assert target.__name__ in frames
 
 
 def _check_calendar_source_traceback(error):
