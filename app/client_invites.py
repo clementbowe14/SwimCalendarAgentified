@@ -158,6 +158,9 @@ def submit_client_invite_intake(
         existing.lng = intake.location.lng
         existing.is_instructor_facility = intake.location.is_instructor_facility
         existing.updated_at = datetime.datetime.utcnow()
+        session.flush()
+        # The intake write may have waited on a row lock while the invite expired.
+        require_active_invite(session, invite.token, instructor_id=invite.instructor_id)
         public_intake = _intake_response(existing)
     return _envelope_response(invite, public_intake)
 

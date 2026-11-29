@@ -1,11 +1,15 @@
 import re
 from base64 import urlsafe_b64decode
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from threading import Event
+from time import monotonic, sleep
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from sqlalchemy import text
 
-from app import client_invites, coach_invites, db
+from app import client_invites, coach_invites, db, public_tokens
 from app.auth import provision_provider_account
 from app.models import ClientDB, InstructorDB, InviteIntakeDB, InviteTokenDB
 from tests.conftest import login_coach
@@ -210,6 +214,52 @@ def test_intake_rechecks_revocation_before_writing(authenticated_api_client, mon
     assert response.status_code == 404, response.text
     with db.SessionLocal() as session:
         assert session.query(InviteIntakeDB).filter_by(invite_token=token).count() == 0
+
+
+def test_intake_blocked_by_existing_record_rolls_back_after_expiry(
+    authenticated_api_client, monkeypatch,
+):
+    client = authenticated_api_client
+    invite = _create(client)
+    token = invite["id"]
+    url = f"{PUBLIC_INVITES}/{token}/intake"
+    assert client.post(url, json=INTAKE).status_code == 200
+    expires_at = datetime.fromisoformat(invite["expires_at"].replace("Z", "+00:00")).replace(tzinfo=None)
+    expired = Event()
+
+    class InviteClock(datetime):
+        @classmethod
+        def utcnow(cls):
+            return expires_at if expired.is_set() else expires_at - timedelta(seconds=1)
+
+    monkeypatch.setattr(public_tokens, "datetime", InviteClock)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        with db.SessionLocal.begin() as blocker:
+            blocker.query(InviteIntakeDB).filter_by(invite_token=token).with_for_update().one()
+            blocker_pid = blocker.scalar(text("SELECT pg_backend_pid()"))
+            response = worker.submit(client.post, url, json={**INTAKE, "client_name": "Late update"})
+            deadline = monotonic() + 5
+            while monotonic() < deadline:
+                with db.engine.connect() as connection:
+                    waiting = connection.execute(text("""
+                        SELECT EXISTS (
+                            SELECT 1 FROM pg_stat_activity
+                            WHERE :blocker_pid = ANY(pg_blocking_pids(pid))
+                        )
+                    """), {"blocker_pid": blocker_pid}).scalar_one()
+                if waiting:
+                    break
+                sleep(0.01)
+            else:
+                pytest.fail("The intake update did not wait on the existing intake row.")
+            expired.set()
+        result = response.result(timeout=5)
+
+    assert result.status_code == 410, result.text
+    assert result.json()["error"]["code"] == "INVITE_EXPIRED"
+    with db.SessionLocal() as session:
+        intake = session.query(InviteIntakeDB).filter_by(invite_token=token).one()
+        assert intake.client_name == INTAKE["client_name"]
 
 
 def test_missing_copy_configuration_leaves_history_and_revocation_available(authenticated_api_client, monkeypatch):
