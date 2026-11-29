@@ -222,6 +222,13 @@ export type CoachLessonRequestActionResponse = {
   message: string;
 };
 
+export type CoachLessonRequestAlternativeSearchResponse = {
+  id: Id;
+  timezone: string;
+  client_availability_known: boolean;
+  slots: TimeSlotDTO[];
+};
+
 export type CoachLessonRequestConfirmResponse = {
   id: Id;
   status: "confirmed";
@@ -458,11 +465,12 @@ export type InstructorCommandApi = {
   getFinderClients(expectedInstructorId: Id): Promise<FinderClient[]>;
   searchAvailability(request: AvailabilityRangeRequest, expectedInstructorId: Id): Promise<AvailabilityRangeResult>;
   bookLesson(payload: BookLessonPayload): Promise<BookLessonResponse>;
-  confirmRequest(requestId: Id, slotId?: Id): Promise<CoachLessonRequestConfirmResponse>;
+  confirmRequest(requestId: Id, slotId?: Id, expectedRequestedSlotId?: Id): Promise<CoachLessonRequestConfirmResponse>;
   getEmailDeliveries(): Promise<CoachEmailDelivery[]>;
   resendEmailDelivery(delivery_id: Id): Promise<CoachEmailDelivery>;
   updateEmailDeliveryContact(delivery_id: Id, email: string): Promise<CoachEmailDelivery>;
   getAppointmentCalendarLinks(appointment_id: Id): Promise<CalendarLinks>;
   downloadCalendarIcs(calendar_url: string): Promise<Blob>;
-  requestAlternatives(request_id: Id, preferred_slot_ids: Id[]): Promise<LessonRequest | CoachLessonRequestActionResponse>;
+  searchRequestAlternatives(requestId: Id, expectedInstructorId: Id): Promise<CoachLessonRequestAlternativeSearchResponse>;
+  requestAlternatives(requestId: Id, slotIds: Id[], expectedInstructorId?: Id): Promise<CoachLessonRequestActionResponse>;
 };

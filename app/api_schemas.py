@@ -1007,6 +1007,7 @@ class CoachLessonRequestConfirmResponse(BaseModel):
 
 class CoachLessonRequestConfirmRequest(BaseModel):
     slot_id: Optional[str] = Field(default=None, min_length=1, max_length=160)
+    expected_requested_slot_id: Optional[str] = Field(default=None, min_length=1, max_length=160)
     idempotency_key: Optional[str] = Field(default=None, min_length=8, max_length=160)
 
 

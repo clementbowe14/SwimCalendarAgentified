@@ -7,6 +7,7 @@ import {
   MockInstructorCommandApi,
 } from "../src/api/instructorApi.js";
 import { providerDraftFromConfiguration } from "../src/domain/providerSettings.js";
+import { candidateSlots } from "../src/api/mockData.js";
 import type {
   BookingRequestDTO,
   CoachEmailDelivery,
@@ -592,8 +593,50 @@ test("HTTP instructor adapter posts the exact selected-alternative confirmation 
       assert.equal(calls[0].url, "http://api.test/api/coach/lesson-requests/request%2Fone/confirm");
       assert.equal(calls[0].init?.method, "POST");
       assert.deepEqual(JSON.parse(String(calls[0].init?.body)), { slot_id: "alternative/selected" });
+      await api.confirmRequest("request/one", "alternative/selected", "alternative/selected");
+      assert.deepEqual(JSON.parse(String(calls[1].init?.body)), {
+        slot_id: "alternative/selected",
+        expected_requested_slot_id: "alternative/selected",
+      });
     },
   );
+});
+
+test("HTTP instructor adapter searches and offers alternatives with protected exact JSON contracts", async () => {
+  const calls: FetchCall[] = [];
+  const api = new HttpInstructorCommandApi("http://api.test/api");
+  const search = {
+    id: "request/one",
+    timezone: "America/Chicago",
+    client_availability_known: true,
+    slots: [candidateSlots[1], candidateSlots[2]],
+  };
+  const action = {
+    id: "request/one",
+    status: "needs_alternatives",
+    appointment_id: null,
+    message: "The client can choose from these times.",
+  };
+  const slotIds = search.slots.map((slot) => slot.id);
+  await withMockFetch(calls, async (input) => jsonResponse(
+    requestUrl(input).endsWith("/search") ? search : action,
+  ), async () => {
+    assert.deepEqual(await api.searchRequestAlternatives("request/one", "instructor/one"), search);
+    assert.deepEqual(await api.requestAlternatives("request/one", slotIds, "instructor/one"), action);
+  });
+  assert.deepEqual(calls.map((call) => call.url), [
+    "http://api.test/api/coach/lesson-requests/request%2Fone/alternatives/search",
+    "http://api.test/api/coach/lesson-requests/request%2Fone/alternatives",
+  ]);
+  assert.deepEqual(calls.map(({ init }) => JSON.parse(String(init?.body))), [{}, { slot_ids: slotIds }]);
+  for (const { init } of calls) {
+    assert.equal(init?.method, "POST");
+    assert.equal(init?.credentials, "include");
+    assert.equal(headerValue(init?.headers, "content-type"), "application/json");
+    assert.equal(headerValue(init?.headers, "x-expected-instructor-id"), "instructor%2Fone");
+    assert.equal(headerValue(init?.headers, "x-csrf-protection"), "1");
+    assert.equal(headerValue(init?.headers, "authorization"), null);
+  }
 });
 
 test("HTTP instructor adapter refreshes, resends without a body, and corrects email delivery contact", async () => {

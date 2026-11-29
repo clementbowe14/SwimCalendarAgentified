@@ -684,6 +684,51 @@ def test_selected_expired_alternative_remains_confirmable_until_request_expiry(
     ]
 
 
+def test_guarded_confirmation_rechecks_the_displayed_slot_under_the_request_lock(
+    authenticated_api_client, monkeypatch,
+):
+    client = authenticated_api_client
+    original, *alternatives = _create_search_offer_ids(client)
+    created = client.post(
+        f"/api/public/client-invites/{db.SOFIA_INVITE_TOKEN}/lesson-requests", json={"slot_id": original},
+    )
+    assert created.status_code == 200, created.text
+    request_token = created.json()["id"]
+    prepare_calendar = api_services._prepare_confirmation_calendar
+    selected_id = None
+
+    def choose_during_confirmation_preflight(*args, **kwargs):
+        nonlocal selected_id
+        calendar = prepare_calendar(*args, **kwargs)
+        api_services.request_alternatives_for_coach_lesson_request(
+            "inst_001", request_token, CoachLessonRequestAlternativesRequest(slot_ids=alternatives[:2]),
+        )
+        offered = client_invites.get_client_lesson_request_status(request_token).alternative_slots[0]
+        selected = select_client_lesson_request_alternative(
+            request_token, ClientInviteAlternativeSelectionRequest(slot_id=offered.id),
+        )
+        selected_id = selected.slot.id
+        return calendar
+
+    monkeypatch.setattr(api_services, "_prepare_confirmation_calendar", choose_during_confirmation_preflight)
+    path = f"/api/coach/lesson-requests/{request_token}/confirm"
+    stale = client.post(path, json={"expected_requested_slot_id": original})
+    assert stale.status_code == 409, stale.text
+    assert stale.json()["error"]["code"] == "LESSON_REQUEST_CHANGED"
+    assert _appointment_count_for_request(request_token) == 0
+    assert _notification_count(request_token) == 0
+
+    monkeypatch.setattr(api_services, "_prepare_confirmation_calendar", prepare_calendar)
+    assert selected_id is not None
+    body = {"slot_id": selected_id, "expected_requested_slot_id": selected_id}
+    active = client.post(path, json=body)
+    assert active.status_code == 200, active.text
+    retry = client.post(path, json=body)
+    assert retry.status_code == 200, retry.text
+    assert active.json()["appointment_ids"] == retry.json()["appointment_ids"]
+    assert _appointment_count_for_request(request_token) == 1
+
+
 def test_a_saved_choice_can_still_be_confirmed_explicitly_after_republishing(authenticated_api_client):
     client = authenticated_api_client
     request_token, _, alternatives = _create_request_with_alternatives(client, alternative_count=1)

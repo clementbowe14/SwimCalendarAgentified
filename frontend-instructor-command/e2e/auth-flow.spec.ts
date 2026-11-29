@@ -1,4 +1,5 @@
 import { expect, type Page, type Request, type Route, test } from "@playwright/test";
+import type { LessonRequest } from "../src/api/types";
 import { agendaResponse } from "./agenda-fixture";
 import { finderClientList, finderSearchResult } from "./finder-fixture";
 
@@ -234,7 +235,9 @@ test.describe("MVP coach auth flow", () => {
     const confirmCall = api.protectedCalls().find((call) =>
       call.path.endsWith("/lesson-requests/req_live_1/confirm"),
     );
-    expect(confirmCall?.body).toEqual({ slot_id: "offer_alt_req_live_1" });
+    expect(confirmCall?.body).toEqual({
+      slot_id: "offer_alt_req_live_1", expected_requested_slot_id: "offer_alt_req_live_1",
+    });
     expect(api.protectedCalls().some((call) => call.path.endsWith("/approve"))).toBe(false);
   });
 
@@ -254,8 +257,234 @@ test.describe("MVP coach auth flow", () => {
     const confirmCall = api.protectedCalls().find((call) =>
       call.path.endsWith("/lesson-requests/req_live_1/confirm"),
     );
-    expect(confirmCall?.body).toEqual({ slot_id: "offer_alt_req_live_1" });
+    expect(confirmCall?.body).toEqual({
+      slot_id: "offer_alt_req_live_1", expected_requested_slot_id: "offer_alt_req_live_1",
+    });
     expect(api.protectedCalls().some((call) => call.path.endsWith("/calendar-links"))).toBe(false);
+  });
+
+  test("retries alternative search, replaces stale options, and refreshes the client's choice for Confirm", async ({ page }) => {
+    const api = await mockAuthenticatedCoachApi(page);
+    const baseline = commandCenterSnapshot([]);
+    const [request] = baseline.requests as LessonRequest[];
+    const replacement = request.alternative_slots[1];
+    let projected: LessonRequest = {
+      ...request, requested_slot: { ...request.requested_slot, id: "original-time" }, alternative_slots: [],
+    };
+    await page.route("**/api/coach/command-center/snapshot?*", (route) => route.fulfill({
+      json: {
+        ...baseline,
+        date: new URL(route.request().url()).searchParams.get("date"),
+        requests: [projected],
+      },
+    }));
+
+    const offerPath = "**/api/coach/lesson-requests/req_live_1/alternatives";
+    const searchPath = `${offerPath}/search`;
+    const staleSlot = { ...replacement, id: "stale-search-slot" };
+    const freshSlot = { ...replacement, id: "fresh-search-slot" };
+    const searchResults = [[], [staleSlot], [freshSlot]];
+    let releaseSearch!: () => void;
+    const searchGate = new Promise<void>((resolve) => { releaseSearch = resolve; });
+    let searchCalls = 0;
+    await page.route(searchPath, async (route) => {
+      searchCalls += 1;
+      if (searchCalls === 1) {
+        await searchGate;
+        await route.fulfill({ status: 503, json: apiError("SEARCH_UNAVAILABLE", "Try again.") });
+        return;
+      }
+      await route.fulfill({
+        json: { id: request.id, timezone: "America/Chicago", client_availability_known: false, slots: searchResults.shift() },
+      });
+    });
+
+    const offers: Array<{ slot_ids: string[] }> = [];
+    let releaseOffer!: () => void;
+    const offerGate = new Promise<void>((resolve) => { releaseOffer = resolve; });
+    await page.route(offerPath, async (route) => {
+      offers.push(route.request().postDataJSON());
+      if (offers.length === 1) {
+        await offerGate;
+        await route.fulfill({ status: 409, json: apiError("ALTERNATIVE_SLOT_CONTEXT_MISMATCH", "Search again.") });
+        return;
+      }
+      projected = { ...projected, status: "needs_alternatives", alternative_slots: [replacement] };
+      await route.fulfill({
+        json: { id: request.id, status: "needs_alternatives", message: "Request updated." },
+      });
+    });
+
+    await signInThroughUi(page);
+    await page.getByRole("button", { name: "Requests", exact: true }).click();
+    const searchStarted = page.waitForRequest(searchPath);
+    await page.getByRole("button", { name: "Alternatives" }).click();
+    const search = await searchStarted;
+    expect(search.postDataJSON()).toEqual({});
+    expect(await search.headerValue("x-expected-instructor-id")).toBe("inst_001");
+    const picker = page.getByRole("dialog", { name: "Offer alternative times" });
+    const retry = picker.getByRole("button", { name: "Search again" });
+    const submit = picker.getByRole("button", { name: "Offer selected times" });
+    await expect(picker.getByText("Checking for available times…")).toBeVisible();
+    releaseSearch();
+    await expect(picker.getByRole("alert")).toContainText("Couldn’t check for available times");
+    await retry.click();
+    await expect(picker.getByText("No alternative times found.")).toBeVisible();
+    await retry.click();
+    await picker.getByRole("checkbox").check();
+
+    await submit.evaluate((button: HTMLButtonElement) => { button.click(); button.click(); });
+    await expect(picker.getByRole("button", { name: "Offering times…" })).toBeDisabled();
+    releaseOffer();
+    await expect(picker.getByRole("alert")).toContainText("One or more times are no longer available");
+    expect(offers).toEqual([{ slot_ids: [staleSlot.id] }]);
+    await expect(picker.getByRole("checkbox")).toHaveCount(0);
+    await retry.click();
+    await expect(submit).toBeDisabled();
+    await picker.getByRole("checkbox").check();
+    await submit.click();
+    await expect(page.getByText("Options are available for the client to choose.")).toBeVisible();
+    await expect(page.getByText("Awaiting client choice")).toBeVisible();
+    expect(offers).toEqual([{ slot_ids: [staleSlot.id] }, { slot_ids: [freshSlot.id] }]);
+
+    const refresh = page.getByRole("button", { name: "Refresh requests", exact: true });
+    await expect(refresh).toBeEnabled();
+    projected = { ...projected, status: "pending", requested_slot: replacement };
+    await refresh.click();
+    await expect(page.getByText("Client selected a replacement time.")).toBeVisible();
+    await page.getByRole("button", { name: "Confirm" }).click();
+    await expect(page.getByRole("dialog", { name: "Ready for your calendar" })).toBeVisible();
+    expect(api.protectedCalls().find((call) => call.path.endsWith(`/${request.id}/confirm`))?.body)
+      .toEqual({ slot_id: replacement.id, expected_requested_slot_id: replacement.id });
+  });
+
+  test("repaints the request card when a background schedule read brings in a replacement", async ({ page }) => {
+    const api = await mockAuthenticatedCoachApi(page);
+    const baseline = commandCenterSnapshot([]);
+    const [request] = baseline.requests as LessonRequest[];
+    const replacement = request.alternative_slots[1];
+    const snapshotPath = "**/api/coach/command-center/snapshot?*";
+    let delayNextSnapshot = false;
+    let completeSnapshot!: () => void;
+    const snapshotGate = new Promise<void>((resolve) => { completeSnapshot = resolve; });
+    await page.route(snapshotPath, async (route) => {
+      const current = delayNextSnapshot;
+      if (current) await snapshotGate;
+      await route.fulfill({ json: {
+        ...baseline,
+        date: new URL(route.request().url()).searchParams.get("date"),
+        requests: [{
+          ...request,
+          requested_slot: current ? replacement : { ...request.requested_slot, id: "original-time" },
+        }],
+      } });
+    });
+    await signInThroughUi(page);
+    await expect(page.getByRole("heading", { name: "Today schedule" })).toBeVisible();
+    delayNextSnapshot = true;
+    const reading = page.waitForRequest(snapshotPath);
+    try {
+      await page.locator('[data-schedule-step="next"]').click();
+      await reading;
+      await page.getByRole("button", { name: "Requests", exact: true }).click();
+      await expect(page.getByText("Client selected a replacement time.")).toHaveCount(0);
+    } finally {
+      completeSnapshot();
+    }
+    await expect(page.getByText("Client selected a replacement time.")).toBeVisible();
+    await page.getByRole("button", { name: "Confirm", exact: true }).click();
+    await expect(page.getByRole("dialog", { name: "Ready for your calendar" })).toBeVisible();
+    expect(api.protectedCalls().find((call) => call.path.endsWith(`/${request.id}/confirm`))?.body)
+      .toEqual({ slot_id: replacement.id, expected_requested_slot_id: replacement.id });
+  });
+
+  test("requires a fresh request snapshot when an offer response is lost", async ({ page }) => {
+    const api = await mockAuthenticatedCoachApi(page);
+    const baseline = commandCenterSnapshot([]);
+    const [request] = baseline.requests as LessonRequest[];
+    const offeredSlot = request.alternative_slots[0];
+    let published = false;
+    await page.route("**/api/coach/command-center/snapshot?*", (route) => route.fulfill({
+      json: {
+        ...baseline,
+        date: new URL(route.request().url()).searchParams.get("date"),
+        requests: [{ ...request, status: published ? "needs_alternatives" : "pending" }],
+      },
+    }));
+    const offerPath = "**/api/coach/lesson-requests/req_live_1/alternatives";
+    await page.route(`${offerPath}/search`, (route) => route.fulfill({
+      json: { id: request.id, timezone: "America/Chicago", client_availability_known: true, slots: [offeredSlot] },
+    }));
+    let finishOffer!: () => void;
+    const lostResponse = new Promise<void>((resolve) => { finishOffer = resolve; });
+    await page.route(offerPath, async (route) => {
+      await lostResponse;
+      published = true;
+      await route.abort();
+    });
+
+    await signInThroughUi(page);
+    await page.getByRole("button", { name: "Requests", exact: true }).click();
+    await page.getByRole("button", { name: "Alternatives" }).click();
+    const picker = page.getByRole("dialog", { name: "Offer alternative times" });
+    await picker.getByRole("checkbox").check();
+    await picker.getByRole("button", { name: "Offer selected times" }).click();
+    try {
+      await picker.getByRole("button", { name: "Close alternative picker" }).click();
+      await expect(page.getByText("Offering times…", { exact: true })).toBeVisible();
+    } finally {
+      finishOffer();
+    }
+
+    await expect(page.getByRole("alert")).toContainText("Refresh requests to check the latest status.");
+    const confirm = page.getByRole("button", { name: "Confirm", exact: true });
+    await expect(confirm).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Alternatives" })).toBeDisabled();
+    await confirm.evaluate((button: HTMLButtonElement) => button.click());
+    expect(api.protectedCalls().some((call) => call.path.endsWith(`/${request.id}/confirm`))).toBeFalsy();
+    await page.getByRole("button", { name: "Refresh requests", exact: true }).click();
+    await expect(page.getByText("Awaiting client choice")).toBeVisible();
+    await expect(confirm).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Alternatives" })).toBeEnabled();
+  });
+
+  test("ignores a dismissed alternative search and closes the picker on session expiry", async ({ page }) => {
+    await mockAuthenticatedCoachApi(page);
+    await signInThroughUi(page);
+    const requestsNav = page.getByRole("button", { name: "Requests", exact: true });
+    await requestsNav.click();
+    const searchPath = "**/api/coach/lesson-requests/req_live_1/alternatives/search";
+    let releaseSearch!: () => void;
+    const searchGate = new Promise<void>((resolve) => { releaseSearch = resolve; });
+    let searchCalls = 0;
+    await page.route(searchPath, async (route) => {
+      searchCalls += 1;
+      if (searchCalls === 1) {
+        await searchGate;
+        await route.fulfill({
+          json: { id: "req_live_1", timezone: "America/Chicago", client_availability_known: false, slots: [] },
+        });
+        return;
+      }
+      await route.fulfill({ status: 401, json: apiError("AUTH_REQUIRED", "Sign in again.") });
+    });
+    const picker = page.getByRole("dialog", { name: "Offer alternative times" });
+    const firstSearch = page.waitForRequest(searchPath);
+    await page.getByRole("button", { name: "Alternatives" }).click();
+    await firstSearch;
+    await picker.getByRole("button", { name: "Cancel" }).click();
+    await page.getByRole("button", { name: "Find", exact: true }).click();
+    const firstResponse = page.waitForResponse(searchPath);
+    releaseSearch();
+    await firstResponse;
+    await expect(page.getByRole("heading", { name: "Availability finder" })).toBeVisible();
+    await expect(picker).toHaveCount(0);
+
+    await requestsNav.click();
+    await page.getByRole("button", { name: "Alternatives" }).click();
+    await expect(page.getByRole("heading", { name: LOCKED_OR_EXPIRED_HEADING })).toBeVisible();
+    await expect(page.locator("[data-command-surface]")).toHaveCount(0);
+    await expect(picker).toHaveCount(0);
   });
 
   test("keeps newer and omitted delivery cards when refresh data is stale or unavailable", async ({ page }) => {

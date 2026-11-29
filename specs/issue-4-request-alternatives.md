@@ -9,4 +9,5 @@
 - Find one-time alternatives using the request's duration and location and the client's saved availability. Use the existing 14-day scheduler, including travel, breaks, and connected calendar availability. Bind results to their originating request and recheck availability when the provider offers them.
 - An explicit "Any available time" choice takes precedence over the client's profile. When the request provides no preference, use the linked profile if it has saved windows. Otherwise, show that the client's availability is unknown. Previously saved weekly requests keep their existing review path.
 - Give the provider a picker and the client a way to refresh expired or replaced choices. Verify sharing, selection, and confirmation against the live test API.
+- Provider confirmation checks the displayed requested slot under the request lock, so a tab with an older request asks for a refresh.
 - Issue #63 owns delivery. Issue #61 owns opening a status link directly.

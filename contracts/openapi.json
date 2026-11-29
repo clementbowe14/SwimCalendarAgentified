@@ -2849,6 +2849,19 @@
       },
       "CoachLessonRequestConfirmRequest": {
         "properties": {
+          "expected_requested_slot_id": {
+            "anyOf": [
+              {
+                "maxLength": 160,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Requested Slot Id"
+          },
           "idempotency_key": {
             "anyOf": [
               {
@@ -6679,6 +6692,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request or the confirmed time changed."
           },
           "422": {
             "content": {

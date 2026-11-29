@@ -239,6 +239,15 @@ class LessonRequestExpired(ApiException):
         )
 
 
+class LessonRequestChanged(ApiException):
+    def __init__(self):
+        super().__init__(
+            "LESSON_REQUEST_CHANGED",
+            "The request changed. Refresh requests before confirming.",
+            status_code=409,
+        )
+
+
 class LessonRequestConfirmConflict(ApiException):
     def __init__(self):
         super().__init__(

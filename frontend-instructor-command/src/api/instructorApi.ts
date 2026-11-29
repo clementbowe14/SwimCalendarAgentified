@@ -1,6 +1,8 @@
 import { candidateSlots, providerConfiguration, snapshot } from "./mockData.js";
 import { trustedGoogleCalendarAuthorizationUrl, trustedInstructorCalendarUrl } from "./calendar.js";
-import { shiftDateKey } from "../lib/format.js";
+import { scheduleLocalFields, shiftDateKey } from "../lib/format.js";
+import { canOfferRequestAlternatives, isValidAlternativeSelection } from "../domain/requestAlternatives.js";
+import { buildAvailabilityRangeRequest } from "../domain/screenModels.js";
 import {
   resolveInstructorDataMode,
   type InstructorDataModeEnvironment,
@@ -18,6 +20,7 @@ import type {
   CoachAgenda,
   CoachEmailDelivery,
   CoachLessonRequestActionResponse,
+  CoachLessonRequestAlternativeSearchResponse,
   CoachLessonRequestConfirmResponse,
   CommandCenterSnapshot,
   FinderClient,
@@ -80,6 +83,13 @@ export class MockInstructorCommandApi implements InstructorCommandApi {
   private readonly confirmations = new Map<Id, {
     slotId: Id | null;
     response: CoachLessonRequestConfirmResponse;
+  }>();
+  private alternativeSearchSequence = 0;
+  private readonly alternativeSearches = new Map<Id, {
+    request: LessonRequest;
+    provider: ProviderConfiguration;
+    policy: SchedulingPolicy;
+    slots: TimeSlotDTO[];
   }>();
 
   async validateSession(): Promise<InstructorAuthSession> {
@@ -393,7 +403,17 @@ export class MockInstructorCommandApi implements InstructorCommandApi {
     };
   }
 
-  async confirmRequest(requestId: Id, slotId?: Id): Promise<CoachLessonRequestConfirmResponse> {
+  async confirmRequest(requestId: Id, slotId?: Id, expectedRequestedSlotId?: Id): Promise<CoachLessonRequestConfirmResponse> {
+    const request = this.currentSnapshot.requests.find((candidate) => candidate.id === requestId);
+    if (!request) {
+      throw new Error(`Request ${requestId} was not found.`);
+    }
+    if (expectedRequestedSlotId !== undefined && (
+      request.requested_slot.id !== expectedRequestedSlotId
+      || (request.status !== "pending" && request.status !== "approved")
+    )) {
+      throw new InstructorCommandApiError(409, "LESSON_REQUEST_CHANGED", "Refresh the request before confirming.");
+    }
     const existingConfirmation = this.confirmations.get(requestId);
     if (existingConfirmation) {
       if (slotId !== undefined && slotId !== existingConfirmation.slotId) {
@@ -404,11 +424,6 @@ export class MockInstructorCommandApi implements InstructorCommandApi {
         );
       }
       return clone(existingConfirmation.response);
-    }
-
-    const request = this.currentSnapshot.requests.find((candidate) => candidate.id === requestId);
-    if (!request) {
-      throw new Error(`Request ${requestId} was not found.`);
     }
 
     const selectedAlternative = slotId === undefined
@@ -556,12 +571,90 @@ export class MockInstructorCommandApi implements InstructorCommandApi {
     return new Blob(["BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n"], { type: "text/calendar" });
   }
 
-  async requestAlternatives(request_id: Id, preferred_slot_ids: Id[]): Promise<LessonRequest> {
-    return this.updateRequest(request_id, (request) => ({
+  async searchRequestAlternatives(
+    requestId: Id,
+    expectedInstructorId: Id,
+  ): Promise<CoachLessonRequestAlternativeSearchResponse> {
+    const request = this.actionableAlternativeRequest(requestId, expectedInstructorId);
+    const provider = this.currentProvider;
+    const policy = this.currentSnapshot.scheduling_policy;
+    const sequence = ++this.alternativeSearchSequence;
+    const availability = this.currentSnapshot.clients.find((client) => client.id === request.client_id)?.availability ?? [];
+    const { requested_slot } = request;
+    const requestedDate = scheduleLocalFields(requested_slot.start_time, provider.timezone).date;
+    const range = buildAvailabilityRangeRequest({
+      id: request.client_id,
+      name: request.client_name,
+      default_location: requested_slot.target_location,
+      location_mode: requested_slot.target_location.is_instructor_facility ? "instructor_facility" : "client_home",
+      lesson_duration_mins: minutesBetweenIso(requested_slot.start_time, requested_slot.end_time),
+      availability,
+    }, { start_date: requestedDate, end_date: shiftDateKey(requestedDate, 13) });
+    const result = await this.searchAvailability(range, expectedInstructorId);
+    const requestedStart = mockScheduleInstant(requested_slot.start_time, provider.timezone);
+    const slots = result.available_slots
+      .filter((slot) => Date.parse(slot.start_time) !== requestedStart)
+      .map((slot) => ({ ...slot, id: `search:${requestId}:${sequence}:${slot.id}` }));
+    this.alternativeSearches.set(requestId, { request, provider, policy, slots });
+    return clone({
+      id: requestId,
+      timezone: result.timezone,
+      client_availability_known: availability.length > 0,
+      slots,
+    });
+  }
+
+  async requestAlternatives(
+    requestId: Id,
+    slotIds: Id[],
+    expectedInstructorId?: Id,
+  ): Promise<CoachLessonRequestActionResponse> {
+    const request = this.actionableAlternativeRequest(requestId, expectedInstructorId);
+    if (!isValidAlternativeSelection(slotIds)) {
+      throw new InstructorCommandApiError(422, "VALIDATION_ERROR", "Choose 1–5 different times.");
+    }
+    const search = this.alternativeSearches.get(requestId);
+    if (!search || search.request !== request || search.provider !== this.currentProvider
+      || search.policy !== this.currentSnapshot.scheduling_policy) {
+      throw new InstructorCommandApiError(409, "ALTERNATIVE_SLOT_CONTEXT_MISMATCH", "Search for current times.");
+    }
+    const alternative_slots: TimeSlotDTO[] = [];
+    for (const id of slotIds) {
+      const slot = search.slots.find((candidate) => candidate.id === id);
+      if (!slot || this.mockScheduleOverlaps(slot.start_time, slot.end_time)) {
+        throw new InstructorCommandApiError(409, "ALTERNATIVE_SLOT_CONTEXT_MISMATCH", "Search for current times.");
+      }
+      alternative_slots.push({ ...slot, id: `offer:${slot.id}` });
+    }
+    this.updateRequest(requestId, (request) => ({
       ...request,
       status: "needs_alternatives",
-      alternative_slots: request.alternative_slots.filter((slot) => preferred_slot_ids.includes(slot.id)),
+      alternative_slots,
     }));
+    this.alternativeSearches.delete(requestId);
+    return {
+      id: requestId,
+      status: "needs_alternatives",
+      appointment_id: null,
+      message: "The client can choose from these times.",
+    };
+  }
+
+  private actionableAlternativeRequest(requestId: Id, expectedInstructorId?: Id): LessonRequest {
+    if (expectedInstructorId !== undefined && expectedInstructorId !== this.currentProvider.id) {
+      throw new InstructorCommandApiError(409, "CALENDAR_CONNECTION_OWNER_CHANGED", "Your signed-in provider changed.");
+    }
+    const request = this.currentSnapshot.requests.find((candidate) => candidate.id === requestId);
+    if (!request) {
+      throw new InstructorCommandApiError(404, "LESSON_REQUEST_NOT_FOUND", "The lesson request could not be found.");
+    }
+    if (request.status === "expired") {
+      throw new InstructorCommandApiError(409, "LESSON_REQUEST_EXPIRED", "The lesson request is no longer actionable.");
+    }
+    if (!canOfferRequestAlternatives(request.status)) {
+      throw new InstructorCommandApiError(400, "INVALID_SCHEDULING_REQUEST", "This request no longer accepts alternative times.");
+    }
+    return request;
   }
 
   private updateRequest(request_id: Id, update: (request: LessonRequest) => LessonRequest): LessonRequest {
@@ -811,10 +904,13 @@ export class HttpInstructorCommandApi implements InstructorCommandApi {
     }, payload.instructor_id);
   }
 
-  confirmRequest(requestId: Id, slotId?: Id): Promise<CoachLessonRequestConfirmResponse> {
+  confirmRequest(requestId: Id, slotId?: Id, expectedRequestedSlotId?: Id): Promise<CoachLessonRequestConfirmResponse> {
     return this.post(
       `/coach/lesson-requests/${encodeURIComponent(requestId)}/confirm`,
-      slotId === undefined ? {} : { slot_id: slotId },
+      {
+        ...(slotId === undefined ? {} : { slot_id: slotId }),
+        ...(expectedRequestedSlotId === undefined ? {} : { expected_requested_slot_id: expectedRequestedSlotId }),
+      },
     );
   }
 
@@ -858,10 +954,14 @@ export class HttpInstructorCommandApi implements InstructorCommandApi {
     return response.blob();
   }
 
-  requestAlternatives(_request_id: Id, _preferred_slot_ids: Id[]): Promise<CoachLessonRequestActionResponse> {
-    return this.post(`/coach/lesson-requests/${encodeURIComponent(_request_id)}/alternatives`, {
-      preferred_slot_ids: _preferred_slot_ids,
-    });
+  searchRequestAlternatives(requestId: Id, expectedInstructorId: Id): Promise<CoachLessonRequestAlternativeSearchResponse> {
+    return this.post(`/coach/lesson-requests/${encodeURIComponent(requestId)}/alternatives/search`, {}, expectedInstructorId);
+  }
+
+  requestAlternatives(requestId: Id, slotIds: Id[], expectedInstructorId?: Id): Promise<CoachLessonRequestActionResponse> {
+    return this.post(`/coach/lesson-requests/${encodeURIComponent(requestId)}/alternatives`, {
+      slot_ids: slotIds,
+    }, expectedInstructorId);
   }
 
   private async get<T>(path: string, expectedInstructorId?: Id): Promise<T> {

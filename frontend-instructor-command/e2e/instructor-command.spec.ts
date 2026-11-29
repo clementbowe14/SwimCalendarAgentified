@@ -24,6 +24,53 @@ test("navigates the instructor command screens with the local adapter", async ({
   await expect(page.getByRole("heading", { name: "Settings" })).toBeVisible();
 });
 
+test("offers up to five alternative times for a pending or awaiting-choice request", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Requests", exact: true }).click();
+  const request = page.locator(".request-card").filter({ has: page.getByRole("heading", { name: "Sofia Martinez" }) });
+  const alternatives = request.getByRole("button", { name: "Alternatives" });
+  const picker = page.getByRole("dialog", { name: "Offer alternative times" });
+  const offer = picker.getByRole("button", { name: "Offer selected times" });
+
+  await alternatives.click();
+  await expect(picker).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(picker).toHaveCount(0);
+  await expect(alternatives).toBeFocused();
+  await expect(request.getByRole("button", { name: "Confirm" })).toBeVisible();
+
+  await alternatives.click();
+  await expect(picker.getByText("Uses the client’s saved availability.")).toBeVisible();
+  await expect(offer).toBeDisabled();
+  const options = picker.getByRole("checkbox");
+  await options.first().focus();
+  await page.keyboard.press("Space");
+  await expect(options.first()).toBeChecked();
+  for (let index = 1; index < 5; index += 1) await options.nth(index).check();
+  await expect(picker.getByRole("status")).toContainText("5 of 5 selected");
+  await expect(options.nth(5)).toBeDisabled();
+  await options.first().uncheck();
+  await options.nth(5).check();
+  const offerBounds = await offer.boundingBox();
+  expect(offerBounds?.height).toBeGreaterThanOrEqual(44);
+  expect((offerBounds?.y ?? 0) + (offerBounds?.height ?? 0)).toBeLessThanOrEqual(568);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+
+  await offer.click();
+  await expect(picker).toHaveCount(0);
+  await expect(page.getByText("Options are available for the client to choose.")).toBeVisible();
+  await expect(request.getByText("Awaiting client choice")).toBeVisible();
+  await expect(request.getByRole("button", { name: "Confirm" })).toHaveCount(0);
+
+  const refresh = page.getByRole("button", { name: "Refresh requests", exact: true });
+  await refresh.click();
+  await expect(page.getByText("Requests refreshed.")).toBeVisible();
+  await expect(refresh).toBeFocused();
+  await alternatives.click();
+  await expect(picker.getByRole("status")).toContainText("0 of 5 selected");
+});
+
 test("keeps the Schedule route usable and date navigation contained at 320px", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 568 });
   await page.goto("/");

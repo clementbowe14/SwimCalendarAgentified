@@ -27,6 +27,7 @@ from app.api_errors import (
     GeocodingFailed as GeocodingFailedApiError,
     IdempotencyConflict,
     InvalidSchedulingRequest,
+    LessonRequestChanged,
     LessonRequestConfirmConflict,
     LessonRequestExpired,
     LessonRequestNotFound,
@@ -936,7 +937,7 @@ def _coach_lesson_request_response(request: dict) -> CoachLessonRequestResponse:
         client_id=request["client_id"] or _client_id_from_name(request["client_name"]),
         client_name=request["client_name"],
         requested_slot=CoachTimeSlotResponse(
-            id=request["original_slot_offer_id"] or f"slot_{request['request_token']}",
+            id=_coach_requested_slot_id(request["request_token"], request["original_slot_offer_id"]),
             start_time=timezones.storage_to_local(request["slot_start"], timezone_name),
             end_time=timezones.storage_to_local(request["slot_end"], timezone_name),
             travel_time_mins=request["travel_time_mins"],
@@ -1375,13 +1376,14 @@ def confirm_coach_lesson_request(
     if build_calendar_source is not None:
         try:
             calendar = _prepare_confirmation_calendar(
-                instructor_id, request_token, request.slot_id, build_calendar_source
+                instructor_id, request_token, request, build_calendar_source
             )
         except CalendarAvailabilityUnavailable:
             calendar_check_failed = True
     session = db.SessionLocal()
     try:
         lesson_request = _load_request_for_confirmation(session, instructor_id, request_token, lock=True)
+        _require_current_confirmation_slot(lesson_request, request.expected_requested_slot_id)
 
         existing_appointments = _appointments_for_request(
             session,
@@ -1512,11 +1514,12 @@ def _lock_confirmation_calendar(session, calendar: _ConfirmationCalendar | None)
 def _prepare_confirmation_calendar(
     instructor_id: str,
     request_token: str,
-    slot_id: str | None,
+    request: CoachLessonRequestConfirmRequest,
     build_calendar_source: Callable[[], CalendarBusySource],
 ) -> _ConfirmationCalendar:
     with db.SessionLocal() as session:
         lesson_request = _load_request_for_confirmation(session, instructor_id, request_token)
+        _require_current_confirmation_slot(lesson_request, request.expected_requested_slot_id)
         if lesson_request.status == "confirmed" or _appointments_for_request(
             session, instructor_id, lesson_request.id
         ):
@@ -1524,7 +1527,7 @@ def _prepare_confirmation_calendar(
         if lesson_request.status not in {"pending", "alternatives_sent"}:
             raise InvalidSchedulingRequest("Only pending lesson requests can be confirmed.")
         provider = _require_coach_provider_setup(instructor_id)
-        offer = _resolve_confirm_offer(session, lesson_request, slot_id)
+        offer = _resolve_confirm_offer(session, lesson_request, request.slot_id)
         if offer is not None:
             session.expunge(lesson_request)
             _apply_offer_to_request(lesson_request, offer)
@@ -1890,6 +1893,18 @@ def _instructor_timezone(instructor_id: str) -> str:
         # legacy row contains an invalid zone. UTC is an explicit, truthful
         # representation; using the product default would imply provider intent.
         return "UTC"
+
+
+def _coach_requested_slot_id(request_token: str, original_offer_id: str | None) -> str:
+    return original_offer_id or f"slot_{request_token}"
+
+
+def _require_current_confirmation_slot(request: LessonRequestDB, expected_slot_id: str | None) -> None:
+    if expected_slot_id is not None and (
+        request.status not in {"pending", "confirmed"}
+        or _coach_requested_slot_id(request.request_token, request.original_slot_offer_id) != expected_slot_id
+    ):
+        raise LessonRequestChanged()
 
 
 def _confirmed_slot_matches(lesson_request: LessonRequestDB, slot_id: Optional[str]) -> bool:
