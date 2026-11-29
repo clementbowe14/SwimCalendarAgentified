@@ -42,6 +42,7 @@ from app.api_schemas import (
     CoachDailyAgendaResponse,
     CoachEmailContactUpdateRequest,
     CoachEmailDeliveryResponse,
+    CoachLessonRequestAlternativeOptionsResponse,
     CoachLessonRequestAlternativesRequest,
     CoachLessonRequestActionResponse,
     CoachLessonRequestConfirmResponse,
@@ -77,6 +78,7 @@ from app.api_services import (
     request_alternatives_for_coach_lesson_request,
     search_coach_availability,
     search_coach_availability_range,
+    search_coach_lesson_request_alternatives,
     update_coach_provider_settings,
     update_coach_blocker,
     update_coach_scheduling_policy,
@@ -577,13 +579,65 @@ def confirm_lesson_request(
         del request, http_request, coach
 
 
-@router.post("/lesson-requests/{request_token}/alternatives", response_model=CoachLessonRequestActionResponse)
+@router.post(
+    "/lesson-requests/{request_token}/alternatives/search",
+    response_model=CoachLessonRequestAlternativeOptionsResponse,
+    responses={
+        400: {"model": ErrorResponse, "description": "The request cannot be used to search for replacement times."},
+        404: {"model": ErrorResponse, "description": "The request could not be found."},
+        409: {"model": ErrorResponse, "description": "The request expired, changed, or requires provider setup."},
+        503: {"model": ErrorResponse, "description": "Availability could not be fully verified."},
+    },
+)
+def find_lesson_request_alternatives(
+    request_token: str,
+    http_request: Request,
+    coach: CoachContext = Depends(get_expected_instructor_coach),
+) -> CoachLessonRequestAlternativeOptionsResponse:
+    permits = http_request.app.state.provider_availability_reads
+    if not permits.acquire(blocking=False):
+        raise AvailabilitySearchBudgetExceeded()
+    try:
+        return search_coach_lesson_request_alternatives(
+            coach.instructor_id,
+            request_token,
+            build_calendar_source=partial(
+                _google_calendar_availability_source, http_request.app.state, coach.instructor_id
+            ),
+        )
+    finally:
+        permits.release()
+        del http_request, coach
+
+
+@router.post(
+    "/lesson-requests/{request_token}/alternatives",
+    response_model=CoachLessonRequestActionResponse,
+    responses={
+        400: {"model": ErrorResponse, "description": "The request cannot accept replacement times."},
+        404: {"model": ErrorResponse, "description": "The request could not be found."},
+        409: {"model": ErrorResponse, "description": "One or more times cannot be offered or the request changed."},
+        422: {"model": ErrorResponse, "description": "Provide one to five distinct server-issued option IDs."},
+        503: {"model": ErrorResponse, "description": "Availability could not be fully verified."},
+    },
+)
 def request_lesson_alternatives(
     request_token: str,
+    http_request: Request,
     request: CoachLessonRequestAlternativesRequest,
-    coach: CoachContext = Depends(get_current_coach),
+    coach: CoachContext = Depends(get_expected_instructor_coach),
 ) -> CoachLessonRequestActionResponse:
-    return request_alternatives_for_coach_lesson_request(coach.instructor_id, request_token, request)
+    try:
+        return request_alternatives_for_coach_lesson_request(
+            coach.instructor_id,
+            request_token,
+            request,
+            build_calendar_source=partial(
+                _google_calendar_availability_source, http_request.app.state, coach.instructor_id
+            ),
+        )
+    finally:
+        del request, http_request, coach
 
 
 @router.post("/lesson-requests/{request_token}/decline", response_model=CoachLessonRequestActionResponse)

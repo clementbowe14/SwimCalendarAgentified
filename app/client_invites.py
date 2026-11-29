@@ -75,6 +75,7 @@ from app.provider_settings import (
 )
 from app.public_tokens import (
     RANGE_SLOT_OFFER_PREFIX,
+    SLOT_OFFER_TTL_MINUTES,
     InviteContext,
     LessonRequestRecord,
     create_lesson_request,
@@ -100,7 +101,6 @@ from app.scheduler_settings import load_buffer_policy
 from app.routing_cache import read_only_database_route_cache
 
 
-SLOT_OFFER_TTL_MINUTES = 30
 WEEKLY_OCCURRENCE_COUNT = 4
 WEEKDAY_ABBREVIATIONS = {day[:3]: day for day in PROVIDER_WEEKDAYS}
 HOME_POOL_ADDRESS_PROMPT = "Enter home pool address"
@@ -355,14 +355,23 @@ def _evaluate_invite_availability(
                 requested_date=result.start_date,
                 duration_mins=request.duration_mins,
             )
+        # Legacy offer IDs stay stable. Range offer IDs also identify the client's
+        # availability so a later search can't change the meaning of an older result.
+        windows = None
+        # The client uses an explicit empty list for "Any available time".
+        if not compatibility_day and "windows" in request.model_fields_set:
+            windows = [window.model_dump(mode="json") for window in request.windows]
         offers = []
         for slot in result.slots:
             offer_request = persisted_request.model_copy(update={"requested_date": slot.start_time.date()})
-            offer = _shape_slot(invite, offer_request, location, slot, result.timezone, one_time_range=not compatibility_day)
+            offer = _shape_slot(
+                invite, offer_request, location, slot, result.timezone,
+                one_time_range=not compatibility_day, windows=windows,
+            )
             offers.append((offer_request, slot, offer))
         _save_slot_offers(
             invite, location, request.is_instructor_facility, offers, result.calendar_fence,
-            session_factory=result.session_factory,
+            windows=windows, session_factory=result.session_factory,
         )
         return result, [offer for _, _, offer in offers]
     except ExternalCalendarUnavailable:
@@ -918,11 +927,15 @@ def _shape_slot(
     slot: TimeSlotDTO,
     timezone_name: str,
     *,
-    one_time_range: bool = False,
+    one_time_range: bool,
+    windows: list[dict] | None = None,
 ) -> ClientInviteSlot:
     local_start = timezones.aware_to_local(slot.start_time, timezone_name)
     local_end = timezones.aware_to_local(slot.end_time, timezone_name)
-    slot_id = _slot_id(invite.token, request, slot.start_time, range_location=location if one_time_range else None)
+    slot_id = _slot_id(
+        invite.token, request, slot.start_time,
+        range_location=location if one_time_range else None, windows=windows,
+    )
     return ClientInviteSlot(
         id=slot_id,
         start_iso=local_start,
@@ -940,6 +953,7 @@ def _save_slot_offers(
     offers: list[tuple[ClientInviteAvailabilityRequest, TimeSlotDTO, ClientInviteSlot]],
     fence: GoogleCalendarAvailabilityFence | None,
     *,
+    windows: list[dict] | None,
     session_factory: Callable[[], Session] | None = None,
 ) -> None:
     with (session_factory or db.SessionLocal)() as session:
@@ -950,7 +964,7 @@ def _save_slot_offers(
                     if fence is None:
                         require_unprovisioned_invite_instructor(session, invite.instructor_id)
                     for request, slot, shaped in offers:
-                        _upsert_slot_offer(session, invite, request, location, slot, shaped, is_facility)
+                        _upsert_slot_offer(session, invite, request, location, slot, shaped, is_facility, windows)
                     if fence is not None:
                         session.flush()
                         lock_current_google_calendar_availability_fence(session, fence=fence)
@@ -969,6 +983,7 @@ def _upsert_slot_offer(
     slot: TimeSlotDTO,
     shaped: ClientInviteSlot,
     is_facility: bool,
+    windows: list[dict] | None,
 ) -> None:
     existing = session.query(InviteSlotOfferDB).filter_by(id=shaped.id).first()
     if existing is None:
@@ -978,6 +993,7 @@ def _upsert_slot_offer(
     existing.instructor_id = invite.instructor_id
     existing.client_name = request.client_name
     existing.client_address = location.address
+    existing.client_availability_windows = windows
     existing.requested_date = request.requested_date
     existing.slot_start = timezones.to_utc_storage(slot.start_time)
     existing.slot_end = timezones.to_utc_storage(slot.end_time)
@@ -1109,6 +1125,7 @@ def _slot_id(
     slot_start: datetime.datetime,
     *,
     range_location: ClientInviteLocation | None = None,
+    windows: list[dict] | None = None,
 ) -> str:
     fields = [
         invite_token,
@@ -1125,7 +1142,10 @@ def _slot_id(
         prefix = "slot_"
     else:
         mode = "facility" if range_location.is_instructor_facility else "home"
-        raw = json.dumps([*fields, mode, range_location.lat, range_location.lng], separators=(",", ":"))
+        raw = json.dumps(
+            [*fields, mode, range_location.lat, range_location.lng, windows],
+            separators=(",", ":"),
+        )
         prefix = RANGE_SLOT_OFFER_PREFIX
     return f"{prefix}{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:16]}"
 

@@ -55,6 +55,7 @@ class LessonRequestRecord:
 DEMO_INVITE_TOKEN = "demo-invite-token"
 # Only range offers are guaranteed to have been created with server-resolved coordinates.
 RANGE_SLOT_OFFER_PREFIX = "slot_range_"
+SLOT_OFFER_TTL_MINUTES = 30
 
 
 def is_range_slot_offer(slot_id: str | None) -> bool:
@@ -195,6 +196,7 @@ def create_lesson_request(
             recurrence=recurrence,
             recurrence_count=recurrence_count,
             original_slot_offer_id=original_slot_offer_id,
+            client_availability_windows=offer.client_availability_windows if offer is not None else None,
             expires_at=capped_expires_at,
         )
         if idempotency_key:
@@ -257,12 +259,21 @@ def require_active_lesson_request_invite(session, request: LessonRequestDB, *, l
 
 
 def retire_alternative_offers(session, request: LessonRequestDB, now: datetime) -> None:
+    _retire_request_offers(session, request, now, offer_kinds=("alternative", "search"))
+
+
+def retire_request_search_offers(session, request: LessonRequestDB, now: datetime) -> None:
+    _retire_request_offers(session, request, now, offer_kinds=("search",))
+
+
+def _retire_request_offers(
+    session, request: LessonRequestDB, now: datetime, *, offer_kinds: tuple[str, ...],
+) -> None:
     session.query(InviteSlotOfferDB).filter_by(
         lesson_request_id=request.id,
         invite_token=request.invite_token,
         instructor_id=request.instructor_id,
-        offer_kind="alternative",
-    ).filter(InviteSlotOfferDB.expires_at > now).update(
+    ).filter(InviteSlotOfferDB.offer_kind.in_(offer_kinds), InviteSlotOfferDB.expires_at > now).update(
         {InviteSlotOfferDB.expires_at: now}, synchronize_session=False,
     )
 

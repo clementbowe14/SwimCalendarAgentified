@@ -570,6 +570,17 @@ class CoachTimeSlotResponse(BaseModel):
     next_event_id: Optional[str] = None
 
 
+class CoachLessonRequestAlternativeOption(CoachTimeSlotResponse):
+    evidence: SlotFeasibilityEvidence | None
+
+
+class CoachLessonRequestAlternativeOptionsResponse(BaseModel):
+    id: str
+    timezone: str
+    client_availability_known: bool
+    slots: list[CoachLessonRequestAlternativeOption]
+
+
 class CoachScheduleItemBase(BaseModel):
     id: str
     title: str

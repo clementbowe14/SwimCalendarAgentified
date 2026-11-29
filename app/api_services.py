@@ -11,14 +11,16 @@ from typing import NoReturn, Optional
 from urllib.parse import quote
 import uuid
 
+from pydantic import ValidationError
 from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app import db, timezones, tools
 from app.api_errors import (
     AlternativeSlotContextMismatch,
     ApiException,
+    AvailabilitySearchBudgetExceeded,
     BlockerStale,
     CalendarAvailabilityUnavailable,
     CalendarLinksUnavailable,
@@ -37,6 +39,7 @@ from app.api_errors import (
     SchedulingConflict,
     SchedulingPolicyStale,
     SchedulingPolicyValidationError,
+    UnsupportedRecurrence,
 )
 from app.api_schemas import (
     AppointmentResponse,
@@ -60,6 +63,8 @@ from app.api_schemas import (
     CoachCommandCenterSnapshot,
     CoachEmailDeliveryResponse,
     CoachLessonRequestActionResponse,
+    CoachLessonRequestAlternativeOption,
+    CoachLessonRequestAlternativeOptionsResponse,
     CoachLessonRequestAlternativesRequest,
     CoachLessonRequestConfirmResponse,
     CoachLessonRequestConfirmRequest,
@@ -79,10 +84,16 @@ from app.api_schemas import (
     CoachProviderWorkingHours,
     InstructorProfileResponse,
     LocationResponse,
+    OneTimeAvailabilityCriteria,
     TimeSlotResponse,
     ClientInviteCalendarLinks,
 )
-from app.availability_search import search_one_time_availability
+from app.availability_search import (
+    AvailabilityRange,
+    availability_search_deadline,
+    availability_search_session,
+    search_one_time_availability,
+)
 from app.calendar_connections import (
     CalendarConnectionOwnerNotFound,
     disconnect_google_calendar,
@@ -121,7 +132,14 @@ from app.provider_settings import (
     save_provider_configuration,
     service_location_matches,
 )
-from app.public_tokens import is_range_slot_offer, require_active_lesson_request_invite, retire_alternative_offers
+from app.public_tokens import (
+    RANGE_SLOT_OFFER_PREFIX,
+    SLOT_OFFER_TTL_MINUTES,
+    is_range_slot_offer,
+    require_active_lesson_request_invite,
+    retire_alternative_offers,
+    retire_request_search_offers,
+)
 from app.routing import (
     GeocodeFailed,
     RouteEstimateFailed,
@@ -245,21 +263,25 @@ def _client_profile_response(
         client_location=client_location,
         effective_location=effective_location,
         default_duration_mins=client["default_duration_mins"],
-        availability=[
-            CoachClientAvailabilityWindowResponse(
-                id=window["id"],
-                days=[
-                    weekday
-                    for index, weekday in enumerate(WEEKDAY_NAMES)
-                    if window["day_mask"] & (1 << index)
-                ],
-                start_time=window["start_time"].strftime("%H:%M"),
-                end_time=window["end_time"].strftime("%H:%M"),
-            )
-            for window in client["availability"]
-        ],
+        availability=_client_availability_response(client),
         revision=client["revision"],
     )
+
+
+def _client_availability_response(client: dict) -> list[CoachClientAvailabilityWindowResponse]:
+    return [
+        CoachClientAvailabilityWindowResponse(
+            id=window["id"],
+            days=[
+                weekday
+                for index, weekday in enumerate(WEEKDAY_NAMES)
+                if window["day_mask"] & (1 << index)
+            ],
+            start_time=window["start_time"].strftime("%H:%M"),
+            end_time=window["end_time"].strftime("%H:%M"),
+        )
+        for window in client["availability"]
+    ]
 
 
 def _client_profile_location_response(
@@ -1004,23 +1026,46 @@ def search_coach_availability_range(
     build_calendar_source: Callable[[Callable[[], Session]], CalendarBusySource],
 ) -> CoachAvailabilityRangeResponse:
     try:
-        result = search_one_time_availability(
+        result = _search_coach_one_time_availability(
             instructor_id, request,
             client_address=request.client_address or "",
             is_instructor_facility=request.is_instructor_facility,
             build_calendar_source=build_calendar_source,
         )
-        return CoachAvailabilityRangeResponse(
-            start_date=request.start_date,
-            end_date=request.end_date,
-            duration_mins=request.duration_mins,
-            timezone=result.timezone,
-            location=LocationResponse(**result.location.model_dump()),
-            available_slots=[
-                CoachAvailabilitySlotResponse(**_slot_response(slot).model_dump(), evidence=slot.evidence)
-                for slot in result.slots
-            ],
-            empty_reason=result.empty_reason,
+    finally:
+        del build_calendar_source
+    return CoachAvailabilityRangeResponse(
+        start_date=request.start_date,
+        end_date=request.end_date,
+        duration_mins=request.duration_mins,
+        timezone=result.timezone,
+        location=LocationResponse(**result.location.model_dump()),
+        available_slots=[
+            CoachAvailabilitySlotResponse(**_slot_response(slot).model_dump(), evidence=slot.evidence)
+            for slot in result.slots
+        ],
+        empty_reason=result.empty_reason,
+    )
+
+
+def _search_coach_one_time_availability(
+    instructor_id: str,
+    criteria: OneTimeAvailabilityCriteria,
+    *,
+    client_address: str,
+    is_instructor_facility: bool,
+    build_calendar_source: Callable[[Callable[[], Session]], CalendarBusySource],
+    excluded_start: datetime | None = None,
+    deadline: float | None = None,
+) -> AvailabilityRange:
+    try:
+        return search_one_time_availability(
+            instructor_id, criteria,
+            client_address=client_address,
+            is_instructor_facility=is_instructor_facility,
+            build_calendar_source=build_calendar_source,
+            excluded_start=excluded_start,
+            deadline=deadline,
         )
     except ExternalCalendarUnavailable:
         pass
@@ -1379,6 +1424,12 @@ def confirm_coach_lesson_request(
                 _lock_confirmation_calendar(session, calendar)
                 raise
             _lock_confirmation_calendar(session, calendar)
+            if (
+                confirmed_alternative is not None
+                and is_range_slot_offer(confirmed_alternative.id)
+                and lesson_request.slot_start <= datetime.utcnow()
+            ):
+                raise SchedulingConflict("The selected time has already started. Offer new times.")
             lesson_request.lat, lesson_request.lng = location.lat, location.lng
             appointments = _insert_occurrence_appointments(session, lesson_request, occurrences)
             # Force database overlap and integrity checks while they can still
@@ -1479,13 +1530,27 @@ def _prepare_confirmation_calendar(
             _apply_offer_to_request(lesson_request, offer)
         occurrences = _request_occurrences(lesson_request, timezone_name=provider.timezone)
         dates = {timezones.storage_to_local(start, provider.timezone).date() for start, _ in occurrences}
-        windows = set()
-        for local_date in dates:
-            working = tools.working_window_utc(provider, local_date)
-            if working is None:
-                continue
-            events = tools.routing_events_for_date(instructor_id, local_date, provider.timezone, session=session)
+        windows = _calendar_windows_for_dates(session, provider, dates)
+    return _read_confirmation_calendar(instructor_id, windows, build_calendar_source)
+
+
+def _calendar_windows_for_dates(
+    session: Session, provider: ProviderConfiguration, dates: set[date],
+) -> set[tuple[datetime, datetime]]:
+    windows = set()
+    for local_date in dates:
+        working = tools.working_window_utc(provider, local_date)
+        if working is not None:
+            events = tools.routing_events_for_date(provider.id, local_date, provider.timezone, session=session)
             windows.add(tools.routing_calendar_window(*working, events))
+    return windows
+
+
+def _read_confirmation_calendar(
+    instructor_id: str,
+    windows: set[tuple[datetime, datetime]],
+    build_calendar_source: Callable[[], CalendarBusySource],
+) -> _ConfirmationCalendar:
     if not windows:
         return _ConfirmationCalendar(instructor_id, {})
     try:
@@ -1501,29 +1566,159 @@ def _prepare_confirmation_calendar(
         pass
     else:
         return _ConfirmationCalendar(instructor_id, snapshots, fence)
+    finally:
+        source = None
+        del build_calendar_source
     _raise_calendar_availability_unavailable()
+
+
+def search_coach_lesson_request_alternatives(
+    instructor_id: str,
+    request_token: str,
+    *,
+    build_calendar_source: Callable[[Callable[[], Session]], CalendarBusySource],
+) -> CoachLessonRequestAlternativeOptionsResponse:
+    try:
+        deadline = availability_search_deadline()
+        with availability_search_session(deadline) as session:
+            lesson_request = _load_request_for_alternatives(session, instructor_id, request_token)
+            invite = require_active_lesson_request_invite(session, lesson_request)
+            if lesson_request.recurrence != "single":
+                raise UnsupportedRecurrence()
+            windows = _request_client_availability(session, lesson_request, invite.client_id)
+            try:
+                criteria = OneTimeAvailabilityCriteria(
+                    duration_mins=lesson_request.duration_mins, windows=windows if windows is not None else [],
+                )
+            except ValidationError:
+                raise InvalidSchedulingRequest(
+                    "The saved duration or availability cannot be used to find new times."
+                ) from None
+            snapshot_updated_at = lesson_request.updated_at
+            at_facility = lesson_request.location_type == "facility"
+            result_address = lesson_request.client_address
+            excluded_start = timezones.storage_to_aware_utc(lesson_request.slot_start)
+        result = _search_coach_one_time_availability(
+            instructor_id, criteria,
+            client_address=result_address,
+            is_instructor_facility=at_facility,
+            build_calendar_source=build_calendar_source,
+            excluded_start=excluded_start,
+            deadline=deadline,
+        )
+        slots = _save_alternative_candidates(instructor_id, request_token, snapshot_updated_at, windows, result)
+    except ExternalCalendarUnavailable:
+        pass
+    except OperationalError as exc:
+        if getattr(exc.orig, "sqlstate", None) in {"55P03", "57014"}:
+            raise AvailabilitySearchBudgetExceeded() from None
+        raise
+    else:
+        return CoachLessonRequestAlternativeOptionsResponse(
+            id=request_token, timezone=result.timezone, client_availability_known=windows is not None, slots=slots,
+        )
+    finally:
+        del build_calendar_source
+    raise CalendarAvailabilityUnavailable() from None
+
+
+def _request_client_availability(
+    session: Session, lesson_request: LessonRequestDB, invite_client_id: str | None, *, lock: bool = False,
+) -> list[dict] | None:
+    windows = lesson_request.client_availability_windows
+    client_id = lesson_request.client_id or invite_client_id
+    if windows is None and client_id is not None:
+        client = db.get_client_profile_for_instructor(
+            lesson_request.instructor_id, client_id, session=session, lock=lock,
+        )
+        if client is not None and client["availability"]:
+            windows = [window.model_dump(exclude={"id"}) for window in _client_availability_response(client)]
+    return windows
+
+
+def _save_alternative_candidates(
+    instructor_id: str,
+    request_token: str,
+    snapshot_updated_at: datetime,
+    windows: list[dict] | None,
+    result: AvailabilityRange,
+) -> list[CoachLessonRequestAlternativeOption]:
+    location = LocationResponse(**result.location.model_dump())
+    candidates = []
+    with result.session_factory() as session:
+        lesson_request = _load_request_for_alternatives(session, instructor_id, request_token, lock=True)
+        if lesson_request.updated_at != snapshot_updated_at:
+            raise SchedulingConflict("The request changed. Refresh it and find new times.")
+        invite = require_active_lesson_request_invite(session, lesson_request, lock=True)
+        if _request_client_availability(session, lesson_request, invite.client_id, lock=True) != windows:
+            raise _client_availability_changed()
+        if location.is_instructor_facility and (
+            location.address != lesson_request.client_address.strip()
+            or not math.isclose(location.lat, lesson_request.lat, abs_tol=0.000001)
+            or not math.isclose(location.lng, lesson_request.lng, abs_tol=0.000001)
+        ):
+            raise SchedulingConflict("The provider service location changed. Review this request before offering new times.")
+        now = datetime.utcnow()
+        expires_at = min(invite.expires_at, lesson_request.expires_at, now + timedelta(minutes=SLOT_OFFER_TTL_MINUTES))
+        if expires_at <= now:
+            raise LessonRequestExpired()
+        retire_request_search_offers(session, lesson_request, now)
+        for slot in result.slots:
+            candidate_id = f"candidate_{uuid.uuid4().hex}"
+            session.add(InviteSlotOfferDB(
+                id=candidate_id,
+                invite_token=lesson_request.invite_token,
+                instructor_id=instructor_id,
+                client_name=lesson_request.client_name,
+                client_address=lesson_request.client_address,
+                client_availability_windows=windows,
+                requested_date=slot.start_time.date(),
+                slot_start=timezones.to_utc_storage(slot.start_time),
+                slot_end=timezones.to_utc_storage(slot.end_time),
+                duration_mins=lesson_request.duration_mins,
+                location_type=lesson_request.location_type,
+                location_address=location.address,
+                lat=location.lat,
+                lng=location.lng,
+                travel_time_mins=slot.travel_time_mins,
+                buffer_mins=slot.buffer_mins,
+                distance_miles=slot.distance_miles,
+                lesson_request_id=lesson_request.id,
+                offer_kind="search",
+                expires_at=expires_at,
+            ))
+            candidates.append(CoachLessonRequestAlternativeOption(
+                id=candidate_id,
+                start_time=slot.start_time,
+                end_time=slot.end_time,
+                travel_time_mins=slot.travel_time_mins,
+                buffer_mins=slot.buffer_mins,
+                distance_miles=slot.distance_miles,
+                target_location=location,
+                evidence=slot.evidence,
+            ))
+        if result.calendar_fence is not None:
+            lock_current_google_calendar_availability_fence(session, fence=result.calendar_fence)
+        session.commit()
+    return candidates
 
 
 def request_alternatives_for_coach_lesson_request(
     instructor_id: str,
     request_token: str,
     request: CoachLessonRequestAlternativesRequest,
+    *,
+    build_calendar_source: Callable[[], CalendarBusySource] | None = None,
 ) -> CoachLessonRequestActionResponse:
+    try:
+        calendar = _prepare_alternative_publish_calendar(
+            instructor_id, request_token, request.slot_ids, build_calendar_source,
+        )
+    finally:
+        del build_calendar_source
     session = db.SessionLocal()
     try:
-        lesson_request = _query_coach_lesson_request(session, instructor_id, request_token).with_for_update(
-            of=LessonRequestDB,
-        ).first()
-        if lesson_request is None:
-            raise LessonRequestNotFound()
-        if _is_request_expired(lesson_request):
-            raise LessonRequestExpired()
-        if lesson_request.status not in {"pending", "alternatives_sent"} or _appointments_for_request(
-            session,
-            instructor_id,
-            lesson_request.id,
-        ):
-            raise InvalidSchedulingRequest("Only pending requests can be offered new times.")
+        lesson_request = _load_request_for_alternatives(session, instructor_id, request_token, lock=True)
         require_active_lesson_request_invite(session, lesson_request)
         provider = _require_coach_provider_setup(lesson_request.instructor_id)
         policy = load_buffer_policy(
@@ -1536,6 +1731,7 @@ def request_alternatives_for_coach_lesson_request(
             request,
             provider,
             policy,
+            calendar,
         )
         lesson_request.status = "alternatives_sent"
         lesson_request.alternatives_sent_at = now
@@ -1545,6 +1741,7 @@ def request_alternatives_for_coach_lesson_request(
         lesson_request.updated_at = now
         session.commit()
     finally:
+        calendar = None
         session.close()
     return CoachLessonRequestActionResponse(
         id=request_token,
@@ -1552,6 +1749,30 @@ def request_alternatives_for_coach_lesson_request(
         appointment_id=None,
         message="Client should choose new lesson times.",
     )
+
+
+def _prepare_alternative_publish_calendar(
+    instructor_id: str,
+    request_token: str,
+    slot_ids: list[str],
+    build_calendar_source: Callable[[], CalendarBusySource] | None,
+) -> _ConfirmationCalendar | None:
+    try:
+        with db.SessionLocal() as session:
+            lesson_request = _load_request_for_alternatives(session, instructor_id, request_token)
+            invite = require_active_lesson_request_invite(session, lesson_request)
+            provider = _require_coach_provider_setup(instructor_id)
+            offers = _load_alternative_candidates(session, lesson_request, slot_ids)
+            # Legacy same-day offers keep their previous behavior.
+            if not any(offer.lesson_request_id is not None for offer in offers):
+                return None
+            _validate_candidate_windows(session, lesson_request, invite.client_id, offers)
+            windows = _calendar_windows_for_dates(session, provider, {offer.requested_date for offer in offers})
+        if build_calendar_source is None:
+            raise CalendarAvailabilityUnavailable()
+        return _read_confirmation_calendar(instructor_id, windows, build_calendar_source)
+    finally:
+        del build_calendar_source
 
 
 def decline_coach_lesson_request(
@@ -1609,6 +1830,17 @@ def _load_request_for_confirmation(
         raise LessonRequestNotFound()
     if _is_request_expired(lesson_request):
         raise LessonRequestExpired()
+    return lesson_request
+
+
+def _load_request_for_alternatives(
+    session: Session, instructor_id: str, request_token: str, *, lock: bool = False,
+) -> LessonRequestDB:
+    lesson_request = _load_request_for_confirmation(session, instructor_id, request_token, lock=lock)
+    if lesson_request.status not in {"pending", "alternatives_sent"} or _appointments_for_request(
+        session, instructor_id, lesson_request.id,
+    ):
+        raise InvalidSchedulingRequest("Only pending requests can be offered new times.")
     return lesson_request
 
 
@@ -1752,6 +1984,8 @@ def _request_occurrences(
 def _apply_offer_to_request(lesson_request: LessonRequestDB, offer: InviteSlotOfferDB) -> None:
     if lesson_request.original_slot_offer_id != offer.id:
         lesson_request.alternative_selected_by_client = False
+    if is_range_slot_offer(offer.id):
+        lesson_request.lat, lesson_request.lng = offer.lat, offer.lng
     lesson_request.slot_start = offer.slot_start
     lesson_request.slot_end = offer.slot_end
     lesson_request.requested_date = offer.requested_date
@@ -1923,39 +2157,30 @@ def _promote_alternative_offers(
     request: CoachLessonRequestAlternativesRequest,
     provider: ProviderConfiguration,
     buffer_policy: BufferPolicy,
+    calendar: _ConfirmationCalendar | None,
 ) -> datetime:
-    offers = (
-        session.query(InviteSlotOfferDB)
-        .filter(
-            InviteSlotOfferDB.id.in_(request.slot_ids),
-            InviteSlotOfferDB.invite_token == lesson_request.invite_token,
-            InviteSlotOfferDB.instructor_id == lesson_request.instructor_id,
-            InviteSlotOfferDB.offer_kind == "search",
-            InviteSlotOfferDB.lesson_request_id.is_(None),
-            InviteSlotOfferDB.expires_at > datetime.utcnow(),
-        )
-        .all()
-    )
-    if len(offers) != len(request.slot_ids) or any(
-        not _offer_matches_request_context(offer, lesson_request) for offer in offers
-    ):
-        raise AlternativeSlotContextMismatch()
-    starts = {offer.slot_start for offer in offers}
-    if len(starts) != len(offers) or lesson_request.slot_start in starts:
-        raise AlternativeSlotContextMismatch()
+    offers = _load_alternative_candidates(session, lesson_request, request.slot_ids)
     for offer in offers:
-        _validate_alternative_offer(offer, provider, buffer_policy)
+        _validate_alternative_offer(offer, provider, buffer_policy, calendar=calendar)
     invite = require_active_lesson_request_invite(session, lesson_request, lock=True)
+    _validate_candidate_windows(session, lesson_request, invite.client_id, offers, lock=True)
+    _lock_confirmation_calendar(session, calendar)
     now = datetime.utcnow()
     expires_at = min(invite.expires_at, lesson_request.expires_at)
     if expires_at <= now:
         raise LessonRequestExpired()
-    if any(offer.expires_at <= now for offer in offers):
+    if any(
+        offer.expires_at <= now or (offer.lesson_request_id is not None and offer.slot_start <= now)
+        for offer in offers
+    ):
         raise AlternativeSlotContextMismatch()
     retire_alternative_offers(session, lesson_request, now)
     for offer in offers:
+        request_bound = offer.lesson_request_id is not None
+        # Request-bound options were produced with authoritative coordinates.
+        slot_prefix = RANGE_SLOT_OFFER_PREFIX if request_bound else ""
         session.add(InviteSlotOfferDB(
-            id=f"alt_{uuid.uuid4().hex}",
+            id=f"{slot_prefix}alt_{uuid.uuid4().hex}",
             invite_token=offer.invite_token,
             instructor_id=offer.instructor_id,
             client_name=offer.client_name,
@@ -1978,15 +2203,61 @@ def _promote_alternative_offers(
             offer_kind="alternative",
             message=request.message,
             notified_at=now,
-            expires_at=expires_at,
+            expires_at=min(expires_at, offer.slot_start) if request_bound else expires_at,
         ))
     return now
+
+
+def _load_alternative_candidates(
+    session: Session, lesson_request: LessonRequestDB, slot_ids: list[str],
+) -> list[InviteSlotOfferDB]:
+    offers = session.query(InviteSlotOfferDB).filter(
+        InviteSlotOfferDB.id.in_(slot_ids),
+        InviteSlotOfferDB.invite_token == lesson_request.invite_token,
+        InviteSlotOfferDB.instructor_id == lesson_request.instructor_id,
+        InviteSlotOfferDB.offer_kind == "search",
+        (
+            (InviteSlotOfferDB.lesson_request_id == lesson_request.id)
+            | InviteSlotOfferDB.lesson_request_id.is_(None)
+        ),
+        InviteSlotOfferDB.expires_at > datetime.utcnow(),
+    ).all()
+    if len(offers) != len(slot_ids) or any(
+        not _offer_matches_request_context(offer, lesson_request) for offer in offers
+    ):
+        raise AlternativeSlotContextMismatch()
+    starts = {offer.slot_start for offer in offers}
+    if len(starts) != len(offers) or lesson_request.slot_start in starts:
+        raise AlternativeSlotContextMismatch()
+    return sorted(offers, key=lambda offer: offer.slot_start)
+
+
+def _validate_candidate_windows(
+    session: Session,
+    lesson_request: LessonRequestDB,
+    invite_client_id: str | None,
+    offers: list[InviteSlotOfferDB],
+    *,
+    lock: bool = False,
+) -> None:
+    candidates = [offer for offer in offers if offer.lesson_request_id is not None]
+    if not candidates:
+        return
+    windows = _request_client_availability(session, lesson_request, invite_client_id, lock=lock)
+    if any(offer.client_availability_windows != windows for offer in candidates):
+        raise _client_availability_changed()
+
+
+def _client_availability_changed() -> SchedulingConflict:
+    return SchedulingConflict("The client's availability changed. Find current times and try again.")
 
 
 def _validate_alternative_offer(
     offer: InviteSlotOfferDB,
     provider: ProviderConfiguration,
     buffer_policy: BufferPolicy,
+    *,
+    calendar: _ConfirmationCalendar | None,
 ) -> None:
     if offer.location_type == "facility" and not service_location_matches(
         provider,
@@ -2003,9 +2274,17 @@ def _validate_alternative_offer(
         )
 
     base_local = timezones.storage_to_local(offer.slot_start, provider.timezone)
-    if base_local.date() != offer.requested_date:
+    if base_local.date() != offer.requested_date or (
+        offer.lesson_request_id is not None and offer.slot_start <= datetime.utcnow()
+    ):
         raise SchedulingConflict(
-            "The provider timezone changed. Find current times and try again."
+            "The selected time changed or passed. Find current times and try again."
+        )
+    location = None
+    if offer.lesson_request_id is not None:
+        location = LocationInfo(
+            address=offer.location_address, lat=offer.lat, lng=offer.lng,
+            is_instructor_facility=offer.location_type == "facility",
         )
     count = offer.recurrence_count if offer.recurrence == "weekly" else 1
     for index in range(count):
@@ -2033,6 +2312,9 @@ def _validate_alternative_offer(
             duration_mins=offer.duration_mins,
             requested_start=requested_start,
             buffer_policy=buffer_policy,
+            requested_end=timezones.storage_to_aware_utc(offer.slot_end) if location is not None else None,
+            calendar_busy_source=calendar,
+            target_location=location,
         )
 
 
@@ -2044,12 +2326,19 @@ def _offer_matches_request_context(offer: InviteSlotOfferDB, lesson_request: Les
         and offer.client_address == lesson_request.client_address
         and offer.location_type == lesson_request.location_type
         and offer.location_address == lesson_request.client_address
-        and abs(offer.lat - lesson_request.lat) < 0.000001
-        and abs(offer.lng - lesson_request.lng) < 0.000001
         and offer.duration_mins == lesson_request.duration_mins
         and offer.recurrence == lesson_request.recurrence
         and offer.recurrence_count == lesson_request.recurrence_count
-        and offer.requested_date == lesson_request.requested_date
+        and (
+            offer.lesson_request_id == lesson_request.id
+            or (
+                offer.lesson_request_id is None
+                and not is_range_slot_offer(offer.id)
+                and abs(offer.lat - lesson_request.lat) < 0.000001
+                and abs(offer.lng - lesson_request.lng) < 0.000001
+                and offer.requested_date == lesson_request.requested_date
+            )
+        )
     )
 
 

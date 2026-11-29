@@ -54,7 +54,11 @@ def _remaining_seconds(deadline: float) -> float:
     return remaining
 
 
-def _search_session(deadline: float) -> Session:
+def availability_search_deadline() -> float:
+    return monotonic() + _SEARCH_SECONDS
+
+
+def availability_search_session(deadline: float) -> Session:
     _remaining_seconds(deadline)
     session = db.SessionLocal()
 
@@ -72,9 +76,9 @@ def _search_session(deadline: float) -> Session:
 
 
 class _BoundedRouting(BaseRoutingProvider):
-    def __init__(self, provider: BaseRoutingProvider):
+    def __init__(self, provider: BaseRoutingProvider, deadline: float | None):
         self.provider = provider
-        self.deadline = monotonic() + _SEARCH_SECONDS
+        self.deadline = availability_search_deadline() if deadline is None else deadline
         self.remaining = _MAX_ROUTING_CALLS
 
     def check_deadline(self) -> None:
@@ -86,7 +90,7 @@ class _BoundedRouting(BaseRoutingProvider):
             raise AvailabilitySearchBudgetExceeded()
         self.remaining -= 1
         token = routing_request_deadline.set(self.deadline)
-        cache_token = route_cache_session_factory.set(partial(_search_session, self.deadline))
+        cache_token = route_cache_session_factory.set(partial(availability_search_session, self.deadline))
         try:
             result = operation()
         except OperationalError as exc:
@@ -148,9 +152,11 @@ def search_one_time_availability(
     build_calendar_source: Callable[[Callable[[], Session]], CalendarBusySource] | None,
     now: datetime | None = None,
     compatibility_day: bool = False,
+    excluded_start: datetime | None = None,
+    deadline: float | None = None,
 ) -> AvailabilityRange:
-    routing = _BoundedRouting(tools.routing_provider)
-    sessions = partial(_search_session, routing.deadline)
+    routing = _BoundedRouting(tools.routing_provider, deadline)
+    sessions = partial(availability_search_session, routing.deadline)
     source_handoff: list[CalendarBusySource | None] = []
     try:
         fence = None
@@ -204,6 +210,7 @@ def search_one_time_availability(
             provider, criteria, location, days, busy_periods, routing, policy,
             earliest=None if compatibility_day else timezones.ensure_aware_utc(now or datetime.now(timezones.UTC)),
             limit=None if compatibility_day else criteria.limit,
+            excluded_start=excluded_start,
         )
 
     routing.check_deadline()
@@ -227,6 +234,7 @@ def _find_range_slots(
     *,
     earliest: datetime | None,
     limit: int | None,
+    excluded_start: datetime | None,
 ) -> list[TimeSlotDTO]:
     zone = timezones.get_zone(provider.timezone)
     slots: list[TimeSlotDTO] = []
@@ -249,8 +257,10 @@ def _find_range_slots(
             provider, day.date, day.working_window, location, [*day.events, *external_events],
             policy=policy, duration_mins=criteria.duration_mins,
             routing=routing,
-            slot_filter=lambda start, end: (earliest is None or start >= earliest) and _fits_client_windows(
-                start.astimezone(zone), end, day.client_windows
+            slot_filter=lambda start, end: (
+                start != excluded_start
+                and (earliest is None or start >= earliest)
+                and _fits_client_windows(start.astimezone(zone), end, day.client_windows)
             ),
             slot_limit=None if limit is None else limit - len(slots),
         ))
