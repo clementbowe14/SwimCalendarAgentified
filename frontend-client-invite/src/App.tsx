@@ -181,6 +181,7 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
     requestUpdateInFlight.current = true;
     setLoading(true);
     setErrorMessage(null);
+    let temporarilyRejected: string | undefined;
     try {
       if (slotId !== undefined) {
         try {
@@ -193,16 +194,22 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
             setErrorMessage("We couldn’t select that time. Try again or refresh status.");
             return;
           }
-          rejectedAlternatives.current.add(slotId);
+          if (error.code === "INVALID_SCHEDULING_REQUEST" || error.code === "SCHEDULING_CONFLICT") {
+            temporarilyRejected = slotId;
+          } else {
+            rejectedAlternatives.current.add(slotId);
+          }
           setLessonRequest({ ...lessonRequest, alternative_slots: [] });
         }
       }
 
       const nextRequest = await api.getLessonRequestStatus(requestId);
-      // A status read may still list times that failed an availability check.
+      // A manual refresh can recover a time that was temporarily unavailable.
       setLessonRequest({
         ...nextRequest,
-        alternative_slots: nextRequest.alternative_slots.filter((slot) => !rejectedAlternatives.current.has(slot.id)),
+        alternative_slots: nextRequest.alternative_slots.filter(
+          (slot) => slot.id !== temporarilyRejected && !rejectedAlternatives.current.has(slot.id),
+        ),
       });
       if (slotId !== undefined) {
         setErrorMessage("We couldn’t select that time. We refreshed your request status.");
@@ -229,12 +236,21 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
     setLoading(true);
     setErrorMessage(null);
     try {
-      await api.getInvite(envelope.invite_token);
+      const latestInvite = await api.getInvite(envelope.invite_token);
       // Keep retries tied to this restart across reloads of the same invite.
       window.history.replaceState({ ...window.history.state, clientInviteRestartId: crypto.randomUUID() }, "");
+      setEnvelope(latestInvite);
+      setIntake(latestInvite.intake);
       setLessonRequest(null);
       rejectedAlternatives.current.clear();
-      goToStep("preferences");
+      setFlow((current) => ({
+        ...current,
+        step: "preferences",
+        selectedSlotId: null,
+        duration_mins: latestInvite.allowed_durations_mins.includes(current.duration_mins)
+          ? current.duration_mins
+          : latestInvite.preferred_duration_mins,
+      }));
     } catch (error) {
       if (error instanceof ClientInviteApiError && ["INVITE_EXPIRED", "INVITE_NOT_FOUND"].includes(error.code)) {
         showUnavailableRequest("This invitation is no longer active. Ask your provider for a new link.");
@@ -458,7 +474,7 @@ function isUnavailableRequest(error: unknown): boolean {
   return error instanceof ClientInviteApiError && error.status === 404 && error.code === "LESSON_REQUEST_NOT_FOUND";
 }
 
-function shouldRefreshAfterAlternativeError(error: unknown): boolean {
+function shouldRefreshAfterAlternativeError(error: unknown): error is ClientInviteApiError {
   if (!(error instanceof ClientInviteApiError)) return false;
   const { status, code } = error;
   return (

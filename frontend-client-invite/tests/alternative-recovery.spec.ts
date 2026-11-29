@@ -22,7 +22,9 @@ test("reloads superseded options and sends only the selected current time", asyn
   const selections: unknown[] = [];
   const currentOffer = { ...currentSlot, travel_time_mins: 20, buffer_mins: 15, distance_miles: 8 };
   await page.route(statusUrl, (route) =>
-    route.fulfill({ json: ++statusReads === 1 ? alternatives(staleSlot, otherStaleSlot) : alternatives(currentOffer) }),
+    route.fulfill({
+      json: ++statusReads === 1 ? alternatives(staleSlot, otherStaleSlot) : alternatives(staleSlot, currentOffer),
+    }),
   );
   await page.route(selectionUrl, async (route) => {
     const body = route.request().postDataJSON();
@@ -63,13 +65,16 @@ test("reloads superseded options and sends only the selected current time", asyn
   await expect(otherStaleChoice).toHaveCount(0);
   await expect(currentChoice).toContainText(`${currentSlot.duration_mins} min · ${currentSlot.location_address}`);
   await expect(currentChoice).not.toContainText(/travel|buffer|distance/i);
+  await page.getByRole("button", { name: "Refresh status" }).click();
+  await expect(currentChoice).toBeEnabled();
+  await expect(staleChoice).toHaveCount(0);
 
   await currentChoice.click();
   await expect(page.getByRole("status")).toContainText(currentSlot.display);
   await expect(page.getByRole("status")).toContainText("Pending confirmation");
   await expect(page.getByRole("group", { name: "Alternative appointment times" })).toHaveCount(0);
   await expect(page.getByRole("alert")).toHaveCount(0);
-  expect(statusReads).toBe(2);
+  expect(statusReads).toBe(3);
   expect(selections).toEqual([staleSlot, currentSlot].map(({ id }) => ({
     slot_id: id,
     idempotency_key: `invite-alternative:${pending.id}:${id}`,
@@ -154,7 +159,7 @@ for (const { status, code, latest, heading } of [
     } else {
       await page.getByRole("button", { name: "Refresh status" }).click();
       await expect(alternativeButton(page, currentSlot)).toBeEnabled();
-      await expect(staleChoice).toHaveCount(0);
+      await expect(staleChoice).toBeEnabled();
     }
   });
 }
@@ -181,6 +186,22 @@ test("asks for a new link when the invite has also expired", async ({ page }) =>
   await expect(page.getByRole("heading", { name: "Request unavailable" })).toBeVisible();
   await expect(page.getByRole("status")).toContainText("Ask your provider for a new link.");
   await expect(page.getByRole("button", { name: "Show available times" })).toHaveCount(0);
+});
+
+test("uses the current invite duration when restarting an expired request", async ({ page }) => {
+  await page.route(statusUrl, (route) => route.fulfill({ json: { ...pending, status: "expired" } }));
+  await openPendingRequest(page);
+  await page.getByRole("button", { name: "Check confirmation" }).click();
+  await page.route(`${apiUrl}/client-invites/${inviteEnvelope.invite_token}`, (route) => route.fulfill({
+    json: { ...inviteEnvelope, allowed_durations_mins: [60, 90], preferred_duration_mins: 90 },
+  }));
+
+  await page.getByRole("button", { name: "Find another time" }).click();
+  await expect(page.getByRole("button", { name: "45 min", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "90 min", exact: true })).toHaveAttribute("aria-pressed", "true");
+  const search = page.waitForRequest((request) => request.url().endsWith("/availability/search"));
+  await page.getByRole("button", { name: "Show available times" }).click();
+  expect((await search).postDataJSON()).toMatchObject({ duration_mins: 90 });
 });
 
 async function openPendingRequest(page: Page) {
