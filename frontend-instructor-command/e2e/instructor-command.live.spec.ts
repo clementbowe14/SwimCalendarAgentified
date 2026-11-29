@@ -5,7 +5,6 @@ import {
   type APIRequestContext,
   type APIResponse,
   type Page,
-  type TestInfo,
 } from "@playwright/test";
 import type {
   CalendarLinks,
@@ -32,12 +31,6 @@ type LiveLessonRequest = {
   confirmation: {
     calendar_links: CalendarLinks;
   } | null;
-};
-
-type SelectedAlternativeSetup = {
-  clientName: string;
-  requestToken: string;
-  selectedSlot: LiveSlot;
 };
 
 type SessionCookie = {
@@ -533,25 +526,89 @@ test.describe("instructor command real-backend integration", () => {
     await expect(dialog.getByRole("status")).toContainText(/downloaded/i);
   });
 
-  test("confirms the exact client-selected alternative and independently verifies its occurrence", async ({
+  test("offers multiple times, receives the client's replacement, and confirms the exact occurrence", async ({
+    browser,
     page,
     request,
-  }, testInfo) => {
+  }) => {
     await signIn(page);
     const coachRequest = page.context().request;
-    const setup = await createAndSelectAlternative(request, coachRequest, testInfo);
+    const clientPage = await browser.newPage({ viewport: { width: 393, height: 851 } });
+    const staleCoachPage = await browser.newPage({ baseURL: "http://127.0.0.1:5174" });
+    const clientName = `Live alternative ${Date.now().toString(36)}`;
+    let requestToken: string;
+    let selectedSlot: LiveSlot;
+    try {
+      requestToken = await requestAppointmentFromInvite(clientPage, clientName);
+      await signIn(staleCoachPage);
+      await staleCoachPage.getByRole("button", { name: "Requests", exact: true }).click();
+      const staleConfirm = staleCoachPage.locator("article.request-card").filter({ hasText: clientName })
+        .getByRole("button", { name: "Confirm", exact: true });
+      await expect(staleConfirm).toBeEnabled();
+      await page.getByRole("button", { name: "Requests", exact: true }).click();
+      await page.getByRole("button", { name: "Refresh requests" }).click();
+      const requestCard = page.locator("article.request-card").filter({ hasText: clientName });
+      await requestCard.getByRole("button", { name: "Alternatives" }).click();
+      const picker = page.getByRole("dialog", { name: "Offer alternative times" });
+      await expect(picker).toContainText("Uses the client’s saved availability.");
+      const times = picker.getByRole("checkbox");
+      await times.nth(0).check();
+      await times.nth(1).check();
+      await expect(picker.getByRole("status")).toContainText("2 of 5 selected");
+      const published = page.waitForResponse((response) =>
+        response.request().method() === "POST" && response.url().endsWith(`/${requestToken}/alternatives`),
+      );
+      await picker.getByRole("button", { name: "Offer selected times" }).click();
+      const publication = await published;
+      expect(publication.ok(), await publication.text()).toBeTruthy();
+      expect(publication.request().postDataJSON()).toEqual({ slot_ids: [expect.any(String), expect.any(String)] });
+      await expect(picker).toBeHidden();
 
-    // Reload so the authenticated command-center snapshot includes the request created above.
-    await page.reload();
-    await expect(page.getByRole("heading", { name: "Today schedule" })).toBeVisible();
-    await page.getByRole("button", { name: "Requests", exact: true }).click();
-    const requestCard = page.locator("article.request-card").filter({ hasText: setup.clientName });
+      const statusRead = clientPage.waitForResponse((response) =>
+        response.request().method() === "GET" && response.url().endsWith(`/lesson-requests/${requestToken}`),
+      );
+      await clientPage.getByRole("button", { name: "Check confirmation" }).click();
+      const publicOptions = await jsonResponse<LiveLessonRequest>(await statusRead, "current client options");
+      expect(publicOptions.alternative_slots).toHaveLength(2);
+      selectedSlot = publicOptions.alternative_slots[1];
+      const alternatives = clientPage.getByRole("group", { name: "Alternative appointment times" }).getByRole("button");
+      await expect(alternatives).toHaveCount(2);
+      await expect(clientPage.getByText(/travel|buffer|safe to book/i)).toHaveCount(0);
+      const selection = clientPage.waitForResponse((response) =>
+        response.request().method() === "POST" && response.url().endsWith("/select-alternative"),
+      );
+      await alternatives.last().click();
+      const selected = await selection;
+      expect(selected.request().postDataJSON()).toMatchObject({ slot_id: selectedSlot.id });
+      const replacement = await jsonResponse<LiveLessonRequest>(selected, "client replacement selection");
+      expect(replacement.status).toBe("requested");
+      expect(replacement.alternative_slots).toEqual([]);
+      expect(replacement.slot).toMatchObject(selectedSlot);
+      await expect(clientPage.getByRole("button", { name: "Check confirmation" })).toBeEnabled();
+
+      const staleConfirmation = staleCoachPage.waitForResponse((response) =>
+        response.request().method() === "POST" && response.url().endsWith(`/${requestToken}/confirm`),
+      );
+      await staleConfirm.click();
+      const refused = await staleConfirmation;
+      expect(refused.status()).toBe(409);
+      expect(await refused.json()).toMatchObject({ error: { code: "LESSON_REQUEST_CHANGED" } });
+      await expect(staleCoachPage.getByRole("alert")).toContainText("Refresh requests");
+      await expect(staleConfirm).toBeDisabled();
+      await expect(staleCoachPage.getByRole("dialog", { name: "Ready for your calendar" })).toHaveCount(0);
+    } finally {
+      await Promise.all([clientPage.close(), staleCoachPage.close()]);
+    }
+
+    await page.getByRole("button", { name: "Refresh requests" }).click();
+    const requestCard = page.locator("article.request-card").filter({ hasText: clientName });
     await expect(requestCard).toHaveCount(1);
+    await expect(requestCard).toContainText("Client selected a replacement time.");
 
     const confirmResponsePromise = page.waitForResponse((response) =>
       response.request().method() === "POST"
       && new URL(response.url()).pathname.endsWith(
-        `/api/coach/lesson-requests/${encodeURIComponent(setup.requestToken)}/confirm`,
+        `/api/coach/lesson-requests/${encodeURIComponent(requestToken)}/confirm`,
       ),
     );
     await requestCard.getByRole("button", { name: "Confirm", exact: true }).click();
@@ -561,7 +618,9 @@ test.describe("instructor command real-backend integration", () => {
       "UI confirmation",
     );
 
-    expect(confirmResponse.request().postDataJSON()).toEqual({ slot_id: setup.selectedSlot.id });
+    expect(confirmResponse.request().postDataJSON()).toEqual({
+      slot_id: selectedSlot.id, expected_requested_slot_id: selectedSlot.id,
+    });
     expect(confirmation.status).toBe("confirmed");
     expect(confirmation.appointment_id).toBeTruthy();
     expect(confirmation.appointment_ids).toContain(confirmation.appointment_id);
@@ -575,9 +634,9 @@ test.describe("instructor command real-backend integration", () => {
     );
     await expect(dialog).toContainText("does not add the appointment automatically");
 
-    const selectedStart = canonicalInstant(setup.selectedSlot.start_iso);
-    const selectedEnd = canonicalInstant(setup.selectedSlot.end_iso);
-    const occurrenceDate = setup.selectedSlot.start_iso.slice(0, 10);
+    const selectedStart = canonicalInstant(selectedSlot.start_iso);
+    const selectedEnd = canonicalInstant(selectedSlot.end_iso);
+    const occurrenceDate = selectedSlot.start_iso.slice(0, 10);
     const schedule = await getJson<{
       appointments: Array<{ id: string; start_time: string; end_time: string }>;
     }>(
@@ -602,7 +661,7 @@ test.describe("instructor command real-backend integration", () => {
       coachCalendar.google_events.map(eventInstants),
     );
 
-    const publicStatus = await getPublicLessonRequest(request, setup.requestToken);
+    const publicStatus = await getPublicLessonRequest(request, requestToken);
     expect(publicStatus.status).toBe("confirmed");
     expect(canonicalInstant(publicStatus.slot.start_iso)).toBe(selectedStart);
     expect(canonicalInstant(publicStatus.slot.end_iso)).toBe(selectedEnd);
@@ -613,86 +672,22 @@ test.describe("instructor command real-backend integration", () => {
   });
 });
 
-async function createAndSelectAlternative(
-  publicRequest: APIRequestContext,
-  coachRequest: APIRequestContext,
-  testInfo: TestInfo,
-): Promise<SelectedAlternativeSetup> {
-  const inviteToken = process.env.VITE_INSTRUCTOR_E2E_INVITE_TOKEN ?? "invite_sofia_0826";
-  const { requestedDate, day } = isolatedDateForProject(testInfo.project.name);
-  const runKey = `${testInfo.project.name}-${Date.now().toString(36)}`.replace(/[^a-z0-9-]/gi, "-");
-  const clientName = `Live alternative ${runKey}`;
-  const search = await postPublicJson<{ slots: LiveSlot[] }>(
-    publicRequest,
-    `${publicApiBase}/client-invites/${encodeURIComponent(inviteToken)}/slots`,
-    {
-      client_name: clientName,
-      location: {
-        address: "820 Lakeview Dr, Austin, TX",
-        lat: 30.289,
-        lng: -97.739,
-        is_instructor_facility: false,
-      },
-      requested_date: requestedDate,
-      duration_mins: 45,
-      recurrence: "single",
-      windows: [{
-        id: `live-${runKey}`,
-        days: [day],
-        start_time: "08:00",
-        end_time: "17:00",
-      }],
-    },
-    "availability search",
+async function requestAppointmentFromInvite(page: Page, clientName: string): Promise<string> {
+  const inviteToken = process.env.VITE_INSTRUCTOR_E2E_INVITE_TOKEN ?? "demo-invite-token";
+  await page.goto(`http://127.0.0.1:3001/?invite_token=${encodeURIComponent(inviteToken)}`);
+  await expect(page.locator("html")).toHaveAttribute("data-data-mode", "http");
+  await page.getByLabel("Client name").fill(clientName);
+  await page.getByRole("button", { name: "Provider location" }).click();
+  await page.getByRole("button", { name: "Continue to availability" }).click();
+  await page.getByLabel("Weekdays time availability").getByRole("button", { name: "10 AM-12 PM" }).click();
+  await page.getByRole("button", { name: "Show available times" }).click();
+  const creation = page.waitForResponse((response) =>
+    response.request().method() === "POST" && response.url().endsWith("/lesson-requests"),
   );
-  expect(search.slots.length, "live setup needs an original slot and an alternative candidate").toBeGreaterThanOrEqual(2);
-
-  const created = await postPublicJson<LiveLessonRequest>(
-    publicRequest,
-    `${publicApiBase}/client-invites/${encodeURIComponent(inviteToken)}/lesson-requests`,
-    {
-      slot_id: search.slots[0].id,
-      idempotency_key: `live-request-${runKey}`,
-    },
-    "lesson request creation",
-  );
+  await page.getByRole("button", { name: "Request this time" }).click();
+  const created = await jsonResponse<LiveLessonRequest>(await creation, "client request creation");
   expect(created.status).toBe("requested");
-
-  await postCoachJson(
-    coachRequest,
-    `${liveApiBase}/coach/lesson-requests/${encodeURIComponent(created.id)}/alternatives`,
-    {
-      slot_ids: [search.slots[1].id],
-      message: "Choose this verified live-test alternative.",
-    },
-    "alternative promotion",
-  );
-
-  const offered = await getPublicLessonRequest(publicRequest, created.id);
-  expect(offered.status).toBe("needs_new_times");
-  expect(offered.alternative_slots).toHaveLength(1);
-  const selectedSlot = offered.alternative_slots[0];
-  expect(selectedSlot.id).not.toBe(search.slots[1].id);
-
-  const selected = await postPublicJson<LiveLessonRequest>(
-    publicRequest,
-    `${publicApiBase}/lesson-requests/${encodeURIComponent(created.id)}/select-alternative`,
-    {
-      slot_id: selectedSlot.id,
-      idempotency_key: `live-select-${runKey}`,
-    },
-    "alternative selection",
-  );
-  expect(selected.status).toBe("requested");
-  expect(selected.slot.id).toBe(selectedSlot.id);
-  expect(canonicalInstant(selected.slot.start_iso)).toBe(canonicalInstant(selectedSlot.start_iso));
-  expect(canonicalInstant(selected.slot.end_iso)).toBe(canonicalInstant(selectedSlot.end_iso));
-
-  return {
-    clientName,
-    requestToken: created.id,
-    selectedSlot,
-  };
+  return created.id;
 }
 
 async function getPublicLessonRequest(
@@ -712,16 +707,6 @@ async function getJson<T>(
   label: string,
 ): Promise<T> {
   const response = await request.get(url);
-  return jsonResponse<T>(response, label);
-}
-
-async function postPublicJson<T = unknown>(
-  request: APIRequestContext,
-  url: string,
-  data: unknown,
-  label: string,
-): Promise<T> {
-  const response = await request.post(url, { data });
   return jsonResponse<T>(response, label);
 }
 
@@ -755,20 +740,6 @@ function canonicalInstant(value: string): string {
   const parsed = new Date(value);
   expect(Number.isNaN(parsed.getTime()), `invalid ISO timestamp: ${value}`).toBeFalsy();
   return parsed.toISOString();
-}
-
-function isolatedDateForProject(projectName: string): { requestedDate: string; day: string } {
-  const configured = process.env.VITE_INSTRUCTOR_COMMAND_DATE?.trim();
-  const base = configured
-    ? new Date(`${configured}T12:00:00Z`)
-    : new Date(Date.now() + 7 * 86_400_000);
-  if (Number.isNaN(base.getTime())) {
-    throw new Error("VITE_INSTRUCTOR_COMMAND_DATE must be an ISO calendar date.");
-  }
-  const projectOffset = projectName.includes("mobile") ? 35 : 0;
-  base.setUTCDate(base.getUTCDate() + projectOffset);
-  const day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][base.getUTCDay()];
-  return { requestedDate: base.toISOString().slice(0, 10), day };
 }
 
 function nextEnabledWorkingDate(

@@ -42,9 +42,15 @@ import {
 } from "./components/GoogleCalendarSettings.js";
 import { renderShell, type ScreenId } from "./components/Layout.js";
 import {
+  alternativeSelectionLabel,
+  renderRequestAlternatives,
+  type RequestAlternativesModel,
+} from "./components/RequestAlternatives.js";
+import {
   emptyDeliveryCardState,
   renderRequestManagement,
   type DeliveryCardUiState,
+  type RequestsUiState,
 } from "./components/RequestManagement.js";
 import {
   providerDraftWithField,
@@ -54,6 +60,12 @@ import { renderSettingsRules } from "./components/SettingsRules.js";
 import { agendaTimeZone, renderTodaySchedule, scheduleItems, type AgendaLoadState } from "./components/TodaySchedule.js";
 import { buildAvailabilityRangeRequest, isScheduleBlocker } from "./domain/screenModels.js";
 import { mergeEmailDeliveries } from "./domain/emailDelivery.js";
+import {
+  canOfferRequestAlternatives,
+  isValidAlternativeSelection,
+  MAX_REQUEST_ALTERNATIVES,
+  sameRequestForAlternativeSearch,
+} from "./domain/requestAlternatives.js";
 import {
   availabilityAfterPolicySave,
   availabilityRefreshFailed,
@@ -117,6 +129,8 @@ type AppState = {
   scheduleDate: string | null;
   agendaToday: { date: string; observedLocalDate: string } | null;
   agenda: AgendaLoadState;
+  requests: RequestsUiState;
+  requestAlternatives: RequestAlternativesModel | null;
   emailDeliveries: CoachEmailDelivery[];
   deliveryCards: Record<string, DeliveryCardUiState>;
   deliveryRefreshPending: boolean;
@@ -158,6 +172,9 @@ const initialGoogleCalendarSettings: GoogleCalendarSettingsState = {
   returnResult: null,
 };
 
+const initialRequestsUiState: RequestsUiState = { pending: null, needsRefresh: false, notice: "", error: "" };
+const changedRequestMessage = "This request changed or is no longer available. Refresh requests to see its latest status.";
+
 const googleCalendarActionErrors: Record<GoogleCalendarAction, string> = {
   status: "We couldn’t check your Google Calendar connection. Retry status.",
   authorize: "We couldn’t open Google Calendar authorization. Try again.",
@@ -173,6 +190,8 @@ const state: AppState = {
   scheduleDate: null,
   agendaToday: null,
   agenda: { status: "loading" },
+  requests: { ...initialRequestsUiState },
+  requestAlternatives: null,
   emailDeliveries: [],
   deliveryCards: {},
   deliveryRefreshPending: false,
@@ -339,12 +358,15 @@ function render(): void {
   }
 
   const body = renderActiveScreen(state.snapshot);
-  const focused = document.activeElement instanceof HTMLButtonElement ? document.activeElement : null;
+  const focused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const alternativesScroll = app.querySelector<HTMLElement>("[data-alternatives-results]")?.scrollTop ?? 0;
   const modal = state.calendarHandoff
     ? renderCalendarHandoffModal(state.calendarHandoff, instructorApiBaseUrl, window.location.href)
     : "";
   const blockerModal = state.blockerEditor ? renderBlockerEditor(state.blockerEditor) : "";
-  const hasModal = Boolean(state.calendarHandoff || state.blockerEditor);
+  if (state.calendarHandoff || state.blockerEditor) state.requestAlternatives = null;
+  const alternativesModal = state.requestAlternatives ? renderRequestAlternatives(state.requestAlternatives) : "";
+  const hasModal = Boolean(modal || blockerModal || alternativesModal);
   document.body.classList.toggle("calendar-modal-open", hasModal);
   app.innerHTML = `
     <div data-command-surface ${hasModal ? "inert" : ""}>
@@ -353,13 +375,22 @@ function render(): void {
     </div>
     ${modal}
     ${blockerModal}
+    ${alternativesModal}
   `;
   wireEvents();
   wireCalendarHandoffEvents();
   wireBlockerEditorEvents();
+  wireRequestAlternativesEvents(focused?.dataset.alternativeFocus, alternativesScroll);
   restoreDeliveryFocus();
   restorePolicyFocus();
   restoreBlockerFocus();
+  if (state.activeScreen === "requests" && focused && !hasModal) {
+    const { alternativesRequest: requestId, confirmRequest } = focused.dataset;
+    if (requestId) focusRequestAlternativesTrigger(requestId);
+    if (confirmRequest) app.querySelector<HTMLElement>(`[data-confirm-request="${CSS.escape(confirmRequest)}"]`)?.focus({ preventScroll: true });
+    if (focused.hasAttribute("data-refresh-requests")) app.querySelector<HTMLElement>("[data-refresh-requests]")?.focus({ preventScroll: true });
+    if (focused.hasAttribute("data-requests-notice")) app.querySelector<HTMLElement>("[data-requests-notice]")?.focus({ preventScroll: true });
+  }
   if (state.activeScreen === "today" && focused && !hasModal) {
     const { scheduleDate, scheduleStep, editBlocker } = focused.dataset;
     if (scheduleDate) focusScheduleControl(`[data-schedule-date="${scheduleDate}"]`);
@@ -489,7 +520,7 @@ function renderActiveScreen(snapshot: CommandCenterSnapshot): string {
       refreshPending: state.deliveryRefreshPending,
       refreshResult: state.deliveryRefreshResult,
       refreshError: state.deliveryRefreshError,
-    }, isProviderSetupComplete());
+    }, isProviderSetupComplete(), state.requests);
   }
   const providerSettings = state.provider && state.providerDraft
     ? renderProviderSettings(state.provider, state.providerDraft, {
@@ -521,6 +552,7 @@ function wireEvents(): void {
     button.addEventListener("click", () => {
       const nextScreen = button.dataset.screen as ScreenId;
       if (nextScreen !== state.activeScreen) blockerEditRequestGate.invalidate();
+      if (nextScreen !== "requests") state.requestAlternatives = null;
       if (nextScreen === "settings") openSettings();
       else state.activeScreen = nextScreen;
       state.providerSetupPrompt = "";
@@ -628,11 +660,33 @@ function wireEvents(): void {
 
   app.querySelectorAll<HTMLButtonElement>("[data-confirm-request]").forEach((button) => {
     button.addEventListener("click", async () => {
+      if (state.requests.pending || state.requests.needsRefresh || state.requestAlternatives) return;
+      const requestId = button.dataset.confirmRequest;
+      const current = state.snapshot?.requests.find((request) => request.id === requestId);
+      if (current?.status !== "pending" || current.requested_slot.id !== button.dataset.requestedSlot
+        || current.requested_slot.start_time !== button.dataset.requestedStart) {
+        state.requests.error = changedRequestMessage;
+        render();
+        return;
+      }
+      const generation = authGeneration;
+      state.requests.pending = "confirm";
+      render();
       await runAction(async (generation) => {
-        const confirmation = await instructorCommandApi.confirmRequest(
-          button.dataset.confirmRequest ?? "",
-          button.dataset.confirmSlotId,
-        );
+        let confirmation;
+        try {
+          confirmation = await instructorCommandApi.confirmRequest(
+            current.id, button.dataset.confirmSlotId, current.requested_slot.id,
+          );
+        } catch (error) {
+          if (!isCurrentSignedInGeneration(generation)) return;
+          if (error instanceof InstructorCommandApiError && error.code === "LESSON_REQUEST_CHANGED") {
+            state.requests.needsRefresh = true;
+            state.requests.error = changedRequestMessage;
+            return;
+          }
+          throw error;
+        }
         if (!isCurrentSignedInGeneration(generation)) return;
         if (confirmation.email_delivery) patchEmailDeliveries([confirmation.email_delivery]);
         const appointmentId = confirmation.appointment_id ?? confirmation.appointment_ids[0] ?? null;
@@ -644,19 +698,20 @@ function wireEvents(): void {
           generation,
         );
       });
+      if (isCurrentSignedInGeneration(generation)) {
+        state.requests.pending = null;
+        if (state.activeScreen === "requests" && !state.calendarHandoff) render();
+      }
     });
   });
 
   app.querySelectorAll<HTMLButtonElement>("[data-alternatives-request]").forEach((button) => {
-    button.addEventListener("click", async () => {
-      await runAction(async (generation) => {
-        await instructorCommandApi.requestAlternatives(button.dataset.alternativesRequest ?? "", []);
-        if (!isCurrentSignedInGeneration(generation)) return;
-        await refreshScheduleSnapshot(generation);
-        if (!isCurrentSignedInGeneration(generation)) return;
-        state.toast = "Alternatives requested.";
-      });
+    button.addEventListener("click", () => {
+      openRequestAlternatives(button.dataset.alternativesRequest ?? "");
     });
+  });
+  app.querySelector<HTMLButtonElement>("[data-refresh-requests]")?.addEventListener("click", () => {
+    void refreshRequests();
   });
 
   wireEmailDeliveryEvents();
@@ -721,7 +776,9 @@ async function refreshScheduleSnapshot(
     }
     if (!current()) return false;
     if (snapshot.date !== date) throw new Error("We couldn’t load the requested schedule date.");
-    return applySnapshot(snapshot);
+    const applied = applySnapshot(snapshot);
+    if (applied && state.activeScreen === "requests") render();
+    return applied;
   } catch (error) {
     if (!current()) return false;
     throw error;
@@ -1467,6 +1524,7 @@ async function retryAvailability(): Promise<void> {
 function openSettings(): void {
   const calendar = state.googleCalendar;
   const refreshStatus = state.activeScreen !== "settings" || (!calendar.connection && !calendar.error);
+  state.requestAlternatives = null;
   state.activeScreen = "settings";
   if (refreshStatus) void runGoogleCalendarAction("status");
 }
@@ -1735,6 +1793,238 @@ function focusProviderField(field: string | null): void {
     target.tabIndex = -1;
   }
   target.focus();
+}
+
+async function refreshRequests(): Promise<void> {
+  if (state.requests.pending || state.requestAlternatives || state.activeScreen !== "requests") return;
+  const generation = authGeneration;
+  state.error = "";
+  state.requests = { ...state.requests, pending: "refresh", notice: "", error: "" };
+  render();
+  try {
+    const refreshed = await refreshScheduleSnapshot(generation);
+    if (!isCurrentSignedInGeneration(generation)) return;
+    if (refreshed) {
+      state.requests.needsRefresh = false;
+      state.requests.notice = "Requests refreshed.";
+    } else if (state.activeScreen === "requests") {
+      state.requests.error = "Refresh requests again to see the latest status.";
+    }
+  } catch (error) {
+    if (!isCurrentSignedInGeneration(generation)
+      || handleAuthFailure(error, undefined, generation) || handleChangedProvider(error, generation)) return;
+    state.requests.error = "Couldn’t refresh requests. Try again to see the latest status.";
+  } finally {
+    if (isCurrentSignedInGeneration(generation)) {
+      state.requests.pending = null;
+      if (state.activeScreen === "requests") render();
+    }
+  }
+}
+
+function openRequestAlternatives(requestId: string): void {
+  if (state.activeScreen !== "requests" || state.requests.pending || state.requests.needsRefresh || state.requestAlternatives
+    || state.calendarHandoff || !isCurrentSignedInGeneration(authGeneration) || !isProviderSetupComplete()) return;
+  const expectedInstructorId = state.authSession?.coach.instructor_id ?? state.provider?.id;
+  const request = state.snapshot?.requests.find((candidate) => candidate.id === requestId);
+  if (!expectedInstructorId || !request || !canOfferRequestAlternatives(request.status)) return;
+  state.error = "";
+  const picker: RequestAlternativesModel = {
+    request,
+    instructorId: expectedInstructorId,
+    view: { status: "loading" },
+  };
+  state.requestAlternatives = picker;
+  void searchRequestAlternatives(picker);
+}
+
+function requestAlternativesAreCurrent(picker: RequestAlternativesModel, generation: number): boolean {
+  return isCurrentSignedInGeneration(generation)
+    && state.activeScreen === "requests"
+    && state.requestAlternatives === picker;
+}
+
+function requestStillMatches(picker: RequestAlternativesModel): boolean {
+  return sameRequestForAlternativeSearch(picker.request, state.snapshot?.requests.find(
+    (candidate) => candidate.id === picker.request.id,
+  ));
+}
+
+async function searchRequestAlternatives(picker: RequestAlternativesModel): Promise<void> {
+  const generation = authGeneration;
+  if (!requestAlternativesAreCurrent(picker, generation)) return;
+  if (!requestStillMatches(picker)) {
+    picker.view = { status: "refresh", message: changedRequestMessage };
+    render();
+    return;
+  }
+  picker.view = { status: "loading" };
+  render();
+  try {
+    const result = await instructorCommandApi.searchRequestAlternatives(picker.request.id, picker.instructorId);
+    if (!requestAlternativesAreCurrent(picker, generation)) return;
+    picker.view = requestStillMatches(picker)
+      ? { status: "ready", result, selectedIds: [] }
+      : { status: "refresh", message: changedRequestMessage };
+  } catch (error) {
+    if (!requestAlternativesAreCurrent(picker, generation)
+      || handleAuthFailure(error, undefined, generation) || handleChangedProvider(error, generation)) return;
+    if (!handleProviderSetupRequired(error)) {
+      if (error instanceof InstructorCommandApiError && error.code === "UNSUPPORTED_RECURRENCE") {
+        picker.view = { status: "unavailable", message: "New time search is available for one-time requests." };
+      } else {
+        picker.view = isLessonRequestUnavailable(error)
+          ? { status: "refresh", message: changedRequestMessage }
+          : { status: "retry", message: "Couldn’t check for available times." };
+      }
+    }
+  }
+  render();
+}
+
+async function offerRequestAlternatives(picker: RequestAlternativesModel): Promise<void> {
+  const generation = authGeneration;
+  const { view, request } = picker;
+  if (!requestAlternativesAreCurrent(picker, generation) || state.requests.pending || state.requests.needsRefresh
+    || view.status !== "ready" || !isValidAlternativeSelection(view.selectedIds)
+    || !view.selectedIds.every((id) => view.result.slots.some((slot) => slot.id === id))) return;
+  if (!requestStillMatches(picker)) {
+    picker.view = { status: "refresh", message: changedRequestMessage };
+    render();
+    return;
+  }
+  state.requests = { ...state.requests, pending: "offer", notice: "Offering times…", error: "" };
+  picker.view = { ...view, status: "submitting" };
+  render();
+
+  try {
+    const response = await instructorCommandApi.requestAlternatives(request.id, view.selectedIds, picker.instructorId);
+    if (!isCurrentSignedInGeneration(generation)) return;
+    if (response.id !== request.id || response.status !== "needs_alternatives") {
+      throw new Error("The alternatives response did not match this request.");
+    }
+    const snapshot = state.snapshot;
+    if (snapshot && requestStillMatches(picker)) {
+      state.snapshot = {
+        ...snapshot,
+        requests: snapshot.requests.map((candidate) => candidate.id === request.id
+          ? { ...candidate, status: response.status }
+          : candidate),
+      };
+    }
+    const message = "Options are available for the client to choose.";
+    state.requests.notice = message;
+    if (requestAlternativesAreCurrent(picker, generation)) {
+      state.requestAlternatives = null;
+      render();
+      app.querySelector<HTMLElement>("[data-requests-notice]")?.focus();
+    } else if (state.activeScreen === "requests") {
+      render();
+    }
+    try {
+      await refreshScheduleSnapshot(generation);
+    } catch (error) {
+      if (!isCurrentSignedInGeneration(generation)
+        || handleAuthFailure(error, `${message} Sign in again to refresh requests.`, generation)
+        || handleChangedProvider(error, generation)) return;
+      state.requests.error = "Couldn’t refresh the request. Use Refresh requests to check its latest status.";
+    }
+  } catch (error) {
+    if (!isCurrentSignedInGeneration(generation)
+      || handleAuthFailure(error, undefined, generation) || handleChangedProvider(error, generation)) return;
+    state.requests.notice = "";
+    if (handleProviderSetupRequired(error)) {
+      render();
+      return;
+    }
+    const unavailable = isLessonRequestUnavailable(error);
+    const stale = !unavailable && error instanceof InstructorCommandApiError
+      && (error.status === 409 || error.code === "SLOT_OFFER_NOT_FOUND");
+    const message = unavailable ? changedRequestMessage
+      : stale ? "One or more times are no longer available. Search again for current options."
+        : "Couldn’t verify that the options were offered. Refresh requests to check the latest status.";
+    if (!stale) {
+      state.requests.needsRefresh = true;
+      state.requests.error = message;
+    }
+    if (requestAlternativesAreCurrent(picker, generation)) {
+      picker.view = { status: stale ? "retry" : "refresh", message };
+    } else {
+      state.requests.error = message;
+    }
+  } finally {
+    if (isCurrentSignedInGeneration(generation)) {
+      state.requests.pending = null;
+      if (state.activeScreen === "requests") render();
+    }
+  }
+}
+
+function isLessonRequestUnavailable(error: unknown): boolean {
+  return error instanceof InstructorCommandApiError && (
+    (error.status === 404 && error.code !== "SLOT_OFFER_NOT_FOUND")
+    || error.status === 410
+    || error.code === "LESSON_REQUEST_EXPIRED"
+    || error.code === "INVALID_SCHEDULING_REQUEST"
+  );
+}
+
+function wireRequestAlternativesEvents(focusKey: string | undefined, scrollTop: number): void {
+  const dialog = app.querySelector<HTMLElement>("[data-alternatives-dialog]");
+  const picker = state.requestAlternatives;
+  if (!dialog || !picker) return;
+  dialog.querySelectorAll<HTMLButtonElement>("[data-close-alternatives]").forEach((button) => {
+    button.addEventListener("click", closeRequestAlternatives);
+  });
+  app.querySelector<HTMLElement>("[data-alternatives-backdrop]")?.addEventListener("click", (event) => {
+    if (event.target === event.currentTarget) closeRequestAlternatives();
+  });
+  dialog.querySelector<HTMLButtonElement>("[data-retry-alternatives]")?.addEventListener("click", () => {
+    if (picker.view.status === "retry" || (picker.view.status === "ready" && !picker.view.result.slots.length)) {
+      void searchRequestAlternatives(picker);
+    }
+  });
+  dialog.querySelector<HTMLButtonElement>("[data-refresh-alternatives-request]")?.addEventListener("click", () => {
+    closeRequestAlternatives();
+    app.querySelector<HTMLElement>("[data-refresh-requests]")?.focus();
+    void refreshRequests();
+  });
+  const offer = dialog.querySelector<HTMLButtonElement>("[data-offer-alternatives]");
+  offer?.addEventListener("click", () => { void offerRequestAlternatives(picker); });
+  const options = [...dialog.querySelectorAll<HTMLInputElement>("[data-alternative-slot]")];
+  for (const option of options) {
+    option.addEventListener("change", () => {
+      if (state.requestAlternatives !== picker || picker.view.status !== "ready" || !offer) return;
+      const selectedIds = options.filter((input) => input.checked).map((input) => input.dataset.alternativeSlot!);
+      if (selectedIds.length && !isValidAlternativeSelection(selectedIds)) {
+        option.checked = false;
+        return;
+      }
+      picker.view.selectedIds = selectedIds;
+      for (const input of options) input.disabled = !input.checked && selectedIds.length >= MAX_REQUEST_ALTERNATIVES;
+      offer.disabled = !selectedIds.length;
+      dialog.querySelector<HTMLElement>("[data-alternatives-count]")!.textContent = alternativeSelectionLabel(selectedIds.length);
+    });
+  }
+  dialog.addEventListener("keydown", (event) => trapDialogFocus(event, dialog, closeRequestAlternatives));
+  const previousFocus = [...dialog.querySelectorAll<HTMLElement>("[data-alternative-focus]")]
+    .find((element) => element.dataset.alternativeFocus === focusKey && !element.matches(":disabled"));
+  (previousFocus ?? dialog).focus({ preventScroll: true });
+  dialog.querySelector<HTMLElement>("[data-alternatives-results]")!.scrollTop = scrollTop;
+}
+
+function closeRequestAlternatives(): void {
+  const picker = state.requestAlternatives;
+  if (!picker) return;
+  state.requestAlternatives = null;
+  render();
+  if (state.activeScreen === "requests") focusRequestAlternativesTrigger(picker.request.id);
+}
+
+function focusRequestAlternativesTrigger(requestId: string): void {
+  const trigger = app.querySelector<HTMLElement>(`[data-alternatives-request="${CSS.escape(requestId)}"]`)
+    ?? app.querySelector<HTMLElement>("[data-refresh-requests]");
+  trigger?.focus({ preventScroll: true });
 }
 
 function wireEmailDeliveryEvents(): void {
@@ -2364,6 +2654,8 @@ function clearProtectedState(): void {
   state.scheduleDate = null;
   state.agendaToday = null;
   state.agenda = { status: "loading" };
+  state.requests = { ...initialRequestsUiState };
+  state.requestAlternatives = null;
   state.finderClients = null;
   state.finderRange = null;
   state.calendarHandoff = null;
@@ -2414,20 +2706,20 @@ function wireCalendarHandoffEvents(): void {
     const button = event.currentTarget as HTMLButtonElement;
     await downloadCalendarFile(button.dataset.calendarIcs ?? "");
   });
-  dialog.addEventListener("keydown", (event) => trapCalendarDialogFocus(event, dialog));
+  dialog.addEventListener("keydown", (event) => trapDialogFocus(event, dialog, closeCalendarHandoff));
   dialog.focus();
 }
 
-function trapCalendarDialogFocus(event: KeyboardEvent, dialog: HTMLElement): void {
+function trapDialogFocus(event: KeyboardEvent, dialog: HTMLElement, close: () => void): void {
   if (event.key === "Escape") {
     event.preventDefault();
-    closeCalendarHandoff();
+    close();
     return;
   }
   if (event.key !== "Tab") return;
 
   const focusable = [...dialog.querySelectorAll<HTMLElement>(
-    'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
   )].filter((element) => !element.hasAttribute("hidden"));
   if (!focusable.length) {
     event.preventDefault();

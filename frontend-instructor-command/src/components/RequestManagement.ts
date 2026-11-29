@@ -3,6 +3,7 @@ import {
   emailDeliveryLifecycleCopy,
   emailDeliveryPresentation,
 } from "../domain/emailDelivery.js";
+import { canOfferRequestAlternatives } from "../domain/requestAlternatives.js";
 import { requestDateLabel, slotSafetyFacts, summarizeRequests } from "../domain/screenModels.js";
 import { escapeHtml } from "../lib/html.js";
 
@@ -24,15 +25,31 @@ export type DeliverySectionUiState = {
   refreshError: string;
 };
 
+export type RequestsUiState = {
+  pending: "refresh" | "offer" | "confirm" | null;
+  needsRefresh: boolean;
+  notice: string;
+  error: string;
+};
+
 export function renderRequestManagement(
   snapshot: CommandCenterSnapshot,
   deliveryState: DeliverySectionUiState = defaultDeliveryState(snapshot.email_deliveries),
   schedulingReady = true,
+  requests: RequestsUiState = { pending: null, needsRefresh: false, notice: "", error: "" },
 ): string {
   const summary = summarizeRequests(snapshot.requests);
 
   return `
     <section class="screen-grid requests-screen" aria-label="Request management">
+      <div class="requests-toolbar">
+        <button class="secondary-action" type="button" data-refresh-requests aria-disabled="${Boolean(requests.pending)}">
+          <i class="ph ph-arrow-clockwise" aria-hidden="true"></i>
+          ${requests.pending === "refresh" ? "Refreshing requests…" : "Refresh requests"}
+        </button>
+        <p role="status" tabindex="-1" data-requests-notice>${escapeHtml(requests.notice)}</p>
+        ${requests.error ? `<p class="delivery-section-error" role="alert">${escapeHtml(requests.error)}</p>` : ""}
+      </div>
       <section class="request-summary">
         <article><strong>${summary.clear}</strong><span>clear</span></article>
         <article><strong>${summary.atRisk}</strong><span>at risk</span></article>
@@ -45,21 +62,35 @@ export function renderRequestManagement(
         </section>
       `}
       <section class="request-list" aria-label="Lesson requests">
-        ${snapshot.requests.map((request) => renderRequest(request, schedulingReady, snapshot.instructor.timezone)).join("")}
+        ${snapshot.requests.map((request) => renderRequest(
+          request, schedulingReady, snapshot.instructor.timezone, Boolean(requests.pending || requests.needsRefresh),
+        )).join("")}
       </section>
       ${renderEmailDeliverySection(deliveryState)}
     </section>
   `;
 }
 
-function renderRequest(request: LessonRequest, schedulingReady: boolean, timeZone: string): string {
+function renderRequest(request: LessonRequest, schedulingReady: boolean, timeZone: string, actionsDisabled: boolean): string {
   const isPending = request.status === "pending";
+  const requestId = escapeHtml(request.id);
   const selectedAlternativeId = request.alternative_slots.find(
     (slot) => slot.id === request.requested_slot.id,
   )?.id;
   const selectedAlternativeActionData = selectedAlternativeId
     ? ` data-confirm-slot-id="${escapeHtml(selectedAlternativeId)}"`
     : "";
+  const actionDisabled = `aria-disabled="${actionsDisabled}"`;
+  const gateClass = schedulingReady ? "" : " setup-gated";
+  const confirmAction = schedulingReady
+    ? `data-confirm-request="${requestId}"${selectedAlternativeActionData}
+       data-requested-slot="${escapeHtml(request.requested_slot.id)}"
+       data-requested-start="${escapeHtml(request.requested_slot.start_time)}"
+       data-calendar-focus="request:${requestId}" ${actionDisabled}`
+    : 'data-setup-required-action="confirm requests" title="Complete provider setup first"';
+  const alternativesAction = schedulingReady
+    ? `data-alternatives-request="${requestId}" aria-haspopup="dialog" ${actionDisabled}`
+    : 'data-setup-required-action="offer alternative times" title="Complete provider setup first"';
   return `
     <article class="request-card ${request.risk === "at_risk" ? "warn" : "clear"}">
       <div class="request-head">
@@ -70,13 +101,13 @@ function renderRequest(request: LessonRequest, schedulingReady: boolean, timeZon
         </div>
         <span class="status-chip">${escapeHtml(requestStatusLabel(request))}</span>
       </div>
-      <p>${escapeHtml(request.note)}</p>
+      <p>${isPending && selectedAlternativeId ? "Client selected a replacement time." : escapeHtml(request.note)}</p>
       <div class="request-facts">${escapeHtml(slotSafetyFacts(request.requested_slot))}</div>
       ${
-        isPending
+        canOfferRequestAlternatives(request.status)
           ? `<div class="request-actions">
-              <button class="primary-action${schedulingReady ? "" : " setup-gated"}" type="button" ${schedulingReady ? `data-confirm-request="${escapeHtml(request.id)}"${selectedAlternativeActionData} data-calendar-focus="request:${escapeHtml(request.id)}"` : 'data-setup-required-action="confirm requests" title="Complete provider setup first"'}>Confirm</button>
-              <button class="secondary-action${schedulingReady ? "" : " setup-gated"}" type="button" ${schedulingReady ? `data-alternatives-request="${escapeHtml(request.id)}"` : 'data-setup-required-action="send alternative times" title="Complete provider setup first"'}>Alternatives</button>
+              ${isPending ? `<button class="primary-action${gateClass}" type="button" ${confirmAction}>Confirm</button>` : ""}
+              <button class="secondary-action${gateClass}" type="button" ${alternativesAction}>Alternatives</button>
             </div>`
           : ""
       }
@@ -219,7 +250,7 @@ function renderDeliveryActions(
 function requestStatusLabel(request: LessonRequest): string {
   if (request.status === "pending") return request.risk === "at_risk" ? "At risk" : "Clear";
   if (request.status === "approved") return "Confirmed";
-  if (request.status === "needs_alternatives") return "Needs alternatives";
+  if (request.status === "needs_alternatives") return "Awaiting client choice";
   if (request.status === "expired") return "Expired";
   return "Declined";
 }

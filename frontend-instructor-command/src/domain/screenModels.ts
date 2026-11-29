@@ -180,9 +180,9 @@ export function buildReadinessReport(): ScreenReadiness[] {
     },
     {
       screen: "Request management",
-      isReadyForBackend: false,
-      requiredApiMethods: ["confirmRequest", "requestAlternatives"],
-      missingApiContracts: ["request alternatives mutation"],
+      isReadyForBackend: true,
+      requiredApiMethods: ["getSnapshot", "confirmRequest", "searchRequestAlternatives", "requestAlternatives"],
+      missingApiContracts: [],
     },
   ];
 }

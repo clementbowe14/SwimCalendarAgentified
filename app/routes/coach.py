@@ -559,7 +559,13 @@ async def approve_lesson_request(
         del request, coach
 
 
-@router.post("/lesson-requests/{request_token}/confirm", response_model=CoachLessonRequestConfirmResponse)
+@router.post(
+    "/lesson-requests/{request_token}/confirm",
+    response_model=CoachLessonRequestConfirmResponse,
+    responses={
+        409: {"model": ErrorResponse, "description": "The request or the confirmed time changed."},
+    },
+)
 def confirm_lesson_request(
     request_token: str,
     http_request: Request,

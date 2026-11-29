@@ -69,11 +69,12 @@ Protected coach endpoints:
 - `GET /api/coach/settings` is a deprecated read-only compatibility endpoint.
 - `PUT /api/coach/settings` returns `410 SCHEDULING_POLICY_ENDPOINT_MOVED`; new product code never uses it.
 - `POST /api/coach/lesson-requests/{request_token}/confirm` is the canonical confirmation endpoint. The
-  instructor app sends `{}` for the current requested occurrence or `{ "slot_id": "..." }` when the
-  client selected a request-bound alternative.
+  instructor app sends `expected_requested_slot_id` for the occurrence on screen and includes
+  `slot_id` when the client selected a request-bound alternative.
 - `POST /api/coach/lesson-requests/{request_token}/approve` is a deprecated, bodyless compatibility
   alias only. New product code and live product-flow tests must use `/confirm`.
-- `POST /api/coach/lesson-requests/{request_token}/alternatives`
+- `POST /api/coach/lesson-requests/{request_token}/alternatives/search`
+- `POST /api/coach/lesson-requests/{request_token}/alternatives` with one to five `slot_ids`
 - `POST /api/coach/lesson-requests/{request_token}/decline`
 
 ## Tests
@@ -88,10 +89,7 @@ npm run test:e2e:auth
 selection. `npm run test:e2e` explicitly drives the browser prototype with the mock adapter.
 `npm run test:e2e:auth` exercises cookie-authenticated bootstrap, reload, expiry, sign-out, calendar
 fallback, CSRF, scheduling-policy editing, and failure states against intercepted API responses.
-`npm run test:e2e:live` requires
-`VITE_INSTRUCTOR_API_URL`; a missing URL fails
-rather than executing mock tests or passing with a skipped live suite. The live suite discovers and
-selects a real request-bound alternative, confirms it through the UI, independently checks the coach
-schedule plus public confirmation timestamps, verifies that no credential is script-readable, proves
-session validation precedes protected requests after reload, and replays a captured cookie after sign-out
-to verify server-side revocation.
+`npm run test:e2e:live` requires an absolute `VITE_INSTRUCTOR_API_URL` and dependencies installed in
+both frontend directories. Playwright starts the client invite app on port 3001 for the live test that
+offers two times, selects one as the client, and checks that the provider confirms that exact time.
+The suite also covers signed-in session validation and sign-out revocation.
