@@ -167,8 +167,6 @@ def test_public_envelope_reprojects_legacy_facility_intake_from_current_service(
     assert payload["intake"]["location_type"] == "facility"
     assert payload["intake"]["location"] == {
         "address": "725 Authoritative Service Ave",
-        "lat": 30.725,
-        "lng": -97.725,
         "is_instructor_facility": True,
     }
     assert "Client supplied stale facility" not in response.text

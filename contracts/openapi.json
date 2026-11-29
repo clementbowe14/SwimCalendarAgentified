@@ -553,7 +553,7 @@
             "type": "string"
           },
           "intake": {
-            "$ref": "#/components/schemas/ClientInviteIntake"
+            "$ref": "#/components/schemas/ClientInviteIntakeResponse"
           },
           "invite_token": {
             "title": "Invite Token",
@@ -566,7 +566,7 @@
           "service_location": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/CoachProviderLocationResponse"
+                "$ref": "#/components/schemas/PublicAppointmentAddress"
               },
               {
                 "type": "null"
@@ -638,6 +638,47 @@
           "location"
         ],
         "title": "ClientInviteIntake",
+        "type": "object"
+      },
+      "ClientInviteIntakeResponse": {
+        "properties": {
+          "client_name": {
+            "title": "Client Name",
+            "type": "string"
+          },
+          "guardian_email": {
+            "default": "",
+            "title": "Guardian Email",
+            "type": "string"
+          },
+          "guardian_phone": {
+            "default": "",
+            "title": "Guardian Phone",
+            "type": "string"
+          },
+          "location": {
+            "$ref": "#/components/schemas/PublicClientInviteLocation"
+          },
+          "location_type": {
+            "default": "home",
+            "enum": [
+              "home",
+              "facility"
+            ],
+            "title": "Location Type",
+            "type": "string"
+          },
+          "notes": {
+            "default": "",
+            "title": "Notes",
+            "type": "string"
+          }
+        },
+        "required": [
+          "client_name",
+          "location"
+        ],
+        "title": "ClientInviteIntakeResponse",
         "type": "object"
       },
       "ClientInviteLessonConfirmation": {
@@ -2668,6 +2709,126 @@
         "title": "CoachInstructorProfileResponse",
         "type": "object"
       },
+      "CoachInviteCreate": {
+        "additionalProperties": false,
+        "properties": {
+          "client_id": {
+            "anyOf": [
+              {
+                "maxLength": 160,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Client Id"
+          }
+        },
+        "title": "CoachInviteCreate",
+        "type": "object"
+      },
+      "CoachInviteListResponse": {
+        "properties": {
+          "invites": {
+            "items": {
+              "$ref": "#/components/schemas/CoachInviteResponse"
+            },
+            "title": "Invites",
+            "type": "array"
+          }
+        },
+        "required": [
+          "invites"
+        ],
+        "title": "CoachInviteListResponse",
+        "type": "object"
+      },
+      "CoachInviteResponse": {
+        "properties": {
+          "client_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Client Id"
+          },
+          "client_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Client Name"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "title": "Expires At",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "revoked_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revoked At"
+          },
+          "share_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Share Url"
+          },
+          "status": {
+            "enum": [
+              "active",
+              "expired",
+              "revoked"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "client_id",
+          "client_name",
+          "share_url",
+          "status",
+          "created_at",
+          "expires_at",
+          "revoked_at"
+        ],
+        "title": "CoachInviteResponse",
+        "type": "object"
+      },
       "CoachLessonRequestActionResponse": {
         "properties": {
           "appointment_id": {
@@ -4079,6 +4240,21 @@
         "title": "NotificationStatus",
         "type": "object"
       },
+      "PublicAppointmentAddress": {
+        "properties": {
+          "address": {
+            "maxLength": 300,
+            "minLength": 1,
+            "title": "Address",
+            "type": "string"
+          }
+        },
+        "required": [
+          "address"
+        ],
+        "title": "PublicAppointmentAddress",
+        "type": "object"
+      },
       "PublicAvailabilitySearchRequest": {
         "properties": {
           "client_address": {
@@ -4162,6 +4338,26 @@
         "title": "PublicAvailabilitySearchResponse",
         "type": "object"
       },
+      "PublicClientInviteLocation": {
+        "properties": {
+          "address": {
+            "maxLength": 300,
+            "minLength": 1,
+            "title": "Address",
+            "type": "string"
+          },
+          "is_instructor_facility": {
+            "default": false,
+            "title": "Is Instructor Facility",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "address"
+        ],
+        "title": "PublicClientInviteLocation",
+        "type": "object"
+      },
       "PublicInviteResponse": {
         "properties": {
           "allowed_durations_mins": {
@@ -4199,7 +4395,7 @@
           "service_location": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/CoachProviderLocationResponse"
+                "$ref": "#/components/schemas/PublicAppointmentAddress"
               },
               {
                 "type": "null"
@@ -6266,6 +6462,156 @@
         ]
       }
     },
+    "/api/coach/invites": {
+      "get": {
+        "operationId": "read_invites_api_coach_invites_get",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Expected-Instructor-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Expected-Instructor-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoachInviteListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "CoachSessionCookie": []
+          }
+        ],
+        "summary": "Read Invites",
+        "tags": [
+          "coach"
+        ]
+      },
+      "post": {
+        "operationId": "create_invite_api_coach_invites_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Expected-Instructor-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Expected-Instructor-Id"
+            }
+          },
+          {
+            "description": "Required anti-CSRF marker for provider mutations. The value must be `1`.",
+            "example": "1",
+            "in": "header",
+            "name": "X-CSRF-Protection",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "enum": [
+                "1"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CoachInviteCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoachInviteResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The provider or active client could not be found."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The invitation request is invalid."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "An invitation link could not be created."
+          }
+        },
+        "security": [
+          {
+            "CoachSessionCookie": []
+          }
+        ],
+        "summary": "Create Invite",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
     "/api/coach/invites/{invite_token}/notifications": {
       "post": {
         "operationId": "send_invite_notification_api_coach_invites__invite_token__notifications_post",
@@ -6333,6 +6679,93 @@
           }
         ],
         "summary": "Send Invite Notification",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/invites/{invite_token}/revoke": {
+      "post": {
+        "operationId": "revoke_invite_api_coach_invites__invite_token__revoke_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "invite_token",
+            "required": true,
+            "schema": {
+              "title": "Invite Token",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Expected-Instructor-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Expected-Instructor-Id"
+            }
+          },
+          {
+            "description": "Required anti-CSRF marker for provider mutations. The value must be `1`.",
+            "example": "1",
+            "in": "header",
+            "name": "X-CSRF-Protection",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "enum": [
+                "1"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoachInviteResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The invitation could not be found."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "CoachSessionCookie": []
+          }
+        ],
+        "summary": "Revoke Invite",
         "tags": [
           "coach"
         ]

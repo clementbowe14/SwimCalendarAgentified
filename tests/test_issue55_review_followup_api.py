@@ -84,11 +84,7 @@ def test_fresh_invite_uses_home_prompt_and_projects_current_facility(
         ).delete()
         instructor = session.get(InstructorDB, INSTRUCTOR_ID)
         assert instructor is not None
-        service = {
-            "address": instructor.service_address,
-            "lat": instructor.service_lat,
-            "lng": instructor.service_lng,
-        }
+        service = {"address": instructor.service_address}
         session.commit()
 
     legacy_invite = api_client.get(f"/api/public/invites/{DEMO_INVITE_TOKEN}")
@@ -102,15 +98,13 @@ def test_fresh_invite_uses_home_prompt_and_projects_current_facility(
     assert payload["intake"]["location_type"] == "home"
     assert payload["intake"]["location"] == {
         "address": "Enter home pool address",
-        "lat": None,
-        "lng": None,
         "is_instructor_facility": False,
     }
     assert payload["intake"]["location"]["address"] != payload["service_name"]
 
     unchanged_prompt = api_client.post(
         f"/api/public/client-invites/{DEMO_INVITE_TOKEN}/intake",
-        json=payload["intake"],
+        json={**payload["intake"], "client_name": "Home client"},
     )
     assert unchanged_prompt.status_code == 400, unchanged_prompt.text
     assert unchanged_prompt.json()["error"] == {

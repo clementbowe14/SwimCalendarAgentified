@@ -536,6 +536,27 @@ class CoachClientListResponse(BaseModel):
     clients: list[CoachClientProfileResponse]
 
 
+class CoachInviteCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    client_id: str | None = Field(default=None, min_length=1, max_length=160)
+
+
+class CoachInviteResponse(BaseModel):
+    id: str
+    client_id: str | None
+    client_name: str | None
+    share_url: str | None
+    status: Literal["active", "expired", "revoked"]
+    created_at: AwareDatetime
+    expires_at: AwareDatetime
+    revoked_at: AwareDatetime | None
+
+
+class CoachInviteListResponse(BaseModel):
+    invites: list[CoachInviteResponse]
+
+
 class CoachAvailabilityWindow(BaseModel):
     id: str
     days: list[str]
@@ -1023,13 +1044,17 @@ class CoachLessonRequestAlternativesRequest(BaseModel):
         return slot_ids
 
 
+class PublicAppointmentAddress(BaseModel):
+    address: str = Field(min_length=1, max_length=300)
+
+
 class PublicInviteResponse(BaseModel):
     invite_token: str
     instructor_name: str
     business_name: str
     location_label: str
     service_name: Optional[str] = None
-    service_location: Optional[CoachProviderLocationResponse] = None
+    service_location: PublicAppointmentAddress | None = None
     preferred_duration_mins: int
     allowed_durations_mins: list[int]
     expires_at: datetime
@@ -1093,19 +1118,26 @@ class PublicRequestStatusResponse(BaseModel):
     message: str
 
 
-class ClientInviteLocation(BaseModel):
-    address: str = Field(min_length=1, max_length=300)
-    lat: Optional[float] = None
-    lng: Optional[float] = None
+class PublicClientInviteLocation(PublicAppointmentAddress):
     is_instructor_facility: bool = False
 
 
-class ClientInviteIntake(BaseModel):
-    client_name: str = Field(min_length=1, max_length=120)
+class ClientInviteLocation(PublicClientInviteLocation):
+    lat: Optional[float] = None
+    lng: Optional[float] = None
+
+
+class ClientInviteIntakeResponse(BaseModel):
+    client_name: str
     guardian_phone: str = ""
     guardian_email: str = ""
     notes: str = ""
     location_type: Literal["home", "facility"] = "home"
+    location: PublicClientInviteLocation
+
+
+class ClientInviteIntake(ClientInviteIntakeResponse):
+    client_name: str = Field(min_length=1, max_length=120)
     location: ClientInviteLocation
 
 
@@ -1114,9 +1146,9 @@ class ClientInviteEnvelopeResponse(BaseModel):
     instructor_name: str
     business_name: str
     service_name: Optional[str] = None
-    service_location: Optional[CoachProviderLocationResponse] = None
+    service_location: PublicAppointmentAddress | None = None
     expires_at_iso: datetime
-    intake: ClientInviteIntake
+    intake: ClientInviteIntakeResponse
     preferred_duration_mins: int
     allowed_durations_mins: list[int]
 

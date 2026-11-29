@@ -3,7 +3,7 @@
 This directory contains generated OpenAPI and curated JSON fixtures for frontend contract tests.
 
 Public fixtures represent token-scoped client invite flows. They must not include raw instructor IDs,
-raw client IDs, private schedule details, internal appointment IDs, or provider error payloads.
+raw client IDs, coordinates, private schedule details, internal appointment IDs, or provider error payloads.
 Client slots share the offer ID, start and end times, display label, duration, and address. The
 request response identifies the selected slot separately from the choices.
 
@@ -47,7 +47,12 @@ default duration, and weekly hours use authenticated `GET /api/coach/provider` a
 `GET /api/coach/scheduling-policy` and optimistic full-replacement
 `PUT /api/coach/scheduling-policy`. The deprecated `GET /api/coach/settings` response remains for
 read compatibility, while its legacy `PUT` returns 410 and cannot mutate policy or payment data.
-Public invite payloads expose only the service location, never the private base.
+Public invite payloads expose the service address. The base location and coordinates stay private.
+
+Authenticated providers use `GET /api/coach/invites`, `POST /api/coach/invites`, and
+`POST /api/coach/invites/{invite_token}/revoke` to manage their links. A create can include an
+active client ID or omit it for a new client. Links expire seven days after creation. The public
+invite endpoints return 410 for an expired link and 404 for a revoked or unknown link.
 
 Canonical active client profiles use authenticated `GET /api/coach/clients` and
 `GET /api/coach/clients/{client_id}`. These reads expose persisted contact details, notes, generic
