@@ -9,6 +9,7 @@ type LessonRequestStatusScreenProps = {
   instructorName: string;
   onRefreshStatus: () => void;
   onSelectAlternative: (slotId: string) => void;
+  onFindNewTimes: () => void;
   onCalendar: () => void;
   checkingStatus: boolean;
 };
@@ -18,6 +19,7 @@ export function LessonRequestStatusScreen({
   instructorName,
   onRefreshStatus,
   onSelectAlternative,
+  onFindNewTimes,
   onCalendar,
   checkingStatus,
 }: LessonRequestStatusScreenProps) {
@@ -25,10 +27,21 @@ export function LessonRequestStatusScreen({
   const calendarAvailable = confirmed && Boolean(lessonRequest.confirmation);
   const needsNewTimes = lessonRequest.status === "needs_new_times";
   const expired = lessonRequest.status === "expired";
+  const hasAlternatives = needsNewTimes && lessonRequest.alternative_slots.length > 0;
+  const newTimesTitle = hasAlternatives ? "Choose a new time" : "Waiting for new times";
+  const newTimesCopy = hasAlternatives
+    ? `Choose a time for ${instructorName} to confirm. Someone else may book it first.`
+    : "No new appointment times to choose from right now. Refresh status to check for updates.";
+  const refreshLabel = confirmed || needsNewTimes ? "Refresh status" : "Check confirmation";
+  const refreshButton = (
+    <button className="primary-button" type="button" onClick={onRefreshStatus} disabled={checkingStatus}>
+      {checkingStatus ? (needsNewTimes ? "Updating status" : "Checking status") : refreshLabel}
+    </button>
+  );
 
   return (
     <div className="screen-stack request-screen">
-      <SectionCard eyebrow="Appointment request" title={confirmed ? "Appointment confirmed" : needsNewTimes ? "Choose a new time" : expired ? "Request expired" : "Request sent"}>
+      <SectionCard eyebrow="Appointment request" title={confirmed ? "Appointment confirmed" : needsNewTimes ? newTimesTitle : expired ? "Request expired" : "Request sent"}>
         <div
           className={confirmed ? "status-panel confirmed" : "status-panel"}
           role="status"
@@ -37,25 +50,28 @@ export function LessonRequestStatusScreen({
         >
           <span className="status-icon">{confirmed ? <CheckCircledIcon /> : <ClockIcon />}</span>
           <div>
-            {confirmed ? <ConfirmedOccurrences confirmation={lessonRequest.confirmation} /> : <strong>{lessonRequest.slot.display}</strong>}
+            {confirmed ? <ConfirmedOccurrences confirmation={lessonRequest.confirmation} /> : (
+              <strong>{needsNewTimes ? "Previously requested · " : ""}{lessonRequest.slot.display}</strong>
+            )}
             <span>
               {confirmed
                 ? lessonRequest.confirmation?.message ?? "This request was confirmed. Calendar links are no longer available."
                 : expired
                   ? "This request expired before it could be confirmed. Please choose another time from your invite."
                   : needsNewTimes
-                    ? `${instructorName} sent new appointment times for you to review.`
+                    ? newTimesCopy
                     : "Pending confirmation. Someone else may book this time."}
             </span>
           </div>
         </div>
-        {needsNewTimes && lessonRequest.alternative_slots.length ? (
-          <div className="alternative-slot-list" aria-label="Alternative appointment times">
+        {hasAlternatives ? (
+          <div className="alternative-slot-list" role="group" aria-label="Alternative appointment times">
             {lessonRequest.alternative_slots.map((slot) => (
               <button
                 className="slot-option compact"
                 type="button"
                 key={slot.id}
+                disabled={checkingStatus}
                 onClick={() => onSelectAlternative(slot.id)}
               >
                 <strong><time dateTime={slot.start_iso}>{slot.display}</time></strong>
@@ -64,6 +80,7 @@ export function LessonRequestStatusScreen({
             ))}
           </div>
         ) : null}
+        {needsNewTimes && refreshButton}
         <div className="request-timeline">
           <span className="done">
             <ChatBubbleIcon />
@@ -85,12 +102,13 @@ export function LessonRequestStatusScreen({
         <button className="primary-button" type="button" onClick={onCalendar}>
           Add to calendar
         </button>
-      ) : confirmed || needsNewTimes || expired ? null : (
-        <button className="primary-button" type="button" onClick={onRefreshStatus} disabled={checkingStatus}>
-          {checkingStatus ? "Checking status" : "Check confirmation"}
+      ) : null}
+      {expired && (
+        <button className="primary-button" type="button" onClick={onFindNewTimes} disabled={checkingStatus}>
+          {checkingStatus ? "Checking invitation" : "Find another time"}
         </button>
       )}
-      {confirmed && <button className="primary-button" type="button" onClick={onRefreshStatus} disabled={checkingStatus}>{checkingStatus ? "Checking status" : "Refresh status"}</button>}
+      {!needsNewTimes && !expired && refreshButton}
     </div>
   );
 }

@@ -31,7 +31,7 @@ type AppProps = {
   showMockBadge: boolean;
 };
 
-type BootstrapStatus = "loading" | "ready" | "error" | "missing-token";
+type BootstrapStatus = "loading" | "ready" | "error" | "missing-token" | "request-unavailable";
 
 export default function App({ api, dataMode, inviteToken, showMockBadge }: AppProps) {
   const initialEnvelope = dataMode === "mock" ? createMockEnvelope(inviteToken ?? inviteEnvelope.invite_token) : null;
@@ -50,6 +50,8 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
   const stepTitleRef = useRef<HTMLHeadingElement>(null);
   const previousStepRef = useRef<InviteStep>(flow.step);
   const previousRequestStatusRef = useRef<RequestStatus | null>(lessonRequest?.status ?? null);
+  const requestUpdateInFlight = useRef(false);
+  const rejectedAlternatives = useRef(new Set<string>());
 
   useEffect(() => {
     if (dataMode !== "http" || !inviteToken) return;
@@ -110,6 +112,11 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
 
   const heroContent = getHeroContent(flow.step, envelope.instructor_name, lessonRequest);
   const goToStep = (step: InviteStep) => setFlow((current) => ({ ...current, step }));
+  const showUnavailableRequest = (message: string) => {
+    setLessonRequest(null);
+    setBootstrapError(message);
+    setBootstrapStatus("request-unavailable");
+  };
 
   const continueFromIntake = async () => {
     setLoading(true);
@@ -153,8 +160,12 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
     setLoading(true);
     setErrorMessage(null);
     try {
-      const idempotencyKey = `invite-request:${envelope.invite_token}:${flow.selectedSlotId}`;
+      const restartId = window.history.state?.clientInviteRestartId;
+      const idempotencyKey = typeof restartId === "string"
+        ? `invite-request-retry:${restartId}:${flow.selectedSlotId}`
+        : `invite-request:${envelope.invite_token}:${flow.selectedSlotId}`;
       const request = await api.requestLessonSlot(envelope.invite_token, flow.selectedSlotId, idempotencyKey);
+      rejectedAlternatives.current.clear();
       setLessonRequest(request);
       setFlow((current) => ({ ...current, step: "request" }));
     } catch (error) {
@@ -164,31 +175,90 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
     }
   };
 
-  const refreshStatus = async () => {
-    if (!lessonRequest) return;
+  const updateLessonRequest = async (slotId?: string) => {
+    if (!lessonRequest || requestUpdateInFlight.current) return;
+    const requestId = lessonRequest.id;
+    requestUpdateInFlight.current = true;
     setLoading(true);
     setErrorMessage(null);
+    let temporarilyRejected: string | undefined;
     try {
-      const nextRequest = await api.getLessonRequestStatus(lessonRequest.id);
-      setLessonRequest(nextRequest);
+      if (slotId !== undefined) {
+        try {
+          const idempotencyKey = `invite-alternative:${requestId}:${slotId}`;
+          setLessonRequest(await api.selectAlternativeSlot(requestId, slotId, idempotencyKey));
+          return;
+        } catch (error) {
+          if (isUnavailableRequest(error)) throw error;
+          if (!shouldRefreshAfterAlternativeError(error)) {
+            setErrorMessage("We couldn’t select that time. Try again or refresh status.");
+            return;
+          }
+          if (error.code === "INVALID_SCHEDULING_REQUEST" || error.code === "SCHEDULING_CONFLICT") {
+            temporarilyRejected = slotId;
+          } else {
+            rejectedAlternatives.current.add(slotId);
+          }
+          setLessonRequest({ ...lessonRequest, alternative_slots: [] });
+        }
+      }
+
+      const nextRequest = await api.getLessonRequestStatus(requestId);
+      // A manual refresh can recover a time that was temporarily unavailable.
+      setLessonRequest({
+        ...nextRequest,
+        alternative_slots: nextRequest.alternative_slots.filter(
+          (slot) => slot.id !== temporarilyRejected && !rejectedAlternatives.current.has(slot.id),
+        ),
+      });
+      if (slotId !== undefined) {
+        setErrorMessage("We couldn’t select that time. We refreshed your request status.");
+      }
     } catch (error) {
-      setErrorMessage(readApiError(error));
+      if (isUnavailableRequest(error)) {
+        showUnavailableRequest("This request is no longer available. Ask your provider for a new invitation.");
+        return;
+      }
+      setErrorMessage(slotId === undefined
+        ? readApiError(error)
+        : "We couldn’t select that time or refresh your request status. Please refresh status to try again.");
     } finally {
+      requestUpdateInFlight.current = false;
       setLoading(false);
     }
   };
 
-  const selectAlternative = async (slotId: string) => {
-    if (!lessonRequest) return;
+  const refreshStatus = () => updateLessonRequest();
+
+  const restartExpiredRequest = async () => {
+    if (lessonRequest?.status !== "expired" || requestUpdateInFlight.current) return;
+    requestUpdateInFlight.current = true;
     setLoading(true);
     setErrorMessage(null);
     try {
-      const idempotencyKey = `invite-alternative:${lessonRequest.id}:${slotId}`;
-      const nextRequest = await api.selectAlternativeSlot(lessonRequest.id, slotId, idempotencyKey);
-      setLessonRequest(nextRequest);
+      const latestInvite = await api.getInvite(envelope.invite_token);
+      // Keep retries tied to this restart across reloads of the same invite.
+      window.history.replaceState({ ...window.history.state, clientInviteRestartId: crypto.randomUUID() }, "");
+      setEnvelope(latestInvite);
+      setIntake(latestInvite.intake);
+      setLessonRequest(null);
+      rejectedAlternatives.current.clear();
+      setFlow((current) => ({
+        ...current,
+        step: "preferences",
+        selectedSlotId: null,
+        duration_mins: latestInvite.allowed_durations_mins.includes(current.duration_mins)
+          ? current.duration_mins
+          : latestInvite.preferred_duration_mins,
+      }));
     } catch (error) {
-      setErrorMessage(readApiError(error));
+      if (error instanceof ClientInviteApiError && ["INVITE_EXPIRED", "INVITE_NOT_FOUND"].includes(error.code)) {
+        showUnavailableRequest("This invitation is no longer active. Ask your provider for a new link.");
+      } else {
+        setErrorMessage("We couldn’t check your invitation. Try again.");
+      }
     } finally {
+      requestUpdateInFlight.current = false;
       setLoading(false);
     }
   };
@@ -251,7 +321,8 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
           lessonRequest={lessonRequest}
           instructorName={envelope.instructor_name}
           onRefreshStatus={refreshStatus}
-          onSelectAlternative={selectAlternative}
+          onSelectAlternative={updateLessonRequest}
+          onFindNewTimes={restartExpiredRequest}
           onCalendar={() => goToStep("calendar")}
           checkingStatus={loading}
         />
@@ -277,6 +348,18 @@ function BootstrapScreen({
   error: string;
   onRetry: () => void;
 }) {
+  if (status === "request-unavailable") {
+    return (
+      <main className="client-page bootstrap-page">
+        <section className="bootstrap-card" role="status">
+          <p className="eyebrow">Client invitation</p>
+          <h1>Request unavailable</h1>
+          <p>{error}</p>
+        </section>
+      </main>
+    );
+  }
+
   if (status === "loading") {
     return (
       <main className="client-page bootstrap-page">
@@ -385,6 +468,24 @@ function getHeroContent(step: InviteStep, instructorName: string, lessonRequest:
     title: "Appointment confirmed",
     copy: "Add the confirmed appointment to the calendar you use most.",
   };
+}
+
+function isUnavailableRequest(error: unknown): boolean {
+  return error instanceof ClientInviteApiError && error.status === 404 && error.code === "LESSON_REQUEST_NOT_FOUND";
+}
+
+function shouldRefreshAfterAlternativeError(error: unknown): error is ClientInviteApiError {
+  if (!(error instanceof ClientInviteApiError)) return false;
+  const { status, code } = error;
+  return (
+    (status === 404 && code === "SLOT_OFFER_NOT_FOUND") ||
+    (status === 400 && code === "INVALID_SCHEDULING_REQUEST") ||
+    (status === 409 && (
+      code === "ALTERNATIVE_SELECTION_CONFLICT" ||
+      code === "LESSON_REQUEST_EXPIRED" ||
+      code === "SCHEDULING_CONFLICT"
+    ))
+  );
 }
 
 function readApiError(error: unknown): string {
