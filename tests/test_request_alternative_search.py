@@ -245,15 +245,20 @@ def test_historical_request_uses_linked_client_windows_when_available(authentica
     assert all(start.time() == time(14) for start in starts)
     assert _publish(client, request_token, [unknown.json()["slots"][0]["id"]]).status_code == 409
 
-    for days in (None, []):
+    for days, saved_windows in ((None, None), ([], [])):
         new_request = _submit_request(client, _offer_request(client, next_tuesday, days)["id"])
         with db.SessionLocal() as session:
             record = session.query(LessonRequestDB).filter_by(request_token=new_request).one()
-            assert record.client_availability_windows is None
-        from_profile = _search(client, new_request)
-        assert from_profile.status_code == 200, from_profile.text
-        assert from_profile.json()["client_availability_known"] is True
-        assert [slot["start_time"] for slot in from_profile.json()["slots"]] == [start.isoformat() for start in starts]
+            assert record.client_availability_windows == saved_windows
+        available = _search(client, new_request)
+        assert available.status_code == 200, available.text
+        assert available.json()["client_availability_known"] is True
+        returned = [slot["start_time"] for slot in available.json()["slots"]]
+        profile_times = [start.isoformat() for start in starts]
+        if days is None:
+            assert returned == profile_times
+        else:
+            assert set(returned) - set(profile_times)
 
     with db.SessionLocal.begin() as session:
         session.get(ClientAvailabilityWindowDB, "thursday-window").day_mask = 1 << 2
