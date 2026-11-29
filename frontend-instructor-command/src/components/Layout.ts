@@ -38,7 +38,7 @@ export function renderShell(
         <header class="topbar">
           <div class="mobile-brandbar">
             ${renderBrand(snapshot)}
-            <button class="mobile-request-action" data-screen="requests" type="button" aria-label="${requestSummary.totalPending} pending requests">
+            <button class="mobile-request-action" data-screen="requests" data-action-focus="mobile-requests" type="button" aria-label="${requestSummary.totalPending} pending requests">
               <i class="ph ph-bell" aria-hidden="true"></i>
               ${requestSummary.totalPending > 0 ? `<span>${requestSummary.totalPending}</span>` : ""}
             </button>
@@ -48,12 +48,13 @@ export function renderShell(
             <h1>${screenTitle(activeScreen)}</h1>
           </div>
           <div class="topbar-actions">
-            <button class="metric-pill request-pill" data-screen="requests" type="button">
+            <button class="metric-pill request-pill" data-screen="requests" data-action-focus="topbar-requests" type="button">
               <i class="ph ph-tray" aria-hidden="true"></i>
               ${requestSummary.totalPending} pending
             </button>
             <button
               class="primary-compact${schedulingReady ? "" : " setup-gated"}"
+              data-action-focus="new-client"
               ${schedulingReady ? 'data-screen="finder"' : 'data-setup-required-action="find availability" title="Complete provider setup first"'}
               type="button"
             ><i class="ph ph-plus" aria-hidden="true"></i> New client</button>

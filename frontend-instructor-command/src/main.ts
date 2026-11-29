@@ -13,6 +13,7 @@ import type {
   AvailabilityRangeResult,
   BlockerMutation,
   CalendarLinks,
+  ClientInvite,
   CoachEmailDelivery,
   CommandCenterSnapshot,
   FinderClient,
@@ -33,6 +34,7 @@ import {
   type CalendarHandoffModalModel,
 } from "./components/CalendarHandoffModal.js";
 import { renderClientDetail } from "./components/ClientDetail.js";
+import { emptyClientInvites, renderClientInvites, type ClientInvitesUiState } from "./components/ClientInvites.js";
 import {
   renderGoogleCalendarSettings,
   renderGoogleCalendarSettingsContent,
@@ -59,6 +61,7 @@ import {
 import { renderSettingsRules } from "./components/SettingsRules.js";
 import { agendaTimeZone, renderTodaySchedule, scheduleItems, type AgendaLoadState } from "./components/TodaySchedule.js";
 import { buildAvailabilityRangeRequest, isScheduleBlocker } from "./domain/screenModels.js";
+import { clientInviteShareUrl, clientInviteStatus } from "./domain/clientInvites.js";
 import { mergeEmailDeliveries } from "./domain/emailDelivery.js";
 import {
   canOfferRequestAlternatives,
@@ -115,6 +118,7 @@ type FinderSearchContext = {
 type AppState = {
   activeScreen: ScreenId;
   selectedClientId: string;
+  clientInvites: ClientInvitesUiState;
   authStatus:
     | "checking"
     | "unavailable"
@@ -184,6 +188,7 @@ const googleCalendarActionErrors: Record<GoogleCalendarAction, string> = {
 const state: AppState = {
   activeScreen: "today",
   selectedClientId: "client_maya",
+  clientInvites: emptyClientInvites(),
   authStatus: instructorCommandApi.authMode === "live" ? "checking" : "signed_in",
   authSession: null,
   snapshot: null,
@@ -233,6 +238,8 @@ const instructorApiBaseUrl = instructorRuntimeConfig.mode === "http"
   ? instructorRuntimeConfig.apiBaseUrl
   : "";
 let authGeneration = 0;
+let clientInviteWrite: Promise<ClientInvite> | null = null;
+let clientInviteExpiryTimer: number | undefined;
 const availabilityRequestGate = new MonotonicRequestGate();
 const policyRequestGate = new MonotonicRequestGate();
 const agendaRequestGate = new MonotonicRequestGate();
@@ -243,7 +250,7 @@ window.addEventListener("pageshow", (event) => {
   if (
     event.persisted
     && instructorCommandApi.authMode === "live"
-    && window.history.state?.googleCalendarAuthorizationPending === true
+    && (state.activeScreen === "client" || window.history.state?.googleCalendarAuthorizationPending === true)
   ) {
     void validateLiveSession();
   }
@@ -328,6 +335,7 @@ async function loadCommandCenter(generation: number): Promise<void> {
     }
     state.googleCalendar.returnResult = calendarReturn;
     if (calendarReturn || !provider.setup_complete || state.activeScreen === "settings") openSettings();
+    if (state.activeScreen === "client") void refreshClientInvites();
     void refreshAgenda(generation);
     if (!provider.setup_complete) {
       clearAvailability("idle");
@@ -344,6 +352,7 @@ async function loadCommandCenter(generation: number): Promise<void> {
 }
 
 function render(): void {
+  window.clearTimeout(clientInviteExpiryTimer);
   if (instructorCommandApi.authMode === "live" && state.authStatus !== "signed_in") {
     document.body.classList.remove("calendar-modal-open");
     app.innerHTML = renderLockedScreen();
@@ -357,7 +366,9 @@ function render(): void {
     return;
   }
 
-  const body = renderActiveScreen(state.snapshot);
+  const now = Date.now();
+  if (state.activeScreen === "client") scheduleClientInviteExpiry(now);
+  const body = renderActiveScreen(state.snapshot, now);
   const focused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const alternativesScroll = app.querySelector<HTMLElement>("[data-alternatives-results]")?.scrollTop ?? 0;
   const modal = state.calendarHandoff
@@ -384,6 +395,15 @@ function render(): void {
   restoreDeliveryFocus();
   restorePolicyFocus();
   restoreBlockerFocus();
+  if (state.activeScreen === "client" && focused && !hasModal) {
+    const { actionFocus, inviteFocus, screen } = focused.dataset;
+    if (screen && focused.matches(".nav-item")) focusActiveScreenNavigation(screen as ScreenId);
+    if (inviteFocus) focusClientInviteControl(inviteFocus);
+    if (actionFocus) {
+      app.querySelector<HTMLElement>(`[data-action-focus="${CSS.escape(actionFocus)}"]`)
+        ?.focus({ preventScroll: true });
+    }
+  }
   if (state.activeScreen === "requests" && focused && !hasModal) {
     const { alternativesRequest: requestId, confirmRequest } = focused.dataset;
     if (requestId) focusRequestAlternativesTrigger(requestId);
@@ -493,7 +513,7 @@ function renderAuthStatusScreen(heading: string, body: string, action = ""): str
   `;
 }
 
-function renderActiveScreen(snapshot: CommandCenterSnapshot): string {
+function renderActiveScreen(snapshot: CommandCenterSnapshot, now: number): string {
   if (state.activeScreen === "today") {
     return instructorCommandApi.authMode === "live"
       ? renderTodaySchedule(snapshot, activeScheduleDate(), state.agenda)
@@ -512,7 +532,10 @@ function renderActiveScreen(snapshot: CommandCenterSnapshot): string {
       availability: state.availability,
     });
   }
-  if (state.activeScreen === "client") return renderClientDetail(snapshot, state.selectedClientId);
+  if (state.activeScreen === "client") {
+    const invites = renderClientInvites(snapshot.clients, snapshot.instructor.timezone, state.clientInvites, now);
+    return renderClientDetail(snapshot, state.selectedClientId, invites);
+  }
   if (state.activeScreen === "requests") {
     return renderRequestManagement(snapshot, {
       deliveries: state.emailDeliveries,
@@ -551,13 +574,15 @@ function wireEvents(): void {
   app.querySelectorAll<HTMLButtonElement>("[data-screen]").forEach((button) => {
     button.addEventListener("click", () => {
       const nextScreen = button.dataset.screen as ScreenId;
+      const enteringClients = nextScreen === "client" && state.activeScreen !== "client";
       if (nextScreen !== state.activeScreen) blockerEditRequestGate.invalidate();
       if (nextScreen !== "requests") state.requestAlternatives = null;
       if (nextScreen === "settings") openSettings();
-      else state.activeScreen = nextScreen;
+      else setActiveScreen(nextScreen);
       state.providerSetupPrompt = "";
       if (nextScreen === "today") void refreshAgenda(authGeneration);
-      render();
+      if (enteringClients) void refreshClientInvites();
+      else render();
       if (nextScreen === "finder" && state.finderClients === null && state.availability.status === "idle") {
         void refreshSlots(authGeneration);
       }
@@ -715,6 +740,7 @@ function wireEvents(): void {
   });
 
   wireEmailDeliveryEvents();
+  wireClientInviteEvents();
   wireGoogleCalendarSettingsEvents();
   wireProviderSettingsEvents();
   wireSchedulingPolicyEvents();
@@ -724,6 +750,254 @@ function focusActiveScreenNavigation(screen: ScreenId): void {
   const controls = [...app.querySelectorAll<HTMLButtonElement>(`.nav-item[data-screen="${screen}"]`)]
     .filter((control) => control.getClientRects().length > 0);
   controls.at(-1)?.focus({ preventScroll: true });
+}
+
+function setActiveScreen(screen: ScreenId): void {
+  if (state.activeScreen === "client" && screen !== "client") state.clientInvites = emptyClientInvites();
+  state.activeScreen = screen;
+}
+
+function clientInviteContext() {
+  const { snapshot, clientInvites: view } = state;
+  const generation = authGeneration;
+  if (state.activeScreen !== "client" || !snapshot?.instructor.id
+    || !isCurrentSignedInGeneration(generation) || !snapshotBelongsToSession(snapshot)) return null;
+  const instructorId = snapshot.instructor.id;
+  return {
+    view,
+    generation,
+    instructorId,
+    isCurrent: () => isCurrentSignedInGeneration(generation)
+      && state.activeScreen === "client"
+      && state.clientInvites === view
+      && state.snapshot?.instructor.id === instructorId,
+  };
+}
+
+function wireClientInviteEvents(): void {
+  const panel = app.querySelector<HTMLElement>("[data-client-invites]");
+  if (!panel) return;
+  const form = panel.querySelector<HTMLFormElement>("[data-invite-form]");
+  form?.addEventListener("change", (event) => {
+    if (panel.isConnected && event.target instanceof HTMLSelectElement) {
+      state.clientInvites.clientId = event.target.value || null;
+    }
+  });
+  form?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (panel.isConnected) void saveClientInvite();
+  });
+  panel.addEventListener("click", (event) => {
+    const button = event.target instanceof Element
+      ? event.target.closest<HTMLButtonElement>("[data-invite-action]")
+      : null;
+    if (!panel.isConnected || !button || button.disabled) return;
+    const action = button.dataset.inviteAction;
+    if (action === "refresh") {
+      void refreshClientInvites(true);
+      return;
+    }
+    const index = Number(button.closest<HTMLElement>("[data-invite-index]")?.dataset.inviteIndex);
+    const invite = state.clientInvites.invites?.[index];
+    if (!invite) return;
+    if (action === "copy") void copyClientInvite(invite);
+    if (action === "revoke" || action === "cancel") toggleInviteRevocation(invite, index, action === "revoke");
+    if (action === "confirm") void saveClientInvite(invite.id);
+  });
+  panel.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || !(event.target instanceof Element)
+      || !event.target.closest(".client-invite-confirmation")) return;
+    const cancel = panel.querySelector<HTMLButtonElement>('[data-invite-action="cancel"]:enabled');
+    if (cancel) {
+      event.preventDefault();
+      cancel.click();
+    }
+  });
+}
+
+function focusClientInviteControl(key: string): void {
+  const target = app.querySelector<HTMLElement>(`[data-invite-focus="${CSS.escape(key)}"]:not(:disabled)`)
+    ?? app.querySelector<HTMLElement>('[data-invite-focus="feedback"]')
+    ?? app.querySelector<HTMLElement>('[data-invite-focus="title"]');
+  target?.focus({ preventScroll: true });
+}
+
+function scheduleClientInviteExpiry(now: number): void {
+  const view = state.clientInvites;
+  let nextExpiry = Infinity;
+  for (const invite of view.invites ?? []) {
+    if (invite.status !== "active") continue;
+    const expiresAt = Date.parse(invite.expires_at);
+    if (expiresAt > now) nextExpiry = Math.min(nextExpiry, expiresAt);
+    else if (view.confirmingInviteId === invite.id) view.confirmingInviteId = null;
+  }
+  if (Number.isFinite(nextExpiry)) {
+    clientInviteExpiryTimer = window.setTimeout(render, Math.min(nextExpiry - Date.now(), 2_147_483_647));
+  }
+}
+
+async function refreshClientInvites(manual = false): Promise<void> {
+  const context = clientInviteContext();
+  if (!context || context.view.pending) return;
+  const { view, generation, instructorId, isCurrent } = context;
+  view.pending = true;
+  view.invites = null;
+  view.confirmingInviteId = null;
+  view.feedback = { kind: "status", text: "Loading invites…" };
+  render();
+  try {
+    // Let a previous visit's write finish before reading the list again.
+    if (clientInviteWrite) await clientInviteWrite.catch(() => undefined);
+    if (!isCurrent()) return;
+    const invites = await instructorCommandApi.listClientInvites(instructorId);
+    if (!isCurrent()) return;
+    view.invites = invites;
+    view.needsRefresh = false;
+    view.feedback = manual ? { kind: "status", text: "Invites refreshed." } : null;
+  } catch (error) {
+    if (!isCurrent() || handleAuthFailure(error, undefined, generation) || handleChangedProvider(error, generation)) return;
+    view.feedback = {
+      kind: "alert",
+      text: view.needsRefresh
+        ? "Couldn’t refresh invites. Refresh and check the list before creating another link."
+        : "Couldn’t load invites. Use Refresh invites to try again.",
+    };
+  }
+  view.pending = false;
+  render();
+}
+
+function toggleInviteRevocation(invite: ClientInvite, index: number, open: boolean): void {
+  const context = clientInviteContext();
+  if (!context || context.view.pending || context.view.needsRefresh) return;
+  const { view } = context;
+  if (clientInviteStatus(invite) !== "active") {
+    render();
+    return;
+  }
+  if (!open && view.feedback?.kind === "alert") {
+    void refreshClientInvites(true);
+    return;
+  }
+  view.confirmingInviteId = open ? invite.id : null;
+  view.feedback = null;
+  render();
+  focusClientInviteControl(`${open ? "cancel" : "revoke"}-${index}`);
+}
+
+async function saveClientInvite(revokeId?: string): Promise<void> {
+  const context = clientInviteContext();
+  if (!context || context.view.pending || context.view.needsRefresh || clientInviteWrite) return;
+  const { view, generation, instructorId, isCurrent } = context;
+  const { invites, clientId, confirmingInviteId } = view;
+  if (!invites) return;
+  if (revokeId !== undefined) {
+    const invite = invites.find((item) => item.id === revokeId);
+    if (!invite || confirmingInviteId !== revokeId) return;
+    if (clientInviteStatus(invite) !== "active") {
+      render();
+      return;
+    }
+  } else {
+    if (confirmingInviteId) return;
+    if (clientId !== null && !state.snapshot?.clients.some((client) => client.id === clientId)) {
+      view.feedback = { kind: "alert", text: "That client is unavailable. Choose another client." };
+      view.clientId = null;
+      render();
+      return;
+    }
+  }
+
+  view.pending = true;
+  view.feedback = { kind: "status", text: revokeId ? "Revoking invite…" : "Creating invite…", inviteId: revokeId };
+  const request = revokeId === undefined
+    ? instructorCommandApi.createClientInvite(clientId, instructorId)
+    : instructorCommandApi.revokeClientInvite(revokeId, instructorId);
+  clientInviteWrite = request;
+  render();
+
+  try {
+    const invite = await request;
+    if (!isCurrent()) return;
+    if (revokeId !== undefined) {
+      view.invites = invites.map((item) => item.id === invite.id ? invite : item);
+      view.confirmingInviteId = null;
+      view.feedback = {
+        kind: "status", text: "Invite revoked.", inviteId: invite.id,
+      };
+    } else {
+      view.invites = [invite, ...invites.filter((item) => item.id !== invite.id)];
+      view.feedback = { kind: "status", text: "Invite created." };
+    }
+  } catch (error) {
+    if (!isCurrent() || handleAuthFailure(error, undefined, generation) || handleChangedProvider(error, generation)) return;
+    if (revokeId !== undefined) {
+      view.feedback = { kind: "alert", text: "Couldn’t confirm revocation. Try again or refresh invites.", inviteId: revokeId };
+    } else if (error instanceof InstructorCommandApiError && error.status === 404 && clientId !== null) {
+      view.feedback = { kind: "alert", text: "That client is unavailable. Choose another client or reload Dayweave." };
+    } else if (error instanceof InstructorCommandApiError && error.code === "INVITE_LINK_UNAVAILABLE") {
+      view.feedback = { kind: "alert", text: "Invite sharing is temporarily unavailable. Try again later." };
+    } else {
+      view.needsRefresh = true;
+      view.feedback = {
+        kind: "alert",
+        text: "Couldn’t confirm the link was created. Refresh invites and check the list before creating another link.",
+      };
+    }
+  } finally {
+    if (clientInviteWrite === request) clientInviteWrite = null;
+  }
+  view.pending = false;
+  render();
+}
+
+async function copyClientInvite(invite: ClientInvite): Promise<void> {
+  const context = clientInviteContext();
+  if (!context || context.view.pending || context.view.confirmingInviteId || context.view.needsRefresh) return;
+  const { view, generation, instructorId, isCurrent } = context;
+  view.pending = true;
+  view.feedback = { kind: "status", text: "Checking link…", inviteId: invite.id };
+
+  const freshLink = instructorCommandApi.listClientInvites(instructorId).then((invites) => {
+    if (!isCurrent()) return null;
+    view.invites = invites;
+    const latest = invites.find((item) => item.id === invite.id);
+    return latest ? clientInviteShareUrl(latest) : null;
+  });
+  const text = freshLink.then((url) => {
+    if (!url || !isCurrent()) throw new Error("Invite link is unavailable.");
+    return url;
+  });
+  // A browser can deny clipboard permission before it reads the promised text.
+  void text.catch(() => undefined);
+  const writing = writeClientInviteLink(text);
+  render();
+
+  const [lookup, write] = await Promise.allSettled([freshLink, writing]);
+  if (!isCurrent()) return;
+  view.pending = false;
+  if (lookup.status === "rejected") {
+    const error = lookup.reason;
+    if (handleAuthFailure(error, undefined, generation) || handleChangedProvider(error, generation)) return;
+    view.feedback = { kind: "alert", text: "Couldn’t verify the invite. Try again.", inviteId: invite.id };
+  } else if (!lookup.value) {
+    view.feedback = { kind: "alert", text: "This invite’s share link is unavailable." };
+  } else {
+    view.feedback = write.status === "fulfilled"
+      ? { kind: "status", text: "Invite link copied.", inviteId: invite.id }
+      : { kind: "alert", text: "Couldn’t copy the link. Check your browser’s clipboard permission and try again.", inviteId: invite.id };
+  }
+  render();
+}
+
+async function writeClientInviteLink(text: Promise<string>): Promise<void> {
+  const clipboard = navigator.clipboard;
+  if (typeof clipboard?.write === "function" && typeof ClipboardItem === "function") {
+    // Start the clipboard write in the click handler. The API supplies text after verifying ownership.
+    await clipboard.write([new ClipboardItem({ "text/plain": text })]);
+    return;
+  }
+  await clipboard.writeText(await text);
 }
 
 function focusScheduleControl(selector: string): void {
@@ -1525,7 +1799,7 @@ function openSettings(): void {
   const calendar = state.googleCalendar;
   const refreshStatus = state.activeScreen !== "settings" || (!calendar.connection && !calendar.error);
   state.requestAlternatives = null;
-  state.activeScreen = "settings";
+  setActiveScreen("settings");
   if (refreshStatus) void runGoogleCalendarAction("status");
 }
 
@@ -2650,6 +2924,8 @@ function clearProtectedState(): void {
   scheduleSnapshotRequestGate.invalidate();
   blockerEditRequestGate.invalidate();
   state.authSession = null;
+  state.clientInvites = emptyClientInvites();
+  clientInviteWrite = null;
   state.snapshot = null;
   state.scheduleDate = null;
   state.agendaToday = null;

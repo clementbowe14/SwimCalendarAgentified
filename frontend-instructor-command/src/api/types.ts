@@ -275,6 +275,17 @@ export type FinderClient = Pick<Client, "id" | "name" | "location_mode" | "avail
   default_location: LocationInfo | null;
 };
 
+export type ClientInvite = {
+  id: Id;
+  client_id: Id | null;
+  client_name: string | null;
+  share_url: string | null;
+  status: "active" | "expired" | "revoked";
+  created_at: string;
+  expires_at: string;
+  revoked_at: string | null;
+};
+
 type ScheduleItemBase = {
   id: Id;
   title: string;
@@ -463,6 +474,9 @@ export type InstructorCommandApi = {
   deleteBlocker(blocker_id: Id, expected_revision: number, expectedInstructorId?: Id): Promise<void>;
   findAvailableSlots(request: BookingRequestDTO): Promise<TimeSlotDTO[]>;
   getFinderClients(expectedInstructorId: Id): Promise<FinderClient[]>;
+  listClientInvites(expectedInstructorId: Id): Promise<ClientInvite[]>;
+  createClientInvite(clientId: Id | null, expectedInstructorId: Id): Promise<ClientInvite>;
+  revokeClientInvite(inviteId: Id, expectedInstructorId: Id): Promise<ClientInvite>;
   searchAvailability(request: AvailabilityRangeRequest, expectedInstructorId: Id): Promise<AvailabilityRangeResult>;
   bookLesson(payload: BookLessonPayload): Promise<BookLessonResponse>;
   confirmRequest(requestId: Id, slotId?: Id, expectedRequestedSlotId?: Id): Promise<CoachLessonRequestConfirmResponse>;
