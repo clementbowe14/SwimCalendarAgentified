@@ -140,6 +140,42 @@ test("creates and copies links on mobile, shows history, and confirmation-gates 
   expect(revokeCalls).toBe(2);
 });
 
+test("New client stays keyboard-accessible when invites load and expire", async ({ page }) => {
+  await page.clock.install({ time: now });
+  const loading = deferred();
+  const expiring = invite("topbar-focus", { client_name: "Expiring invite", expires_at: "2026-08-27T17:01:00Z" });
+  await mockProvider(page, async (route) => {
+    await loading.promise;
+    return route.fulfill({ json: { invites: [expiring] } });
+  });
+  await page.goto("/");
+  await openClients(page);
+
+  const newClient = page.getByRole("button", { name: "New client", exact: true });
+  const tabToNewClient = async () => {
+    await page.locator(".topbar .request-pill").focus();
+    await page.keyboard.press("Tab");
+    await expect(newClient).toBeFocused();
+  };
+  const row = inviteRow(page, "Expiring invite");
+  await expect(invitePanel(page).getByRole("status")).toHaveText("Loading invites…");
+  await tabToNewClient();
+  loading.release();
+  await expect(row.getByText("Active", { exact: true })).toBeVisible();
+  await expect(newClient).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("heading", { name: "Availability finder" })).toBeVisible();
+
+  await openClients(page);
+  await expect(row.getByText("Active", { exact: true })).toBeVisible();
+  await tabToNewClient();
+  await page.clock.fastForward(61_000);
+  await expect(row.getByText("Expired", { exact: true })).toBeVisible();
+  await expect(newClient).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("heading", { name: "Availability finder" })).toBeVisible();
+});
+
 test("a missing share origin leaves existing invites revocable", async ({ page }) => {
   await page.clock.setFixedTime(now);
   const existing = invite("no-origin", { client_name: "Existing invite", share_url: null });

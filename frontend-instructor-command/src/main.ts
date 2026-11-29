@@ -396,11 +396,11 @@ function render(): void {
   restorePolicyFocus();
   restoreBlockerFocus();
   if (state.activeScreen === "client" && focused && !hasModal) {
-    const { clientActionFocus, inviteFocus, screen } = focused.dataset;
+    const { actionFocus, inviteFocus, screen } = focused.dataset;
     if (screen && focused.matches(".nav-item")) focusActiveScreenNavigation(screen as ScreenId);
     if (inviteFocus) focusClientInviteControl(inviteFocus);
-    if (clientActionFocus) {
-      app.querySelector<HTMLElement>(`[data-client-action-focus="${CSS.escape(clientActionFocus)}"]`)
+    if (actionFocus) {
+      app.querySelector<HTMLElement>(`[data-action-focus="${CSS.escape(actionFocus)}"]`)
         ?.focus({ preventScroll: true });
     }
   }

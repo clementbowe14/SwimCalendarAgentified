@@ -42,8 +42,8 @@ export function renderClientDetail(snapshot: CommandCenterSnapshot, clientId: st
         </article>
       </section>
       <section class="history-strip">
-        <button class="primary-action" type="button" data-screen="finder" data-client-action-focus="find">Find new time</button>
-        <button class="secondary-action" type="button" data-client-action-focus="text">Text guardian</button>
+        <button class="primary-action" type="button" data-screen="finder" data-action-focus="client-find">Find new time</button>
+        <button class="secondary-action" type="button" data-action-focus="client-text">Text guardian</button>
       </section>
       ` : `<p class="client-profile">No clients yet.</p>`}
     </section>
