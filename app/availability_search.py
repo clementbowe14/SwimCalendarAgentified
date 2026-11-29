@@ -54,7 +54,11 @@ def _remaining_seconds(deadline: float) -> float:
     return remaining
 
 
-def _search_session(deadline: float) -> Session:
+def availability_search_deadline() -> float:
+    return monotonic() + _SEARCH_SECONDS
+
+
+def availability_search_session(deadline: float) -> Session:
     _remaining_seconds(deadline)
     session = db.SessionLocal()
 
@@ -72,9 +76,9 @@ def _search_session(deadline: float) -> Session:
 
 
 class _BoundedRouting(BaseRoutingProvider):
-    def __init__(self, provider: BaseRoutingProvider):
+    def __init__(self, provider: BaseRoutingProvider, deadline: float | None):
         self.provider = provider
-        self.deadline = monotonic() + _SEARCH_SECONDS
+        self.deadline = availability_search_deadline() if deadline is None else deadline
         self.remaining = _MAX_ROUTING_CALLS
 
     def check_deadline(self) -> None:
@@ -86,7 +90,7 @@ class _BoundedRouting(BaseRoutingProvider):
             raise AvailabilitySearchBudgetExceeded()
         self.remaining -= 1
         token = routing_request_deadline.set(self.deadline)
-        cache_token = route_cache_session_factory.set(partial(_search_session, self.deadline))
+        cache_token = route_cache_session_factory.set(partial(availability_search_session, self.deadline))
         try:
             result = operation()
         except OperationalError as exc:
@@ -149,9 +153,10 @@ def search_one_time_availability(
     now: datetime | None = None,
     compatibility_day: bool = False,
     excluded_start: datetime | None = None,
+    deadline: float | None = None,
 ) -> AvailabilityRange:
-    routing = _BoundedRouting(tools.routing_provider)
-    sessions = partial(_search_session, routing.deadline)
+    routing = _BoundedRouting(tools.routing_provider, deadline)
+    sessions = partial(availability_search_session, routing.deadline)
     source_handoff: list[CalendarBusySource | None] = []
     try:
         fence = None

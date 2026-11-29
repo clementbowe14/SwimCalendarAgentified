@@ -730,22 +730,22 @@ def list_client_profiles_for_instructor(instructor_id: str) -> List[dict]:
 def get_client_profile_for_instructor(
     instructor_id: str,
     client_id: str,
+    *,
+    session: Session | None = None,
+    lock: bool = False,
 ) -> Optional[dict]:
-    session = SessionLocal()
-    try:
-        client = (
-            session.query(ClientDB)
+    with read_session(session) as connection:
+        query = (
+            connection.query(ClientDB)
             .options(selectinload(ClientDB.availability_windows))
             .filter(
                 ClientDB.id == client_id,
                 ClientDB.instructor_id == instructor_id,
                 ClientDB.status == "active",
             )
-            .one_or_none()
         )
+        client = (query.with_for_update(read=True, of=ClientDB) if lock else query).one_or_none()
         return _client_profile_record(client) if client is not None else None
-    finally:
-        session.close()
 
 
 def get_client_creation_by_idempotency_key(

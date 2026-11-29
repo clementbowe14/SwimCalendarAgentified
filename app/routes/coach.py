@@ -582,6 +582,12 @@ def confirm_lesson_request(
 @router.post(
     "/lesson-requests/{request_token}/alternatives/search",
     response_model=CoachLessonRequestAlternativeOptionsResponse,
+    responses={
+        400: {"model": ErrorResponse, "description": "The request cannot be used to search for replacement times."},
+        404: {"model": ErrorResponse, "description": "The request could not be found."},
+        409: {"model": ErrorResponse, "description": "The request expired, changed, or requires provider setup."},
+        503: {"model": ErrorResponse, "description": "Availability could not be fully verified."},
+    },
 )
 def find_lesson_request_alternatives(
     request_token: str,
@@ -604,7 +610,17 @@ def find_lesson_request_alternatives(
         del http_request, coach
 
 
-@router.post("/lesson-requests/{request_token}/alternatives", response_model=CoachLessonRequestActionResponse)
+@router.post(
+    "/lesson-requests/{request_token}/alternatives",
+    response_model=CoachLessonRequestActionResponse,
+    responses={
+        400: {"model": ErrorResponse, "description": "The request cannot accept replacement times."},
+        404: {"model": ErrorResponse, "description": "The request could not be found."},
+        409: {"model": ErrorResponse, "description": "One or more times cannot be offered or the request changed."},
+        422: {"model": ErrorResponse, "description": "Provide one to five distinct server-issued option IDs."},
+        503: {"model": ErrorResponse, "description": "Availability could not be fully verified."},
+    },
+)
 def request_lesson_alternatives(
     request_token: str,
     http_request: Request,

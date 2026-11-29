@@ -1,9 +1,13 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time, timedelta
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import text
 
 from app import api_services, availability_search, client_invites, db, timezones, tools
 from app.calendar_connections import replace_google_calendar_connection
@@ -14,6 +18,7 @@ from app.google_calendar_busy_source_factory import GoogleCalendarBusySourceFact
 from app.models import (
     AppointmentDB, ClientAvailabilityWindowDB, InviteSlotOfferDB, InviteTokenDB, LessonRequestDB, ProviderAccountDB,
 )
+from tests.db_test_utils import TEST_DATABASE_URL
 
 
 INVITE = f"/api/public/client-invites/{db.SOFIA_INVITE_TOKEN}"
@@ -42,7 +47,10 @@ def _offer_request(client, tuesday, days, *, address=None):
         "client_address": address,
         "start_date": tuesday.isoformat(),
         "end_date": tuesday.isoformat(),
-        **({"windows": [{"days": days, "start_time": "14:00", "end_time": "14:45"}]} if days is not None else {}),
+        **(
+            {"windows": [{"days": days, "start_time": "14:00", "end_time": "14:45"}] if days else []}
+            if days is not None else {}
+        ),
     })
     assert response.status_code == 200, response.text
     return response.json()["slots"][0]
@@ -237,14 +245,25 @@ def test_historical_request_uses_linked_client_windows_when_available(authentica
     assert all(start.time() == time(14) for start in starts)
     assert _publish(client, request_token, [unknown.json()["slots"][0]["id"]]).status_code == 409
 
-    new_request = _submit_request(client, _offer_request(client, next_tuesday, None)["id"])
-    with db.SessionLocal() as session:
-        record = session.query(LessonRequestDB).filter_by(request_token=new_request).one()
-        assert record.client_availability_windows is None
-    from_profile = _search(client, new_request)
-    assert from_profile.status_code == 200, from_profile.text
-    assert from_profile.json()["client_availability_known"] is True
-    assert [slot["start_time"] for slot in from_profile.json()["slots"]] == [start.isoformat() for start in starts]
+    for days in (None, []):
+        new_request = _submit_request(client, _offer_request(client, next_tuesday, days)["id"])
+        with db.SessionLocal() as session:
+            record = session.query(LessonRequestDB).filter_by(request_token=new_request).one()
+            assert record.client_availability_windows is None
+        from_profile = _search(client, new_request)
+        assert from_profile.status_code == 200, from_profile.text
+        assert from_profile.json()["client_availability_known"] is True
+        assert [slot["start_time"] for slot in from_profile.json()["slots"]] == [start.isoformat() for start in starts]
+
+    with db.SessionLocal.begin() as session:
+        session.get(ClientAvailabilityWindowDB, "thursday-window").day_mask = 1 << 2
+    stale_option = known.json()["slots"][0]
+    stale = _publish(client, request_token, [stale_option["id"]])
+    assert stale.status_code == 409, stale.text
+    assert stale.json()["error"]["code"] == "SCHEDULING_CONFLICT"
+    active = client.get(f"/api/public/lesson-requests/{request_token}").json()
+    assert active["status"] == "requested"
+    assert active["alternative_slots"] == []
 
 
 def test_a_published_replacement_expires_at_its_start(authenticated_api_client, next_tuesday):
@@ -265,3 +284,95 @@ def test_a_published_replacement_expires_at_its_start(authenticated_api_client, 
         offer = session.get(InviteSlotOfferDB, waiting["alternative_slots"][0]["id"])
         assert offer.expires_at == offer.slot_start
         assert client_invites._current_alternative_offers(session, request, offer.slot_start) == []
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_a_selected_replacement_cannot_be_confirmed_after_its_start(
+    authenticated_api_client, monkeypatch, next_tuesday, explicit,
+):
+    client = authenticated_api_client
+    request_token = _submit_request(client, _offer_request(client, next_tuesday, ["tuesday", "thursday"])["id"])
+    candidates = _search(client, request_token)
+    assert candidates.status_code == 200, candidates.text
+    option = candidates.json()["slots"][0]
+    sent = _publish(client, request_token, [option["id"]])
+    assert sent.status_code == 200, sent.text
+    public_path = f"/api/public/lesson-requests/{request_token}"
+    stored_choice = client.get(public_path).json()["alternative_slots"][0]
+    selected = client.post(f"{public_path}/select-alternative", json={"slot_id": stored_choice["id"]})
+    assert selected.status_code == 200, selected.text
+    after_start = timezones.to_utc_storage(
+        datetime.fromisoformat(option["start_time"]) + timedelta(minutes=1),
+    )
+    with db.SessionLocal.begin() as session:
+        request = session.query(LessonRequestDB).filter_by(request_token=request_token).one()
+        request.expires_at = after_start + timedelta(days=1)
+
+    class AdvancedClock(datetime):
+        @classmethod
+        def utcnow(cls):
+            return after_start
+
+    monkeypatch.setattr(api_services, "datetime", AdvancedClock)
+    body = {"slot_id": stored_choice["id"]} if explicit else {}
+    confirmation = client.post(f"{COACH}/{request_token}/confirm", json=body)
+    assert confirmation.status_code == 409, confirmation.text
+    assert confirmation.json()["error"]["code"] == "SCHEDULING_CONFLICT"
+    with db.SessionLocal() as session:
+        request = session.query(LessonRequestDB).filter_by(request_token=request_token).one()
+        assert request.status == "pending"
+        assert session.query(AppointmentDB.id).filter_by(request_id=request.id).count() == 0
+
+
+def test_initial_request_lookup_respects_the_search_budget(authenticated_api_client, monkeypatch, next_tuesday):
+    client = authenticated_api_client
+    request_token = _submit_request(client, _offer_request(client, next_tuesday, ["tuesday", "thursday"])["id"])
+    monkeypatch.setattr(availability_search, "_SEARCH_SECONDS", 0.25)
+    with db.engine.connect() as conn, ThreadPoolExecutor(max_workers=1) as pool:
+        transaction = conn.begin()
+        conn.execute(text("LOCK TABLE lesson_requests IN ACCESS EXCLUSIVE MODE"))
+        try:
+            pending = pool.submit(_search, client, request_token)
+            response = pending.result(timeout=3)
+        finally:
+            transaction.rollback()
+    assert response.status_code == 503, response.text
+    assert response.json()["error"]["code"] == "AVAILABILITY_SEARCH_BUDGET_EXCEEDED"
+
+
+def test_public_range_offers_cannot_be_published_as_request_bound_candidates(
+    authenticated_api_client, next_tuesday,
+):
+    client = authenticated_api_client
+    public_search = client.post(f"{INVITE}/availability/search", json={
+        "client_name": "Availability Test",
+        "duration_mins": 45,
+        "is_instructor_facility": True,
+        "start_date": next_tuesday.isoformat(),
+        "end_date": next_tuesday.isoformat(),
+        "windows": [{"days": ["tuesday"], "start_time": "14:00", "end_time": "16:00"}],
+        "limit": 2,
+    })
+    assert public_search.status_code == 200, public_search.text
+    original, unbound = public_search.json()["slots"]
+    request_token = _submit_request(client, original["id"])
+    response = _publish(client, request_token, [unbound["id"]])
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "ALTERNATIVE_SLOT_CONTEXT_MISMATCH"
+
+
+def test_search_windows_survive_a_rejected_migration_downgrade(
+    authenticated_api_client, monkeypatch, next_tuesday,
+):
+    client = authenticated_api_client
+    original = _offer_request(client, next_tuesday, ["tuesday", "thursday"])
+    token = _submit_request(client, original["id"])
+    monkeypatch.setenv("SWIM_DATABASE_URL", TEST_DATABASE_URL)
+    with pytest.raises(RuntimeError, match="saving client availability"):
+        command.downgrade(Config("alembic.ini"), "20261128_0020")
+    with db.SessionLocal() as session:
+        offer = session.get(InviteSlotOfferDB, original["id"])
+        lesson_request = session.query(LessonRequestDB).filter_by(request_token=token).one()
+        assert offer.client_availability_windows == lesson_request.client_availability_windows == [
+            {"days": ["tuesday", "thursday"], "start_time": "14:00", "end_time": "14:45"},
+        ]

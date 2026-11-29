@@ -357,9 +357,9 @@ def _evaluate_invite_availability(
             )
         # Legacy offer IDs stay stable. Range offer IDs also identify the client's
         # availability so a later search can't change the meaning of an older result.
-        windows = None
-        if not compatibility_day and "windows" in request.model_fields_set:
-            windows = [window.model_dump(mode="json") for window in request.windows]
+        windows = [
+            window.model_dump(mode="json") for window in request.windows
+        ] if not compatibility_day and request.windows else None
         offers = []
         for slot in result.slots:
             offer_request = persisted_request.model_copy(update={"requested_date": slot.start_time.date()})
