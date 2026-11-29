@@ -210,8 +210,9 @@ to local, development, and test environments:
 
 ```bash
 SWIM_ENV=production SWIM_ROUTING_PROVIDER=mapbox SWIM_MAPBOX_ACCESS_TOKEN=... \
-  SWIM_API_CORS_ORIGINS=https://scheduler.example.com \
-  ./venv/bin/uvicorn app.api:app --host 127.0.0.1 --port 8000
+  SWIM_API_CORS_ORIGINS=https://scheduler.example.com,https://schedule.example.com \
+  SWIM_CLIENT_INVITE_ORIGIN=https://schedule.example.com \
+  ./venv/bin/uvicorn app.api:app --host 127.0.0.1 --port 8000 --no-access-log
 ```
 
 To use Mapbox for geocoding and route estimates, set:
