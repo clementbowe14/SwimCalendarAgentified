@@ -403,7 +403,10 @@ def test_recipient_and_actionable_invite_context_are_immutable_on_replay(migrate
     assert any(e.recipient == "+442079460000" and "new.example" in e.template_context["invite_url"] for e in events())
 
 
-@pytest.mark.parametrize("origin", ["", "http://untrusted.example", "https://user:secret@host.example", "https://host.example/path", "https://host.example?redirect=x"])
+@pytest.mark.parametrize("origin", [
+    "", "http://untrusted.example", "http://127.0.0.1:3001", "https://user:secret@host.example",
+    "https://host.example/path", "https://host.example?redirect=x",
+])
 def test_production_invite_origin_must_be_trusted(migrated_postgres_db, monkeypatch, origin):
     from app.api_errors import ApiException
     instructor = prepare()

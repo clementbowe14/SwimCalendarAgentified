@@ -31,7 +31,8 @@ type AppProps = {
   showMockBadge: boolean;
 };
 
-type BootstrapStatus = "loading" | "ready" | "error" | "missing-token" | "request-unavailable";
+type InactiveInviteStatus = "invite-expired" | "invite-unavailable";
+type BootstrapStatus = InactiveInviteStatus | "loading" | "ready" | "error" | "missing-token" | "request-unavailable";
 
 export default function App({ api, dataMode, inviteToken, showMockBadge }: AppProps) {
   const initialEnvelope = dataMode === "mock" ? createMockEnvelope(inviteToken ?? inviteEnvelope.invite_token) : null;
@@ -76,8 +77,9 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
       })
       .catch((error: unknown) => {
         if (!active) return;
-        setBootstrapError(readApiError(error));
-        setBootstrapStatus("error");
+        const inactive = getInactiveInviteStatus(error);
+        if (!inactive) setBootstrapError(readApiError(error));
+        setBootstrapStatus(inactive ?? "error");
       });
 
     return () => {
@@ -118,6 +120,20 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
     setBootstrapStatus("request-unavailable");
   };
 
+  const handleInviteActionError = (error: unknown) => {
+    const inactive = getInactiveInviteStatus(error);
+    if (inactive) {
+      setEnvelope(null);
+      setIntake(null);
+      setSlotResponse(null);
+      setLessonRequest(null);
+      setFlow(createFlow(null));
+      setBootstrapStatus(inactive);
+      return;
+    }
+    setErrorMessage(readApiError(error));
+  };
+
   const continueFromIntake = async () => {
     setLoading(true);
     setErrorMessage(null);
@@ -127,7 +143,7 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
       setIntake(nextEnvelope.intake);
       goToStep("preferences");
     } catch (error) {
-      setErrorMessage(readApiError(error));
+      handleInviteActionError(error);
     } finally {
       setLoading(false);
     }
@@ -149,7 +165,7 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
         selectedSlotId: response.slots[0]?.id ?? null,
       }));
     } catch (error) {
-      setErrorMessage(readApiError(error));
+      handleInviteActionError(error);
     } finally {
       setLoading(false);
     }
@@ -169,7 +185,7 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
       setLessonRequest(request);
       setFlow((current) => ({ ...current, step: "request" }));
     } catch (error) {
-      setErrorMessage(readApiError(error));
+      handleInviteActionError(error);
     } finally {
       setLoading(false);
     }
@@ -252,7 +268,7 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
           : latestInvite.preferred_duration_mins,
       }));
     } catch (error) {
-      if (error instanceof ClientInviteApiError && ["INVITE_EXPIRED", "INVITE_NOT_FOUND"].includes(error.code)) {
+      if (getInactiveInviteStatus(error)) {
         showUnavailableRequest("This invitation is no longer active. Ask your provider for a new link.");
       } else {
         setErrorMessage("We couldn’t check your invitation. Try again.");
@@ -348,6 +364,19 @@ function BootstrapScreen({
   error: string;
   onRetry: () => void;
 }) {
+  if (status === "invite-expired" || status === "invite-unavailable") {
+    const expired = status === "invite-expired";
+    return (
+      <main className="client-page bootstrap-page">
+        <section className="bootstrap-card" role="alert">
+          <p className="eyebrow">Client invitation</p>
+          <h1>{expired ? "Invitation expired" : "Invitation unavailable"}</h1>
+          <p>Ask your service provider for a new scheduling link.</p>
+        </section>
+      </main>
+    );
+  }
+
   if (status === "request-unavailable") {
     return (
       <main className="client-page bootstrap-page">
@@ -468,6 +497,13 @@ function getHeroContent(step: InviteStep, instructorName: string, lessonRequest:
     title: "Appointment confirmed",
     copy: "Add the confirmed appointment to the calendar you use most.",
   };
+}
+
+function getInactiveInviteStatus(error: unknown): InactiveInviteStatus | null {
+  if (!(error instanceof ClientInviteApiError)) return null;
+  if (error.status === 410 && error.code === "INVITE_EXPIRED") return "invite-expired";
+  if (error.status === 404 && error.code === "INVITE_NOT_FOUND") return "invite-unavailable";
+  return null;
 }
 
 function isUnavailableRequest(error: unknown): boolean {

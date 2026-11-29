@@ -12,8 +12,6 @@ export const inviteEnvelope: ClientInviteEnvelope = {
   service_name: "Private appointment",
   service_location: {
     address: "Riverside Studio, Austin, TX",
-    lat: 30.2672,
-    lng: -97.7431,
   },
   expires_at_iso: "2026-09-05T23:59:00-05:00",
   preferred_duration_mins: 45,
@@ -26,8 +24,6 @@ export const inviteEnvelope: ClientInviteEnvelope = {
     location_type: "home",
     location: {
       address: "820 Lakeview Dr, Austin, TX",
-      lat: 30.289,
-      lng: -97.739,
       is_instructor_facility: false,
     },
   },

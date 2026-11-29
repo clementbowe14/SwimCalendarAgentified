@@ -47,6 +47,7 @@ from app.api_schemas import (
     ClientInviteCalendarLinks,
     ClientInviteEnvelopeResponse,
     ClientInviteIntake,
+    ClientInviteIntakeResponse,
     ClientInviteLessonConfirmation,
     ClientInviteAlternativeSelectionRequest,
     ClientInviteLessonRequestCreate,
@@ -54,9 +55,10 @@ from app.api_schemas import (
     ClientInviteLocation,
     ClientInviteSlot,
     ClientInviteUnavailableWindow,
-    CoachProviderLocationResponse,
+    PublicAppointmentAddress,
     PublicAvailabilitySearchRequest,
     PublicAvailabilitySearchResponse,
+    PublicClientInviteLocation,
     PublicInviteResponse,
     PublicLessonRequestCreate,
     PublicLessonRequestResponse,
@@ -140,8 +142,8 @@ def submit_client_invite_intake(
         == HOME_POOL_ADDRESS_PROMPT.casefold()
     ):
         raise InvalidSchedulingRequest("Enter a home pool address.")
-    session = db.SessionLocal()
-    try:
+    with db.SessionLocal.begin() as session:
+        require_active_invite(session, invite.token, instructor_id=invite.instructor_id, lock=True)
         existing = session.query(InviteIntakeDB).filter_by(invite_token=invite.token).first()
         if existing is None:
             existing = InviteIntakeDB(id=_intake_id(invite.token), invite_token=invite.token)
@@ -156,10 +158,8 @@ def submit_client_invite_intake(
         existing.lng = intake.location.lng
         existing.is_instructor_facility = intake.location.is_instructor_facility
         existing.updated_at = datetime.datetime.utcnow()
-        session.commit()
-    finally:
-        session.close()
-    return _envelope_response(invite, intake)
+        public_intake = _intake_response(existing)
+    return _envelope_response(invite, public_intake)
 
 
 def search_client_invite_slots(
@@ -835,31 +835,26 @@ def _require_public_provider_setup(instructor_id: str) -> ProviderConfiguration:
         raise ProviderSetupRequired(public=True) from exc
 
 
-def _load_or_default_intake(invite: InviteContext) -> ClientInviteIntake:
-    session = db.SessionLocal()
-    try:
+def _load_or_default_intake(invite: InviteContext) -> ClientInviteIntakeResponse:
+    with db.SessionLocal() as session:
+        require_active_invite(session, invite.token, instructor_id=invite.instructor_id)
         intake = session.query(InviteIntakeDB).filter_by(invite_token=invite.token).first()
         if intake:
             return _intake_response(intake)
-    finally:
-        session.close()
-    return ClientInviteIntake(
-        client_name="New swimmer",
-        guardian_phone="",
-        guardian_email="",
-        notes="",
-        location_type="home",
-        location=ClientInviteLocation(
-            address=HOME_POOL_ADDRESS_PROMPT,
-            lat=None,
-            lng=None,
-            is_instructor_facility=False,
-        ),
+    return ClientInviteIntakeResponse(
+        client_name="",
+        location=PublicClientInviteLocation(address=HOME_POOL_ADDRESS_PROMPT),
     )
 
 
-def _envelope_response(invite: InviteContext, intake: ClientInviteIntake) -> ClientInviteEnvelopeResponse:
-    intake = _project_authoritative_facility_intake(invite, intake)
+def _envelope_response(invite: InviteContext, intake: ClientInviteIntakeResponse) -> ClientInviteEnvelopeResponse:
+    if intake.location_type == "facility" or intake.location.is_instructor_facility:
+        intake = intake.model_copy(update={
+            "location_type": "facility",
+            "location": PublicClientInviteLocation(
+                address=_invite_facility_address(invite), is_instructor_facility=True,
+            ),
+        })
     return ClientInviteEnvelopeResponse(
         invite_token=invite.token,
         instructor_name=invite.instructor_name,
@@ -873,11 +868,15 @@ def _envelope_response(invite: InviteContext, intake: ClientInviteIntake) -> Cli
     )
 
 
-def _public_service_location(invite: InviteContext) -> CoachProviderLocationResponse | None:
+def _public_service_location(invite: InviteContext) -> PublicAppointmentAddress | None:
     service = invite.service_location
     if service is None:
         return None
-    return CoachProviderLocationResponse(address=service.address, lat=service.lat, lng=service.lng)
+    return PublicAppointmentAddress(address=service.address)
+
+
+def _invite_facility_address(invite: InviteContext) -> str:
+    return invite.service_location.address if invite.service_location is not None else invite.location_label
 
 
 def _project_authoritative_facility_intake(
@@ -891,11 +890,7 @@ def _project_authoritative_facility_intake(
         update={
             "location_type": "facility",
             "location": ClientInviteLocation(
-                address=(
-                    service_location.address
-                    if service_location is not None
-                    else invite.location_label
-                ),
+                address=_invite_facility_address(invite),
                 lat=service_location.lat if service_location is not None else None,
                 lng=service_location.lng if service_location is not None else None,
                 is_instructor_facility=True,
@@ -904,17 +899,15 @@ def _project_authoritative_facility_intake(
     )
 
 
-def _intake_response(intake: InviteIntakeDB) -> ClientInviteIntake:
-    return ClientInviteIntake(
+def _intake_response(intake: InviteIntakeDB) -> ClientInviteIntakeResponse:
+    return ClientInviteIntakeResponse(
         client_name=intake.client_name,
         guardian_phone=intake.guardian_phone or "",
         guardian_email=intake.guardian_email or "",
         notes=intake.notes or "",
         location_type=intake.location_type,
-        location=ClientInviteLocation(
+        location=PublicClientInviteLocation(
             address=intake.location_address,
-            lat=intake.lat,
-            lng=intake.lng,
             is_instructor_facility=intake.is_instructor_facility,
         ),
     )

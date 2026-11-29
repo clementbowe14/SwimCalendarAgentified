@@ -13,9 +13,7 @@
     "guardian_phone": "(512) 555-0194",
     "location": {
       "address": "820 Lakeview Dr, Austin, TX",
-      "is_instructor_facility": false,
-      "lat": 30.289,
-      "lng": -97.739
+      "is_instructor_facility": false
     },
     "location_type": "home",
     "notes": "Beginner swimmer. Prefers shallow end warmup."
@@ -23,9 +21,7 @@
   "invite_token": "invite_sofia_0826",
   "preferred_duration_mins": 45,
   "service_location": {
-    "address": "100 Main St, Austin, TX",
-    "lat": 30.2672,
-    "lng": -97.7431
+    "address": "100 Main St, Austin, TX"
   },
   "service_name": "Swim lesson"
 }

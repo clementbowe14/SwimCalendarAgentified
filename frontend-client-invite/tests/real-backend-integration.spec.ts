@@ -148,9 +148,10 @@ test.describe("live backend calendar and notification handoff", () => {
     await expect(page.getByRole("button", { name: "Edit preferences" })).toBeVisible();
   });
 
-  test("invalid invite reports stable API error", async ({ page }) => {
+  test("invalid invite shows a neutral unavailable state", async ({ page }) => {
     await page.goto("/?invite_token=invalid-token");
-    await expect(page.getByRole("alert")).toContainText(/INVITE_|TOKEN_|REQUEST_FAILED/);
+    await expect(page.getByRole("heading", { name: "Invitation unavailable" })).toBeVisible();
+    await expect(page.getByLabel("Client name")).toHaveCount(0);
   });
 });
 

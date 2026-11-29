@@ -5,17 +5,16 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
-import os
 import re
 from typing import Literal, Protocol, TYPE_CHECKING
 from uuid import uuid4
-from urllib.parse import urlencode, urlsplit
 
 from email_validator import EmailNotValidError, validate_email
 from sqlalchemy import and_, or_
 
 from app import db
-from app.api_errors import ApiException, IdempotencyConflict, InviteExpired, InviteNotFound
+from app.api_errors import ApiException, IdempotencyConflict, InviteExpired, InviteLinkUnavailable, InviteNotFound
+from app.client_invite_links import client_invite_origin, client_invite_share_url
 from app.config import demo_data_access_enabled_from_env
 from app.models import (
     AppointmentDB,
@@ -98,19 +97,13 @@ def public_notifications(session, request_id):
 
 
 def _invite_context(invite_token):
-    origin = os.getenv("SWIM_CLIENT_INVITE_ORIGIN", "").strip()
-    if not origin and os.getenv("SWIM_ENV", "development").lower() not in {"production", "staging"}:
-        origin = "http://127.0.0.1:3001"
     try:
-        url = urlsplit(origin)
-        valid_scheme = url.scheme == "https" or (url.scheme == "http" and url.hostname in {"localhost", "127.0.0.1", "::1"})
-        valid = valid_scheme and url.hostname and not (url.username or url.password or url.query or url.fragment) and url.path in {"", "/"}
-        _ = url.port
-    except ValueError:
-        valid = False
-    if not valid:
-        raise ApiException("NOTIFICATION_CONFIGURATION_ERROR", "The client invitation origin is not configured.", 503)
-    return {"title": "Swim lesson invitation", "invite_url": origin.rstrip("/") + "/?" + urlencode({"invite_token": invite_token})}
+        origin = client_invite_origin()
+    except InviteLinkUnavailable:
+        raise ApiException(
+            "NOTIFICATION_CONFIGURATION_ERROR", "The client invitation origin is not configured.", 503,
+        ) from None
+    return {"title": "Swim lesson invitation", "invite_url": client_invite_share_url(origin, invite_token)}
 
 
 @dataclass(frozen=True)

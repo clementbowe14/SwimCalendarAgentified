@@ -13,8 +13,6 @@ export type DayKey = "monday" | "tuesday" | "wednesday" | "thursday" | "friday" 
 
 export type LocationInfo = {
   address: string;
-  lat: number | null;
-  lng: number | null;
   is_instructor_facility: boolean;
 };
 
@@ -90,11 +88,7 @@ export type ClientInviteEnvelope = {
   instructor_name: string;
   business_name: string;
   service_name: string | null;
-  service_location: {
-    address: string;
-    lat: number;
-    lng: number;
-  } | null;
+  service_location: { address: string } | null;
   expires_at_iso: string;
   intake: ClientIntake;
   preferred_duration_mins: number;

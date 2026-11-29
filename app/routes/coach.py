@@ -16,6 +16,7 @@ from app.calendar_connection_access import (
     require_expected_instructor,
 )
 from app.coach_agenda import get_coach_agenda
+from app.coach_invites import create_coach_invite, list_coach_invites, revoke_coach_invite
 from app.notifications import (
     correct_coach_email_delivery_contact,
     enqueue_invite_for_coach,
@@ -42,6 +43,9 @@ from app.api_schemas import (
     CoachDailyAgendaResponse,
     CoachEmailContactUpdateRequest,
     CoachEmailDeliveryResponse,
+    CoachInviteCreate,
+    CoachInviteListResponse,
+    CoachInviteResponse,
     CoachLessonRequestAlternativeOptionsResponse,
     CoachLessonRequestAlternativesRequest,
     CoachLessonRequestActionResponse,
@@ -128,6 +132,40 @@ class CalendarTextResponse(PlainTextResponse):
 def _private_response(response: Response) -> None:
     response.headers["Cache-Control"] = "private, no-store"
     response.headers["Referrer-Policy"] = "no-referrer"
+
+
+@router.get("/invites", response_model=CoachInviteListResponse)
+def read_invites(coach: CoachContext = Depends(get_expected_instructor_coach)) -> CoachInviteListResponse:
+    return list_coach_invites(coach.instructor_id)
+
+
+@router.post(
+    "/invites",
+    response_model=CoachInviteResponse,
+    status_code=201,
+    responses={
+        404: {"model": ErrorResponse, "description": "The provider or active client could not be found."},
+        422: {"model": ErrorResponse, "description": "The invitation request is invalid."},
+        503: {"model": ErrorResponse, "description": "An invitation link could not be created."},
+    },
+)
+def create_invite(
+    request: CoachInviteCreate,
+    coach: CoachContext = Depends(get_expected_instructor_coach),
+) -> CoachInviteResponse:
+    return create_coach_invite(coach.instructor_id, request.client_id)
+
+
+@router.post(
+    "/invites/{invite_token}/revoke",
+    response_model=CoachInviteResponse,
+    responses={404: {"model": ErrorResponse, "description": "The invitation could not be found."}},
+)
+def revoke_invite(
+    invite_token: str,
+    coach: CoachContext = Depends(get_expected_instructor_coach),
+) -> CoachInviteResponse:
+    return revoke_coach_invite(coach.instructor_id, invite_token)
 
 
 @router.post("/invites/{invite_token}/notifications", response_model=InviteNotificationResponse, status_code=202)

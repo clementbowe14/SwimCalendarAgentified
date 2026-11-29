@@ -340,9 +340,17 @@ intake needs a future coach contact-capture workflow.
 Set `SWIM_CLIENT_INVITE_ORIGIN` to the trusted HTTPS origin of the client app
 (for example `https://lessons.example.com`). Invitation records snapshot a link
 on that origin so adapters can render an actionable message without querying
-application storage. Development defaults to `http://127.0.0.1:3001`; staging and
-production reject new invite-notification commands if the origin is missing or
-invalid. Replays keep their original recipient and invitation URL.
+application storage. Providers can create seven-day share links through
+`POST /api/coach/invites`. Development defaults to `http://127.0.0.1:3001`.
+Staging and production require an HTTPS origin to create or copy a link or queue
+a new invite notification. Notification replays keep their original recipient
+and invitation URL.
+
+Invitation and request tokens grant access to the corresponding client page.
+In deployment access logs and tracing, drop the client page query string and
+log API route templates without token values. Disable raw access logging
+where route redaction is unavailable, such as with Uvicorn's `--no-access-log`.
+Exclude invite response bodies from observability captures.
 
 Both public request-status endpoints return only channel, kind, status and UTC
 update time. They do not expose recipient details, provider IDs or failure

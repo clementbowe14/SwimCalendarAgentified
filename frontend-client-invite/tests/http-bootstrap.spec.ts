@@ -10,8 +10,6 @@ const serverEnvelope: ClientInviteEnvelope = {
   service_name: "On-site session",
   service_location: {
     address: "500 Provider Plaza",
-    lat: 30.25,
-    lng: -97.75,
   },
   expires_at_iso: "2027-01-01T00:00:00Z",
   preferred_duration_mins: 60,
@@ -24,8 +22,6 @@ const serverEnvelope: ClientInviteEnvelope = {
     location_type: "home",
     location: {
       address: "42 Server Lane",
-      lat: 30.2,
-      lng: -97.7,
       is_instructor_facility: false,
     },
   },
@@ -63,14 +59,12 @@ test("delayed HTTP bootstrap remains neutral and fixture-free until server data 
   await expect(page.getByRole("heading", { name: "Choose the times that suit you" })).toBeVisible();
   expect(submittedIntakes.at(-1)?.location).toEqual({
     address: "42 Server Lane",
-    lat: 30.2,
-    lng: -97.7,
     is_instructor_facility: false,
   });
   await expectNoMockFixtureText(page);
 });
 
-test("facility selection submits the configured facility coordinates and flag", async ({ page }) => {
+test("provider location submits its address and facility flag", async ({ page }) => {
   const submittedIntakes: ClientInviteEnvelope["intake"][] = [];
   await page.route(apiPattern, async (route) => {
     if (route.request().method() === "POST") {
@@ -85,22 +79,19 @@ test("facility selection submits the configured facility coordinates and flag", 
   await expect(page.getByRole("heading", { name: "Choose the times that suit you" })).toBeVisible();
   expect(submittedIntakes.at(-1)?.location).toEqual({
     address: "500 Provider Plaza",
-    lat: 30.25,
-    lng: -97.75,
     is_instructor_facility: true,
   });
 });
 
-test("default backend address sentinel stays empty until the client enters a location", async ({ page }) => {
+test("a fresh invite requires a client name and appointment address", async ({ page }) => {
   const submittedIntakes: ClientInviteEnvelope["intake"][] = [];
-  const emptyAddressEnvelope: ClientInviteEnvelope = {
+  const freshEnvelope: ClientInviteEnvelope = {
     ...serverEnvelope,
     intake: {
       ...serverEnvelope.intake,
+      client_name: "",
       location: {
         address: "Enter home pool address",
-        lat: null,
-        lng: null,
         is_instructor_facility: false,
       },
     },
@@ -109,14 +100,21 @@ test("default backend address sentinel stays empty until the client enters a loc
     if (route.request().method() === "POST") {
       submittedIntakes.push(route.request().postDataJSON() as ClientInviteEnvelope["intake"]);
     }
-    await route.fulfill({ json: emptyAddressEnvelope });
+    await route.fulfill({ json: freshEnvelope });
   });
 
   await page.goto("/?invite_token=server-invite-token");
   const address = page.getByLabel("Appointment address");
+  const clientName = page.getByLabel("Client name");
+  await expect(clientName).toHaveValue("");
   await expect(address).toHaveValue("");
   await expect(address).toHaveAttribute("placeholder", "Enter appointment address");
 
+  await page.getByRole("button", { name: "Continue to availability" }).click();
+  expect(submittedIntakes).toHaveLength(0);
+  await expect(clientName).toBeFocused();
+
+  await clientName.fill("New client");
   await page.getByRole("button", { name: "Continue to availability" }).click();
   expect(submittedIntakes).toHaveLength(0);
   await expect(address).toBeFocused();
@@ -253,6 +251,39 @@ test("missing HTTP invite token shows an invalid-link state without making a req
   await expect(page.getByRole("heading", { name: "Invitation link needed" })).toBeVisible();
   await expectFixtureFree(page);
   expect(inviteRequests).toBe(0);
+});
+
+for (const { status, code, heading } of [
+  { status: 410, code: "INVITE_EXPIRED", heading: "Invitation expired" },
+  { status: 404, code: "INVITE_NOT_FOUND", heading: "Invitation unavailable" },
+]) {
+  test(`shows ${heading.toLowerCase()} without loading client details`, async ({ page }) => {
+    await page.route(apiPattern, (route) => route.fulfill({
+      status,
+      json: { error: { code, message: "Internal response detail" } },
+    }));
+    await page.goto("/?invite_token=server-invite-token");
+
+    await expect(page.getByRole("heading", { name: heading })).toBeVisible();
+    await expect(page.getByRole("alert")).toContainText("Ask your service provider for a new scheduling link.");
+    await expect(page.getByText("Internal response detail")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(0);
+    await expectFixtureFree(page);
+  });
+}
+
+test("a revoked link clears an already open intake when the client continues", async ({ page }) => {
+  await page.route(apiPattern, (route) => route.request().method() === "GET"
+    ? route.fulfill({ json: serverEnvelope })
+    : route.fulfill({ status: 404, json: { error: { code: "INVITE_NOT_FOUND", message: "Not found" } } }),
+  );
+  await page.goto("/?invite_token=server-invite-token");
+  await expect(page.getByLabel("Client name")).toHaveValue("Avery Chen");
+  await page.getByRole("button", { name: "Continue to availability" }).click();
+
+  await expect(page.getByRole("heading", { name: "Invitation unavailable" })).toBeVisible();
+  await expect(page.getByText("Clearwater Services", { exact: true })).toHaveCount(0);
+  await expectFixtureFree(page);
 });
 
 test("failed HTTP bootstrap stays fixture-free and retries the same explicit token", async ({ page }) => {

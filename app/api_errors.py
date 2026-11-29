@@ -99,6 +99,13 @@ class InviteExpired(ApiException):
         super().__init__("INVITE_EXPIRED", "The invite has expired.", status_code=410)
 
 
+class InviteLinkUnavailable(ApiException):
+    def __init__(self):
+        super().__init__(
+            "INVITE_LINK_UNAVAILABLE", "The client invitation origin is not configured.", status_code=503,
+        )
+
+
 class LessonRequestNotFound(ApiException):
     def __init__(self):
         super().__init__(
@@ -364,7 +371,7 @@ async def api_exception_handler(request: Request, exc: ApiException) -> JSONResp
 
 async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
     path = google_calendar_oauth_route_path(request.scope["path"], request.scope.get("root_path", "")).rstrip("/")
-    redact_inputs = path.startswith("/api/auth/coach") or is_availability_search_path(path)
+    redact_inputs = path.startswith(("/api/auth/coach", "/api/public/")) or is_availability_search_path(path)
     details = {
         "fields": [
             _serializable_validation_error(error, redact_input=redact_inputs)

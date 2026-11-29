@@ -11,6 +11,7 @@ from app.auth import provision_provider_account
 from app.models import (
     AppointmentDB,
     InstructorDB,
+    InviteIntakeDB,
     InviteTokenDB,
     LessonRequestDB,
     ProviderWorkingHoursDB,
@@ -549,10 +550,11 @@ def test_base_origin_and_service_destination_are_used_independently(
     assert intake.status_code == 200, intake.text
     assert intake.json()["intake"]["location"] == {
         "address": "20 Public Service Way",
-        "lat": 30.2002,
-        "lng": -97.2002,
         "is_instructor_facility": True,
     }
+    with db.SessionLocal() as session:
+        stored = session.query(InviteIntakeDB).filter_by(invite_token="invite_sofia_0826").one()
+        assert (stored.lat, stored.lng) == (30.2002, -97.2002)
 
     response = authenticated_api_client.post(
         "/api/public/client-invites/invite_sofia_0826/slots",
@@ -613,11 +615,7 @@ def test_public_invite_families_project_authoritative_provider_without_base_leak
         assert body["instructor_name"] == "Taylor Provider"
         assert body["business_name"] == "Taylor Services"
         assert body["service_name"] == "Focused session"
-        assert body["service_location"] == {
-            "address": "20 Public Service Way",
-            "lat": 30.2002,
-            "lng": -97.2002,
-        }
+        assert body["service_location"] == {"address": "20 Public Service Way"}
         assert body["preferred_duration_mins"] == 90
         assert 90 in body["allowed_durations_mins"]
         assert "base_location" not in _all_keys(body)

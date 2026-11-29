@@ -18,6 +18,7 @@ from app.external_calendar import CalendarBusyInterval, CalendarBusySnapshot, Ex
 from app.google_calendar_busy_source_factory import GoogleCalendarBusySourceFactory
 from app.google_calendar_availability_source import GoogleCalendarAvailabilitySource
 from app.models import AppointmentDB, InstructorDB, InviteSlotOfferDB, InviteTokenDB, LessonRequestDB, ProviderAccountDB, ProviderWorkingHoursDB
+from app.provider_settings import load_provider_configuration
 from app.public_tokens import _replay_lesson_request, require_active_invite, resolve_invite
 from app.routes.public import _invite_calendar_builder
 from tests.public_contract_safety import CLIENT_INVITE_SLOT_KEYS, PUBLIC_SCHEDULING_EVIDENCE_KEYS, flatten_keys
@@ -393,7 +394,10 @@ def test_compatibility_search_handles_cleared_day_groups(api_client, monkeypatch
 def test_compatibility_facility_alias_keeps_its_own_offer(api_client, monkeypatch):
     envelope = api_client.get(f"/api/public/client-invites/{INVITE}").json()
     facility = envelope["service_location"]
-    monkeypatch.setattr(tools.routing_provider, "geocode", lambda _address: (facility["lat"], facility["lng"]))
+    configured = load_provider_configuration("inst_001").service_location
+    assert configured is not None
+    assert facility == {"address": configured.address}
+    monkeypatch.setattr(tools.routing_provider, "geocode", lambda _address: (configured.lat, configured.lng))
     searches = [
         api_client.post(SLOTS_PATH, json={**BASE_PAYLOAD, "location": {"address": "facility"}}),
         api_client.post(SLOTS_PATH, json={**BASE_PAYLOAD, "location": {"address": facility["address"]}}),

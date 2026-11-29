@@ -20,8 +20,6 @@ const intake: ClientIntake = {
   location_type: "home",
   location: {
     address: "820 Lakeview Dr, Austin, TX",
-    lat: 30.289,
-    lng: -97.739,
     is_instructor_facility: false,
   },
 };

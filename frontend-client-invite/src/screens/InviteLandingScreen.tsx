@@ -1,6 +1,6 @@
 import { DrawingPinIcon, EnvelopeClosedIcon, HomeIcon } from "@radix-ui/react-icons";
 import { useRef } from "react";
-import type { ClientIntake, LessonLocationType } from "../api/types";
+import type { ClientIntake, ClientInviteEnvelope, LessonLocationType } from "../api/types";
 import { SectionCard } from "../components/SectionCard";
 import { ToggleButton } from "../components/ToggleButton";
 
@@ -11,7 +11,7 @@ type InviteLandingScreenProps = {
   intake: ClientIntake;
   instructorName: string;
   serviceName: string | null;
-  serviceLocation: { address: string; lat: number; lng: number } | null;
+  serviceLocation: ClientInviteEnvelope["service_location"];
   onChange: (intake: ClientIntake) => void;
   onContinue: () => void;
   saving: boolean;
@@ -29,7 +29,7 @@ export function InviteLandingScreen({
   const homeLocationDraft = useRef({
     ...(intake.location_type === "home"
       ? intake.location
-      : { address: "", lat: null, lng: null, is_instructor_facility: false }),
+      : { address: "", is_instructor_facility: false }),
     is_instructor_facility: false,
   });
   const needsHomePoolAddress =
@@ -53,8 +53,6 @@ export function InviteLandingScreen({
         type === "facility"
           ? {
               address: serviceLocation?.address ?? "Provider location unavailable",
-              lat: serviceLocation?.lat ?? null,
-              lng: serviceLocation?.lng ?? null,
               is_instructor_facility: true,
             }
           : { ...homeLocationDraft.current, is_instructor_facility: false },
@@ -72,7 +70,7 @@ export function InviteLandingScreen({
       <SectionCard eyebrow="Your details" title="A few basics">
         <label>
           <span>Client name</span>
-          <input value={intake.client_name} onChange={(event) => updateField("client_name", event.target.value)} />
+          <input required value={intake.client_name} onChange={(event) => updateField("client_name", event.target.value)} />
         </label>
         <label>
           <span>Phone number</span>
