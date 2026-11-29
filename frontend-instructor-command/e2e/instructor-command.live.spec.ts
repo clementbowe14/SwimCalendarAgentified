@@ -8,6 +8,7 @@ import {
 } from "@playwright/test";
 import type {
   CalendarLinks,
+  ClientInvite,
   CoachLessonRequestConfirmResponse,
   ProviderBlocker,
   ProviderConfiguration,
@@ -524,6 +525,102 @@ test.describe("instructor command real-backend integration", () => {
     const download = await downloadPromise;
     expect(download.suggestedFilename()).toBe("appointment.ics");
     await expect(dialog.getByRole("status")).toContainText(/downloaded/i);
+  });
+
+  test("creates and copies both kinds of invite, then revokes only the selected link", async ({ browser, page }) => {
+    await page.setViewportSize({ width: 360, height: 800 });
+    const copiedLinks: string[] = [];
+    await page.exposeFunction("captureInviteLink", (url: string) => { copiedLinks.push(url); });
+    await page.addInitScript(() => {
+      const testWindow = window as Window & { captureInviteLink(url: string): Promise<void> };
+      Object.defineProperty(navigator, "clipboard", {
+        value: { writeText: (url: string) => testWindow.captureInviteLink(url) },
+      });
+    });
+    await signIn(page);
+    await page.getByRole("button", { name: "Clients", exact: true }).click();
+    const panel = page.getByRole("region", { name: "Invite a client" });
+    const history = panel.getByRole("list", { name: "Invite history" });
+    const recipient = panel.getByLabel("Invite for");
+    const create = panel.getByRole("button", { name: "Create link" });
+    await expect(create).toBeEnabled();
+
+    const createAndCopy = async (clientId: string | null, name: string) => {
+      await recipient.selectOption(clientId ?? "");
+      const pending = page.waitForResponse((response) =>
+        response.request().method() === "POST" && response.url().endsWith("/api/coach/invites"),
+      );
+      await create.click();
+      const response = await pending;
+      expect(response.request().postDataJSON()).toEqual({ client_id: clientId });
+      const invite = await jsonResponse<ClientInvite>(response, "create live invite");
+      expect(invite).toMatchObject({ client_id: clientId, status: "active", share_url: expect.any(String) });
+
+      const newest = history.getByRole("listitem").first();
+      await expect(newest.getByRole("heading", { name, exact: true })).toBeVisible();
+      await expect(newest).toContainText("Expires");
+      await newest.getByRole("button", { name: "Copy link" }).click();
+      await expect(newest.getByRole("status")).toHaveText("Invite link copied.");
+      expect(copiedLinks.at(-1)).toBe(invite.share_url);
+      const url = new URL(copiedLinks.at(-1)!);
+      expect(url.searchParams.get("invite_token")).toBe(invite.id);
+      return { id: invite.id, url: url.href };
+    };
+
+    const newLink = await createAndCopy(null, "New client");
+    const linked = await createAndCopy("client_sofia", "Sofia Martinez");
+    const clientPage = await browser.newPage({ viewport: { width: 393, height: 851 } });
+    try {
+      await clientPage.goto(newLink.url);
+      await expect(clientPage.getByLabel("Client name")).toHaveValue("");
+      await clientPage.getByLabel("Client name").fill("Live invite client");
+      await clientPage.getByRole("button", { name: "Provider location" }).click();
+      await expect(clientPage.getByLabel("Service location")).not.toHaveValue("");
+      await clientPage.getByRole("button", { name: "Continue to availability" }).click();
+      const availableTimes = clientPage.getByRole("button", { name: "Show available times" });
+      await expect(availableTimes).toBeVisible();
+
+      const newRow = history.getByRole("listitem").nth(1);
+      await expect(newRow.getByRole("heading", { name: "New client", exact: true })).toBeVisible();
+      await newRow.getByRole("button", { name: "Revoke", exact: true }).click();
+      const confirmation = newRow.getByRole("group", { name: "Confirm revocation" });
+      await confirmation.getByRole("button", { name: "Cancel" }).click();
+      await expect(newRow.getByRole("button", { name: "Copy link" })).toBeEnabled();
+      await newRow.getByRole("button", { name: "Revoke", exact: true }).click();
+      const pending = page.waitForResponse((response) =>
+        response.request().method() === "POST" && response.url().endsWith(`/invites/${newLink.id}/revoke`),
+      );
+      await confirmation.getByRole("button", { name: "Revoke invite" }).click();
+      const revoked = await jsonResponse<ClientInvite>(await pending, "revoke live invite");
+      expect(revoked).toMatchObject({ id: newLink.id, status: "revoked", share_url: null });
+      await expect(newRow.getByText("Revoked", { exact: true })).toBeVisible();
+      await expect(newRow.getByRole("button", { name: "Copy link" })).toHaveCount(0);
+
+      await availableTimes.click();
+      await expect(clientPage.getByRole("heading", { name: "Invitation unavailable" })).toBeVisible();
+      await clientPage.reload();
+      await expect(clientPage.getByRole("heading", { name: "Invitation unavailable" })).toBeVisible();
+
+      await clientPage.goto(linked.url);
+      await expect(clientPage.getByLabel("Client name")).toHaveValue("");
+      await expect(clientPage.getByLabel("Email")).toHaveValue("");
+      await clientPage.getByLabel("Client name").fill("Live linked client");
+      await clientPage.getByLabel("Appointment address").fill("820 Lakeview Dr, Austin, TX");
+      await clientPage.getByRole("button", { name: "Continue to availability" }).click();
+      await clientPage.getByLabel("Weekdays time availability").getByRole("button", { name: "10 AM-12 PM" }).click();
+      await clientPage.getByRole("button", { name: "Show available times" }).click();
+      await expect(clientPage.getByRole("button", { name: "Request this time" })).toBeEnabled();
+      await expect(clientPage.getByText(/travel|buffer|safe to book/i)).toHaveCount(0);
+
+      await panel.getByRole("button", { name: "Refresh invites" }).click();
+      await expect(history.getByRole("listitem").first().getByText("Active", { exact: true })).toBeVisible();
+      await expect(history.getByRole("listitem").nth(1).getByText("Revoked", { exact: true })).toBeVisible();
+    } finally {
+      await clientPage.close();
+      await page.context().request.post(`${liveApiBase}/coach/invites/${linked.id}/revoke`, {
+        headers: { "X-CSRF-Protection": "1" },
+      });
+    }
   });
 
   test("offers multiple times, receives the client's replacement, and confirms the exact occurrence", async ({

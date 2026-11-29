@@ -1,6 +1,7 @@
 import { candidateSlots, providerConfiguration, snapshot } from "./mockData.js";
 import { trustedGoogleCalendarAuthorizationUrl, trustedInstructorCalendarUrl } from "./calendar.js";
 import { scheduleLocalFields, shiftDateKey } from "../lib/format.js";
+import { clientInviteStatus } from "../domain/clientInvites.js";
 import { canOfferRequestAlternatives, isValidAlternativeSelection } from "../domain/requestAlternatives.js";
 import { buildAvailabilityRangeRequest } from "../domain/screenModels.js";
 import {
@@ -17,6 +18,7 @@ import type {
   BlockerUpdate,
   BookingRequestDTO,
   CalendarLinks,
+  ClientInvite,
   CoachAgenda,
   CoachEmailDelivery,
   CoachLessonRequestActionResponse,
@@ -80,6 +82,8 @@ export class MockInstructorCommandApi implements InstructorCommandApi {
   );
   private readonly blockerCreations = new Map<string, ProviderBlocker>();
   private readonly calendarHandoffs = new Map<Id, CalendarLinks>();
+  private readonly clientInvites: ClientInvite[] = [];
+  private inviteSequence = 0;
   private readonly confirmations = new Map<Id, {
     slotId: Id | null;
     response: CoachLessonRequestConfirmResponse;
@@ -345,6 +349,43 @@ export class MockInstructorCommandApi implements InstructorCommandApi {
       ...client,
       default_location: location && { ...location, is_instructor_facility: true },
     }));
+  }
+
+  async listClientInvites(_expectedInstructorId: Id): Promise<ClientInvite[]> {
+    return this.clientInvites.map((invite) => {
+      const status = clientInviteStatus(invite);
+      return { ...invite, status, share_url: status === "active" ? invite.share_url : null };
+    });
+  }
+
+  async createClientInvite(clientId: Id | null, _expectedInstructorId: Id): Promise<ClientInvite> {
+    const client = this.currentSnapshot.clients.find((candidate) => candidate.id === clientId);
+    if (clientId !== null && !client) {
+      throw new InstructorCommandApiError(404, "NOT_FOUND", "The client could not be found.");
+    }
+    const id = `mock-invite-${++this.inviteSequence}`;
+    const now = Date.now();
+    const invite: ClientInvite = {
+      id,
+      client_id: clientId,
+      client_name: client?.name ?? null,
+      share_url: `https://client.example.test/?invite_token=${encodeURIComponent(id)}`,
+      status: "active",
+      created_at: new Date(now).toISOString(),
+      expires_at: new Date(now + 7 * 86_400_000).toISOString(),
+      revoked_at: null,
+    };
+    this.clientInvites.unshift(invite);
+    return clone(invite);
+  }
+
+  async revokeClientInvite(inviteId: Id, _expectedInstructorId: Id): Promise<ClientInvite> {
+    const invite = this.clientInvites.find((candidate) => candidate.id === inviteId);
+    if (!invite) throw new InstructorCommandApiError(404, "NOT_FOUND", "The invite could not be found.");
+    invite.status = "revoked";
+    invite.revoked_at ??= new Date().toISOString();
+    invite.share_url = null;
+    return clone(invite);
   }
 
   async searchAvailability(request: AvailabilityRangeRequest, _expectedInstructorId: Id): Promise<AvailabilityRangeResult> {
@@ -882,6 +923,30 @@ export class HttpInstructorCommandApi implements InstructorCommandApi {
         is_instructor_facility: client.location_mode === "service_location",
       },
     }));
+  }
+
+  async listClientInvites(expectedInstructorId: Id): Promise<ClientInvite[]> {
+    const response = await fetch(`${this.baseUrl}/coach/invites`, {
+      ...withExpectedInstructor(credentialedGetInit(), expectedInstructorId),
+      cache: "no-store",
+    });
+    const data = await parseResponse<{ invites: ClientInvite[] }>(response);
+    if (!Array.isArray(data?.invites)) throw new Error("Invalid invite list.");
+    return data.invites.map(validateClientInvite);
+  }
+
+  async createClientInvite(clientId: Id | null, expectedInstructorId: Id): Promise<ClientInvite> {
+    const invite = validateClientInvite(await this.post("/coach/invites", { client_id: clientId }, expectedInstructorId));
+    if (invite.client_id !== clientId) throw new Error("Unexpected client on invite.");
+    return invite;
+  }
+
+  async revokeClientInvite(inviteId: Id, expectedInstructorId: Id): Promise<ClientInvite> {
+    const invite = validateClientInvite(await this.post(
+      `/coach/invites/${encodeURIComponent(inviteId)}/revoke`, {}, expectedInstructorId,
+    ));
+    if (invite.id !== inviteId || invite.status !== "revoked") throw new Error("Unexpected invite revocation.");
+    return invite;
   }
 
   async searchAvailability(request: AvailabilityRangeRequest, expectedInstructorId: Id): Promise<AvailabilityRangeResult> {
@@ -1478,6 +1543,31 @@ function validateGoogleCalendarConnection(
     throw new Error("Google Calendar connection status is unavailable.");
   }
   return connection;
+}
+
+function validateClientInvite(invite: ClientInvite | null): ClientInvite {
+  if (
+    typeof invite?.id !== "string" || !invite.id
+    || !["active", "expired", "revoked"].includes(invite.status)
+    || (invite.client_id !== null && typeof invite.client_id !== "string")
+    || (invite.client_name !== null && typeof invite.client_name !== "string")
+    || (invite.share_url !== null && typeof invite.share_url !== "string")
+  ) throw new Error("Invalid invite response.");
+
+  return {
+    ...invite,
+    created_at: utcInviteTimestamp(invite.created_at),
+    expires_at: utcInviteTimestamp(invite.expires_at),
+    revoked_at: invite.revoked_at === null ? null : utcInviteTimestamp(invite.revoked_at),
+  };
+}
+
+function utcInviteTimestamp(value: unknown): string {
+  if (typeof value !== "string") throw new Error("Invalid invite timestamp.");
+  // Older invite records store UTC timestamps without an offset.
+  const timestamp = /(?:Z|[+-]\d{2}:\d{2})$/i.test(value) ? value : `${value}Z`;
+  if (!Number.isFinite(Date.parse(timestamp))) throw new Error("Invalid invite timestamp.");
+  return timestamp;
 }
 
 function metadataOnlySession(session: InstructorAuthSession): InstructorAuthSession {

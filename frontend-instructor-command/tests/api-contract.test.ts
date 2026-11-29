@@ -7,9 +7,11 @@ import {
   MockInstructorCommandApi,
 } from "../src/api/instructorApi.js";
 import { providerDraftFromConfiguration } from "../src/domain/providerSettings.js";
+import { clientInviteShareUrl, clientInviteStatus } from "../src/domain/clientInvites.js";
 import { candidateSlots } from "../src/api/mockData.js";
 import type {
   BookingRequestDTO,
+  ClientInvite,
   CoachEmailDelivery,
   CommandCenterSnapshot,
   GoogleCalendarConnection,
@@ -168,6 +170,95 @@ test("HTTP instructor adapter reads the coach command-center snapshot without ra
       assert.equal(snapshot.rules.rounding_increment_mins, 15);
     },
   );
+});
+
+test("HTTP instructor invites use credentialed requests, encoded owner and token, and CSRF on writes", async () => {
+  const calls: FetchCall[] = [];
+  const api = new HttpInstructorCommandApi("/api/");
+  const owner = "inst /+%é";
+  const invite: ClientInvite = {
+    id: "local /+%é",
+    client_id: null,
+    client_name: null,
+    share_url: "https://client.example.test/?invite_token=local%20%2F%2B%25%C3%A9",
+    status: "active",
+    created_at: "2026-08-27T17:00:00Z",
+    expires_at: "2026-09-03T17:00:00Z",
+    revoked_at: null,
+  };
+  const associated = { ...invite, client_id: "client_example", client_name: "Example Client" };
+  const revoked = { ...invite, share_url: null, status: "revoked", revoked_at: "2026-08-28T18:00:00Z" };
+  const responses = [
+    jsonResponse({ invites: [{ ...invite, expires_at: "2026-09-03T17:00:00" }] }),
+    jsonResponse(invite, { status: 201 }),
+    jsonResponse(associated, { status: 201 }),
+    jsonResponse(revoked),
+  ];
+
+  await withMockFetch(calls, async () => responses.shift()!, async () => {
+    assert.deepEqual(await api.listClientInvites(owner), [invite]);
+    assert.deepEqual(await api.createClientInvite(null, owner), invite);
+    assert.deepEqual(await api.createClientInvite("client_example", owner), associated);
+    assert.deepEqual(await api.revokeClientInvite(invite.id, owner), revoked);
+  });
+
+  assert.deepEqual(calls.map(({ url, init }) => [init?.method, url]), [
+    ["GET", "/api/coach/invites"],
+    ["POST", "/api/coach/invites"],
+    ["POST", "/api/coach/invites"],
+    ["POST", "/api/coach/invites/local%20%2F%2B%25%C3%A9/revoke"],
+  ]);
+  assert.equal(calls[0].init?.cache, "no-store");
+  calls.forEach(({ init }, index) => {
+    assert.equal(init?.credentials, "include");
+    assert.equal(headerValue(init?.headers, "x-expected-instructor-id"), encodeURIComponent(owner));
+    assert.equal(headerValue(init?.headers, "x-csrf-protection"), index === 0 ? null : "1");
+  });
+  assert.deepEqual(calls.slice(1).map(({ init }) => JSON.parse(String(init?.body))), [
+    { client_id: null }, { client_id: "client_example" }, {},
+  ]);
+});
+
+test("mock invite revocation is idempotent and retains the linked client and timestamps", async () => {
+  const api = new MockInstructorCommandApi();
+  const provider = await api.getProvider();
+  const [client] = await api.getFinderClients(provider.id);
+  const invite = await api.createClientInvite(client.id, provider.id);
+  assert.equal(invite.client_name, client.name);
+  assert.equal(clientInviteShareUrl(invite), invite.share_url);
+
+  const revoked = await api.revokeClientInvite(invite.id, provider.id);
+  assert.equal(revoked.status, "revoked");
+  assert.equal(revoked.share_url, null);
+  assert.equal(typeof revoked.revoked_at, "string");
+  assert.deepEqual(await api.revokeClientInvite(invite.id, provider.id), revoked);
+  assert.deepEqual(await api.listClientInvites(provider.id), [revoked]);
+});
+
+test("shareable invites expire at the timestamp and use only their server-provided URL", () => {
+  const expiresAt = Date.parse("2026-09-03T17:00:00Z");
+  const invite: ClientInvite = {
+    id: "test +%é",
+    client_id: null,
+    client_name: null,
+    share_url: "http://[::1]:3001/?invite_token=test%20%2B%25%C3%A9",
+    status: "active",
+    created_at: "2026-08-27T17:00:00Z",
+    expires_at: "2026-09-03T17:00:00Z",
+    revoked_at: null,
+  };
+  assert.equal(clientInviteShareUrl(invite, expiresAt - 1), invite.share_url);
+  assert.equal(clientInviteStatus(invite, expiresAt), "expired");
+  assert.equal(clientInviteShareUrl(invite, expiresAt), null);
+  assert.equal(clientInviteShareUrl({ ...invite, status: "revoked" }, expiresAt - 1), null);
+  for (const url of [
+    null,
+    "http://client.example.test/?invite_token=test%20%2B%25%C3%A9",
+    "https://client.example.test/?invite_token=another",
+    "https://client.example.test/?invite_token=test%20%2B%25%C3%A9&extra=1",
+  ]) {
+    assert.equal(clientInviteShareUrl({ ...invite, share_url: url }, expiresAt - 1), null);
+  }
 });
 
 test("HTTP instructor adapter sends the expected owner on blocker mutations with CSRF and idempotency", async () => {

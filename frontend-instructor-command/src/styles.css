@@ -159,6 +159,7 @@ button {
 .new-client-panel,
 .slot-results,
 .client-profile,
+.client-invites,
 .detail-grid article,
 .request-card,
 .rules-overview,
@@ -887,6 +888,118 @@ select {
 .history-strip {
   grid-column: 1 / -1;
   gap: 10px;
+}
+
+.client-profile > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.client-invites {
+  display: grid;
+  grid-column: 1 / -1;
+  gap: 14px;
+  padding: clamp(14px, 3vw, 22px);
+}
+
+.client-invites :is(h2, h3, h4, p, dl, dd) {
+  margin: 0;
+}
+
+.client-invites h2 {
+  font-size: clamp(24px, 3vw, 30px);
+}
+
+.client-invites header p,
+.client-invite-details > p {
+  margin-top: 4px;
+  color: var(--muted);
+}
+
+.client-invite-form,
+.client-invite-heading,
+.client-invite-name,
+.client-invite-actions,
+.client-invite-dates {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.client-invite-form {
+  align-items: end;
+}
+
+.client-invite-form label {
+  flex: 1 1 180px;
+  max-width: 380px;
+  min-width: 0;
+  font-weight: 800;
+}
+
+.client-invite-form select {
+  min-width: 0;
+}
+
+.client-invite-heading {
+  justify-content: space-between;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.client-invite-list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.client-invite-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px 16px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bone);
+  overflow-wrap: anywhere;
+}
+
+.client-invites .client-invite-dates {
+  gap: 6px 18px;
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.client-invite-dates dt {
+  font-weight: 800;
+}
+
+.client-invite-confirmation,
+.client-invite-row > [role] {
+  grid-column: 1 / -1;
+}
+
+.client-invite-confirmation {
+  display: grid;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.client-invite-feedback {
+  color: var(--forest);
+  font-weight: 800;
+}
+
+.client-invites :disabled {
+  cursor: default;
+  opacity: 0.65;
 }
 
 .request-summary {
@@ -2233,6 +2346,19 @@ select {
 
   .agenda-edit-button {
     width: 100%;
+  }
+
+  .client-invite-form label {
+    flex-basis: 100%;
+    max-width: none;
+  }
+
+  .client-invite-form button {
+    width: 100%;
+  }
+
+  .client-invite-row {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .setup-status-card {

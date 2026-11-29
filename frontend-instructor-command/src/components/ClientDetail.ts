@@ -3,12 +3,14 @@ import { clientAvailabilityLabel, nextLessonForClient } from "../domain/screenMo
 import { escapeHtml } from "../lib/html.js";
 import { formatShortDate, formatTimeRange, fullNameInitials, titleCase } from "../lib/format.js";
 
-export function renderClientDetail(snapshot: CommandCenterSnapshot, clientId: string): string {
+export function renderClientDetail(snapshot: CommandCenterSnapshot, clientId: string, invitePanel = ""): string {
   const client = snapshot.clients.find((item) => item.id === clientId) ?? snapshot.clients[0];
-  const nextLesson = nextLessonForClient(snapshot, client.id);
+  const nextLesson = client && nextLessonForClient(snapshot, client.id);
 
   return `
     <section class="screen-grid client-screen" aria-label="Client detail">
+      ${invitePanel}
+      ${client ? `
       <section class="client-profile">
         <span class="avatar">${escapeHtml(fullNameInitials(client.name))}</span>
         <div>
@@ -40,9 +42,10 @@ export function renderClientDetail(snapshot: CommandCenterSnapshot, clientId: st
         </article>
       </section>
       <section class="history-strip">
-        <button class="primary-action" type="button" data-screen="finder">Find new time</button>
-        <button class="secondary-action" type="button">Text guardian</button>
+        <button class="primary-action" type="button" data-screen="finder" data-client-action-focus="find">Find new time</button>
+        <button class="secondary-action" type="button" data-client-action-focus="text">Text guardian</button>
       </section>
+      ` : `<p class="client-profile">No clients yet.</p>`}
     </section>
   `;
 }
