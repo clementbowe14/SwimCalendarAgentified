@@ -77,6 +77,7 @@ export type LessonRequest = {
   slot: AvailabilitySlot;
   status: RequestStatus;
   requested_at_iso: string;
+  refreshAt?: number;
   alternative_slots: AvailabilitySlot[];
   confirmation: LessonConfirmation | null;
 };

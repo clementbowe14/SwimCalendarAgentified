@@ -3,6 +3,7 @@ import datetime
 import hashlib
 import json
 from collections.abc import Callable
+from math import ceil
 from threading import BoundedSemaphore
 from typing import Optional
 from uuid import uuid4
@@ -783,7 +784,8 @@ def get_legacy_request_status(request_token: str) -> PublicRequestStatusResponse
         now = datetime.datetime.utcnow()
         request = require_public_lesson_request(session, request_token)
         offers = _current_alternative_offers(session, request, now)
-        status = _public_request_status(request, has_alternatives=bool(offers), now=now)
+        occurrences = _request_occurrences(session, request)
+        status = _public_request_status(request, occurrences, has_alternatives=bool(offers), now=now)
         messages = {
             "requested": "Your request is pending confirmation. Someone else may book this time.",
             "confirmed": "Your provider confirmed the appointment.",
@@ -838,7 +840,7 @@ def _select_lesson_request_alternative(request_token: str, slot_id: str) -> None
         now = datetime.datetime.utcnow()
         if lesson_request.expires_at <= now:
             raise LessonRequestExpired()
-        if offer.expires_at <= now:
+        if min(offer.expires_at, offer.slot_start) <= now:
             raise AlternativeSelectionConflict()
         retire_alternative_offers(session, lesson_request, now)
         lesson_request.slot_start = offer.slot_start
@@ -901,7 +903,7 @@ def _load_alternative_selection(
         lesson_request.status != "alternatives_sent"
         or offer.notified_at is None
         or offer.notified_at != lesson_request.alternatives_sent_at
-        or offer.expires_at <= datetime.datetime.utcnow()
+        or min(offer.expires_at, offer.slot_start) <= datetime.datetime.utcnow()
         or session.query(AppointmentDB.id).filter_by(
             request_id=lesson_request.id, instructor_id=lesson_request.instructor_id,
         ).first() is not None
@@ -1235,10 +1237,19 @@ def _lesson_request_response(
         request = require_public_lesson_request(session, request_token)
         if invite is not None and (request.invite_token, request.instructor_id) != (invite.token, invite.instructor_id):
             raise InviteNotFound()
-        appointments = _request_appointments(session, request)
         offers = _current_alternative_offers(session, request, now)
-        status = _public_request_status(request, has_alternatives=bool(offers), now=now)
+        occurrences = _request_occurrences(session, request)
+        status = _public_request_status(request, occurrences, has_alternatives=bool(offers), now=now)
+        refresh_in_ms = None
+        if status in {"requested", "needs_new_times", "awaiting_alternatives"}:
+            deadline = min(
+                request.expires_at,
+                request.invite.expires_at,
+                *(min(offer.expires_at, offer.slot_start) for offer in offers),
+            )
+            refresh_in_ms = ceil((deadline - now).total_seconds() * 1000)
         notifications = public_notifications(session, request.id)
+    appointments = _active_request_occurrences(occurrences)
     timezone_name, uses_authoritative_timezone = _instructor_response_timezone(
         request.instructor_id
     )
@@ -1262,6 +1273,7 @@ def _lesson_request_response(
         slot=slot,
         status=status,
         requested_at_iso=request.created_at,
+        refresh_in_ms=refresh_in_ms,
         alternative_slots=[
             _offer_slot_response(
                 offer, timezone_name, timezone_label=None if uses_authoritative_timezone else "UTC",
@@ -1276,20 +1288,23 @@ def _lesson_request_response(
 def _load_request_and_appointments(request_token: str) -> tuple[LessonRequestDB, list[AppointmentDB]]:
     with db.SessionLocal() as session:
         request = require_public_lesson_request(session, request_token)
-        return request, _request_appointments(session, request)
+        return request, _active_request_occurrences(_request_occurrences(session, request))
 
 
-def _request_appointments(session: Session, request: LessonRequestDB) -> list[AppointmentDB]:
+def _request_occurrences(session: Session, request: LessonRequestDB) -> list[AppointmentDB]:
     if request.status != "confirmed":
         return []
     return (
         session.query(AppointmentDB)
         .filter_by(request_id=request.id, instructor_id=request.instructor_id,
-                   event_type="lesson", status="scheduled", is_break=False)
-        .filter(AppointmentDB.cancelled_at.is_(None))
+                   event_type="lesson", is_break=False)
         .order_by(AppointmentDB.start_time.asc(), AppointmentDB.calendar_uid.asc())
         .all()
     )
+
+
+def _active_request_occurrences(appointments: list[AppointmentDB]) -> list[AppointmentDB]:
+    return [a for a in appointments if a.status == "scheduled" and a.cancelled_at is None]
 
 
 def _confirmation_response(
@@ -1424,13 +1439,16 @@ def _instructor_response_timezone(instructor_id: str) -> tuple[str, bool]:
 
 
 def _public_request_status(
-    request: LessonRequestDB, *, has_alternatives: bool, now: datetime.datetime,
+    request: LessonRequestDB, occurrences: list[AppointmentDB], *, has_alternatives: bool,
+    now: datetime.datetime,
 ) -> ClientInviteRequestStatus:
     if request.status == "declined":
         return "declined"
     if request.status == "cancelled":
         return "cancelled"
     if request.status == "confirmed":
+        if occurrences and all(a.status == "cancelled" or a.cancelled_at is not None for a in occurrences):
+            return "cancelled"
         return "confirmed"
     if _is_expired(request, now=now) or request.invite.expires_at <= now:
         return "expired"
@@ -1451,6 +1469,13 @@ def _current_alternative_offers(
         or request.invite.expires_at <= now
     ):
         return []
+    overlapping_appointment = session.query(AppointmentDB.id).filter(
+        AppointmentDB.instructor_id == InviteSlotOfferDB.instructor_id,
+        AppointmentDB.status.in_(db.ACTIVE_APPOINTMENT_STATUSES),
+        AppointmentDB.cancelled_at.is_(None),
+        AppointmentDB.start_time < InviteSlotOfferDB.slot_end,
+        AppointmentDB.end_time > InviteSlotOfferDB.slot_start,
+    ).exists()
     return (
         session.query(InviteSlotOfferDB)
         .filter_by(
@@ -1461,7 +1486,9 @@ def _current_alternative_offers(
         )
         .filter(
             InviteSlotOfferDB.expires_at > now,
+            InviteSlotOfferDB.slot_start > now,
             InviteSlotOfferDB.notified_at == request.alternatives_sent_at,
+            ~overlapping_appointment,
         )
         .order_by(InviteSlotOfferDB.slot_start.asc())
         .all()

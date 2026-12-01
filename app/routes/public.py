@@ -3,12 +3,12 @@ from contextlib import contextmanager
 from functools import partial
 
 from fastapi import APIRouter, Request, Response
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, RedirectResponse
 from sqlalchemy.orm import Session
 from starlette.datastructures import State
 
-from app import db
-from app.api_errors import CalendarAvailabilityUnavailable, UnsupportedRecurrence
+from app import db, timezones
+from app.api_errors import CalendarAvailabilityUnavailable, CalendarLinksUnavailable, UnsupportedRecurrence
 from app.api_schemas import (
     ClientInviteAvailabilityRequest,
     ClientInviteAvailabilityResponse,
@@ -237,6 +237,16 @@ def select_client_lesson_alternative(
 @router.get("/lesson-requests/{request_token}/calendar-links", response_model=ClientInviteCalendarLinks)
 def read_client_calendar_links(request_token: str) -> ClientInviteCalendarLinks:
     return get_client_calendar_links(request_token)
+
+
+@router.get("/lesson-requests/{request_token}/calendar/google", include_in_schema=False)
+def open_client_google_calendar(request_token: str, dates: str) -> RedirectResponse:
+    for event in get_client_calendar_links(request_token).google_events:
+        start = timezones.calendar_utc_timestamp(event.start_iso)
+        end = timezones.calendar_utc_timestamp(event.end_iso)
+        if dates == f"{start}/{end}":
+            return RedirectResponse(event.url, status_code=303)
+    raise CalendarLinksUnavailable()
 
 
 @router.get("/calendar/{request_token}.ics", response_class=PlainTextResponse)

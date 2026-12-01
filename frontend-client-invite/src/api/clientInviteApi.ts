@@ -197,7 +197,7 @@ export class FetchClientInviteApi implements ClientInviteApi {
   }
 
   requestLessonSlot(inviteToken: string, slotId: string, idempotencyKey?: string): Promise<LessonRequest> {
-    return this.fetchJson(`/client-invites/${encodeURIComponent(inviteToken)}/lesson-requests`, {
+    return this.fetchLessonRequest(`/client-invites/${encodeURIComponent(inviteToken)}/lesson-requests`, {
       method: "POST",
       body: JSON.stringify({
         slot_id: slotId,
@@ -207,11 +207,11 @@ export class FetchClientInviteApi implements ClientInviteApi {
   }
 
   getLessonRequestStatus(requestToken: string): Promise<LessonRequest> {
-    return this.fetchJson(`/lesson-requests/${encodeURIComponent(requestToken)}`);
+    return this.fetchLessonRequest(`/lesson-requests/${encodeURIComponent(requestToken)}`);
   }
 
   selectAlternativeSlot(requestToken: string, slotId: string, idempotencyKey?: string): Promise<LessonRequest> {
-    return this.fetchJson(`/lesson-requests/${encodeURIComponent(requestToken)}/select-alternative`, {
+    return this.fetchLessonRequest(`/lesson-requests/${encodeURIComponent(requestToken)}/select-alternative`, {
       method: "POST",
       body: JSON.stringify({
         slot_id: slotId,
@@ -222,6 +222,16 @@ export class FetchClientInviteApi implements ClientInviteApi {
 
   getCalendarLinks(requestToken: string): Promise<LessonConfirmation["calendar_links"]> {
     return this.fetchJson(`/lesson-requests/${encodeURIComponent(requestToken)}/calendar-links`);
+  }
+
+  private async fetchLessonRequest(path: string, init?: RequestInit): Promise<LessonRequest> {
+    const { refresh_in_ms: delay, ...request } = await this.fetchJson<LessonRequest & {
+      refresh_in_ms?: number | null;
+    }>(path, init);
+    // Capture a new deadline for every server response without relying on the device clock.
+    return typeof delay === "number" && Number.isFinite(delay)
+      ? { ...request, refreshAt: performance.now() + Math.max(1, delay) }
+      : request;
   }
 
   private async fetchInvite(path: string, init?: RequestInit): Promise<ClientInviteEnvelope> {

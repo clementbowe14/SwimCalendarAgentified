@@ -1270,6 +1270,7 @@ class ClientInviteLessonRequestResponse(BaseModel):
     slot: ClientInviteSlot
     status: ClientInviteRequestStatus
     requested_at_iso: datetime
+    refresh_in_ms: int | None = None
     alternative_slots: list[ClientInviteSlot] = Field(default_factory=list)
     confirmation: Optional[ClientInviteLessonConfirmation] = None
 

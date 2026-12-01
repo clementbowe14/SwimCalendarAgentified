@@ -2185,7 +2185,7 @@ def _promote_alternative_offers(
     if expires_at <= now:
         raise LessonRequestExpired()
     if any(
-        offer.expires_at <= now or (offer.lesson_request_id is not None and offer.slot_start <= now)
+        min(offer.expires_at, offer.slot_start) <= now
         for offer in offers
     ):
         raise AlternativeSlotContextMismatch()
@@ -2218,7 +2218,7 @@ def _promote_alternative_offers(
             offer_kind="alternative",
             message=request.message,
             notified_at=now,
-            expires_at=min(expires_at, offer.slot_start) if request_bound else expires_at,
+            expires_at=min(expires_at, offer.slot_start),
         ))
     return now
 

@@ -306,30 +306,97 @@ test.describe("one-time availability search", () => {
     expect(reads).toBe(readsBeforeExpiry);
   });
 
-  test("keeps the appointment request available after its invite expires", async ({ page }) => {
-    await page.clock.install({ time: new Date("2026-08-27T12:00:00Z") });
-    const requested = { ...createRequestedLesson(rangeResponse.slots[0]), invite_token: serverEnvelope.invite_token };
+  for (const source of ["invite", "request", "alternative"] as const) {
+    test(`checks the open request automatically when the ${source} deadline passes`, async ({ page }) => {
+      await page.clock.install({ time: new Date("2026-08-27T12:00:00Z") });
+      const deadline = "2026-08-27T05:01:00-07:00";
+      const pending = createRequestedLesson(rangeResponse.slots[0]);
+      const original = {
+        ...pending,
+        refresh_in_ms: source === "invite" ? undefined : 60_000,
+        status: source === "alternative" ? "needs_new_times" : "requested",
+        alternative_slots: source === "alternative" ? [rangeResponse.slots[1]] : [],
+      };
+      let releaseStatus = () => {};
+      const statusGate = new Promise<void>((resolve) => { releaseStatus = resolve; });
+      await page.route(apiPattern, (route) => {
+        const path = new URL(route.request().url()).pathname;
+        if (path.endsWith("/availability/search")) return route.fulfill({ json: rangeResponse });
+        if (path.endsWith("/lesson-requests")) return route.fulfill({ json: original });
+        return route.fulfill({ json: {
+          ...serverEnvelope,
+          expires_at_iso: source === "invite" ? deadline : "2026-08-28T12:00:00Z",
+          completed_preferences: { duration_mins: 30, windows: [] },
+        } });
+      });
+      await page.route(`http://127.0.0.1:3109/api/public/lesson-requests/${pending.id}`, async (route) => {
+        await statusGate;
+        return route.fulfill({ json: {
+          ...pending,
+          status: source === "alternative" ? "awaiting_alternatives" : "expired",
+          refresh_in_ms: source === "alternative" ? 86_400_000 : null,
+        } });
+      });
+
+      await page.goto("/?invite_token=server-invite-token");
+      await page.getByRole("button", { name: "Show available times" }).click();
+      await page.getByRole("button", { name: "Request this time" }).click();
+      const previousControl = page.getByRole("button", {
+        name: source === "alternative" ? /Thu, Feb 4 at 4:30 PM/ : "Check confirmation",
+      });
+      try {
+        await expect(previousControl).toBeEnabled();
+        await page.clock.fastForward(61_000);
+        await expect(page.getByRole("status")).toContainText("Checking your request status");
+        await expect(previousControl).toHaveCount(0);
+      } finally {
+        releaseStatus();
+      }
+
+      await expect(page.getByRole("heading", {
+        name: source === "alternative" ? "Waiting for new times" : "Request expired",
+      })).toBeVisible();
+      await expect(page.getByRole("group", { name: "Alternative appointment times" })).toHaveCount(0);
+    });
+  }
+
+  test("rechecks a repeated open deadline without relying on the device clock", async ({ page }) => {
+    await page.clock.install({ time: new Date("2026-08-27T14:00:00Z") });
+    const pending = createRequestedLesson(rangeResponse.slots[0]);
+    let reads = 0;
     await page.route(apiPattern, (route) => {
       const path = new URL(route.request().url()).pathname;
       if (path.endsWith("/availability/search")) return route.fulfill({ json: rangeResponse });
-      if (path.endsWith("/lesson-requests")) return route.fulfill({ json: requested });
+      if (path.endsWith("/lesson-requests")) {
+        return route.fulfill({ json: { ...pending, refresh_in_ms: 60_000 } });
+      }
       return route.fulfill({ json: {
         ...serverEnvelope,
-        expires_at_iso: "2026-08-27T05:01:00-07:00",
+        expires_at_iso: "2026-08-28T12:00:00Z",
         completed_preferences: { duration_mins: 30, windows: [] },
       } });
     });
-    await page.route(`http://127.0.0.1:3109/api/public/lesson-requests/${requested.id}`, (route) =>
-      route.fulfill({ json: { ...requested, status: "needs_new_times", alternative_slots: [rangeResponse.slots[1]] } }),
+    await page.route(`http://127.0.0.1:3109/api/public/lesson-requests/${pending.id}`, (route) =>
+      route.fulfill({ json: ++reads === 1
+        ? { ...pending, refresh_in_ms: 15_000 }
+        : { ...pending, status: "expired", refresh_in_ms: null } }),
     );
 
     await page.goto("/?invite_token=server-invite-token");
     await page.getByRole("button", { name: "Show available times" }).click();
     await page.getByRole("button", { name: "Request this time" }).click();
-    await expect(page.getByRole("heading", { name: "Your appointment request" })).toBeVisible();
-    await page.clock.fastForward(61_000);
-    await page.getByRole("button", { name: "Check confirmation" }).click();
-    await expect(page.getByRole("button", { name: /Thu, Feb 4 at 4:30 PM/ })).toBeVisible();
+    const checkConfirmation = page.getByRole("button", { name: "Check confirmation" });
+    await expect(checkConfirmation).toBeEnabled();
+
+    await page.clock.setSystemTime(new Date("2026-08-27T16:00:00Z"));
+    await page.clock.fastForward(59_000);
+    expect(reads).toBe(0);
+    await page.clock.fastForward(2_000);
+    await expect.poll(() => reads).toBe(1);
+    await expect(checkConfirmation).toBeEnabled();
+    await page.clock.fastForward(16_000);
+    await expect(page.getByRole("heading", { name: "Request expired" })).toBeVisible();
+    expect(reads).toBe(2);
   });
 
   test("keeps the searched dates visible when no times are returned", async ({ page }) => {
