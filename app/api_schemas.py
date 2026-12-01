@@ -1132,8 +1132,8 @@ class ClientInviteLocation(PublicClientInviteLocation):
 
 class ClientInviteIntakeResponse(BaseModel):
     client_name: str
-    phone: str = Field(default="", validation_alias=AliasChoices("phone", "guardian_phone"))
-    email: str = Field(default="", validation_alias=AliasChoices("email", "guardian_email"))
+    phone: str = ""
+    email: str = ""
     notes: str = ""
     location_type: Literal["home", "facility"] = "home"
     location: PublicClientInviteLocation
@@ -1151,6 +1151,9 @@ class ClientInviteIntakeResponse(BaseModel):
 
 class ClientInviteIntake(ClientInviteIntakeResponse):
     client_name: str = Field(min_length=1, max_length=120)
+    # Older bundles spread the envelope and edit its guardian-named fields.
+    phone: str = Field(default="", validation_alias=AliasChoices("guardian_phone", "phone"))
+    email: str = Field(default="", validation_alias=AliasChoices("guardian_email", "email"))
     location: ClientInviteLocation
 
 

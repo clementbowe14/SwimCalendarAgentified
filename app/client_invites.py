@@ -236,6 +236,8 @@ def complete_client_invite_intake(
             ))
             saved.completion = {
                 "fingerprint": fingerprint,
+                "phone": request.phone,
+                "email": request.email,
                 "preferences": ClientInviteCompletedPreferences(
                     duration_mins=request.default_duration_mins,
                     windows=request.availability,
@@ -1066,10 +1068,14 @@ def _project_authoritative_facility_intake(
 
 
 def _intake_response(intake: InviteIntakeDB) -> ClientInviteIntakeResponse:
+    phone, email = intake.guardian_phone, intake.guardian_email
+    if intake.completion is not None:
+        # Delivery corrections update the private contact, while the invite keeps the submitted values.
+        phone, email = intake.completion.get("phone"), intake.completion.get("email")
     return ClientInviteIntakeResponse(
         client_name=intake.client_name,
-        phone=intake.guardian_phone or "",
-        email=intake.guardian_email or "",
+        phone=phone or "",
+        email=email or "",
         notes=intake.notes or "",
         location_type=intake.location_type,
         location=PublicClientInviteLocation(

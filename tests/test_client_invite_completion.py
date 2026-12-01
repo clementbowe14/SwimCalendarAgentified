@@ -123,6 +123,31 @@ def test_new_intake_persists_profile_before_a_request_and_links_future_requests(
         assert session.query(AppointmentDB).filter_by(client_id=client_id).count() == 0
 
 
+def test_older_client_can_edit_contacts_when_spreading_the_whole_draft(api_client, coach_auth_headers):
+    token = _new_link(api_client, coach_auth_headers)
+    path = f"{PUBLIC}/{token}"
+    initial = api_client.get(path).json()["intake"]
+    first = api_client.post(f"{path}/intake", json={
+        **initial,
+        "client_name": "Legacy draft client",
+        "guardian_phone": "+15125550111",
+        "guardian_email": "draft@example.com",
+        "location": {"address": HOME_ADDRESS},
+    })
+    assert first.status_code == 200, first.text
+    draft = first.json()["intake"]
+    assert draft["phone"] == draft["guardian_phone"] == "+15125550111"
+    assert draft["email"] == draft["guardian_email"] == "draft@example.com"
+
+    second = api_client.post(f"{path}/intake", json={
+        **draft, "guardian_phone": "", "guardian_email": "updated@example.com",
+    })
+    assert second.status_code == 200, second.text
+    saved = api_client.get(path).json()["intake"]
+    assert saved["phone"] == saved["guardian_phone"] == ""
+    assert saved["email"] == saved["guardian_email"] == "updated@example.com"
+
+
 def test_existing_client_uses_provider_location_and_replay_does_not_overwrite_edits(
     api_client, coach_auth_headers, assert_public_payload_safe, monkeypatch,
 ):
@@ -187,6 +212,37 @@ def test_existing_client_uses_provider_location_and_replay_does_not_overwrite_ed
     assert current["revision"] == updated["revision"] + 1
     assert current["availability"] == updated["availability"]
     geocode.assert_not_called()
+
+
+def test_completion_replay_keeps_submitted_contact_after_private_delivery_edit(api_client, coach_auth_headers):
+    api, headers = api_client, coach_auth_headers
+    token = _new_link(api, headers)
+    submitted = _provider_location()
+    first = _complete(api, token, submitted)
+    assert first.status_code == 200, first.text
+    queued = api.post(
+        f"{INVITES}/{token}/notifications",
+        headers={**headers, "Idempotency-Key": "intake-edit-contact-test"},
+    )
+    assert queued.status_code == 202, queued.text
+    delivery = queued.json()["email_delivery"]
+    assert delivery["status"] == "skipped"
+    corrected_address = "private-correction@example.com"
+    corrected = api.put(f"/api/coach/email-deliveries/{delivery['id']}/contact",
+                        headers=headers, json={"email": corrected_address})
+    assert corrected.status_code == 200, corrected.text
+    assert corrected.json()["status"] == "queued"
+    with db.SessionLocal() as session:
+        client_id = session.get(InviteTokenDB, token).client_id
+        intake = session.query(InviteIntakeDB).filter_by(invite_token=token).one()
+        assert intake.guardian_email == corrected_address
+        assert session.get(ClientDB, client_id).email == corrected_address
+
+    replay = _complete(api, token, submitted)
+    reopened = api.get(f"{PUBLIC}/{token}")
+    assert replay.status_code == reopened.status_code == 200
+    assert replay.json() == reopened.json() == first.json()
+    assert corrected_address not in replay.text
 
 
 @pytest.mark.parametrize("existing_client", [None, "client_sofia"])

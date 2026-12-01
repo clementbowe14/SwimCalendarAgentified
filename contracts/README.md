@@ -28,7 +28,8 @@ started with `SWIM_ENABLE_DEMO_DATA=true`, the seeded invite token is `invite_so
 Intake completion saves the provider-owned client profile and its availability before appointment
 selection. A matching retry returns the completed invite. A different submission receives
 `INTAKE_ALREADY_COMPLETED`. The completion request uses generic phone and email fields. The draft
-and envelope retain the older guardian aliases for older client bundles.
+and envelope retain the older guardian aliases for older client bundles. If a draft submits both
+versions of a contact field, the older alias carries the edit from that bundle.
 
 Calendar clients can download `GET /calendar/{request_token}.ics` after the request is confirmed.
 OpenAPI marks `/invites`, `/requests`, and `/client-invites/{token}/slots` as deprecated.

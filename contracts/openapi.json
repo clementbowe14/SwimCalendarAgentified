@@ -721,9 +721,14 @@
             "title": "Client Name",
             "type": "string"
           },
-          "email": {
+          "guardian_email": {
             "default": "",
-            "title": "Email",
+            "title": "Guardian Email",
+            "type": "string"
+          },
+          "guardian_phone": {
+            "default": "",
+            "title": "Guardian Phone",
             "type": "string"
           },
           "location": {
@@ -741,11 +746,6 @@
           "notes": {
             "default": "",
             "title": "Notes",
-            "type": "string"
-          },
-          "phone": {
-            "default": "",
-            "title": "Phone",
             "type": "string"
           }
         },
