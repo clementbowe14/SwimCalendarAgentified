@@ -49,6 +49,8 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
   );
   const [bootstrapError, setBootstrapError] = useState("");
   const [bootstrapAttempt, setBootstrapAttempt] = useState(0);
+  const [expiredInviteAt, setExpiredInviteAt] = useState<string | null>(null);
+  const inviteExpiry = dataMode === "http" ? envelope?.expires_at_iso : undefined;
   const stepTitleRef = useRef<HTMLHeadingElement>(null);
   const previousStepRef = useRef<InviteStep>(flow.step);
   const previousRequestStatusRef = useRef<RequestStatus | null>(lessonRequest?.status ?? null);
@@ -90,6 +92,31 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
   }, [api, bootstrapAttempt, dataMode, inviteToken]);
 
   useEffect(() => {
+    if (!inviteExpiry) return;
+    // The invite API also returns UTC timestamps without an explicit offset.
+    const expiryIso = /(?:Z|[+-]\d{2}:\d{2})$/i.test(inviteExpiry) ? inviteExpiry : inviteExpiry + "Z";
+    const expiresAt = Date.parse(expiryIso);
+    if (!Number.isFinite(expiresAt)) return;
+
+    let timer: number | undefined;
+    const checkExpiry = () => {
+      window.clearTimeout(timer);
+      const remaining = expiresAt - Date.now();
+      if (remaining <= 0) {
+        setExpiredInviteAt(inviteExpiry);
+      } else {
+        timer = window.setTimeout(checkExpiry, Math.min(remaining, 2_147_483_647));
+      }
+    };
+    checkExpiry();
+    document.addEventListener("visibilitychange", checkExpiry);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", checkExpiry);
+    };
+  }, [inviteExpiry]);
+
+  useEffect(() => {
     const didStepChange = previousStepRef.current !== flow.step;
     const requestStatus = lessonRequest?.status ?? null;
     const didRequestStatusChange = previousRequestStatusRef.current !== requestStatus;
@@ -104,10 +131,13 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
     return () => window.cancelAnimationFrame(frame);
   }, [flow.step, lessonRequest?.status]);
 
-  if (bootstrapStatus !== "ready" || !envelope || !intake) {
+  const screenStatus = bootstrapStatus === "ready" && inviteExpiry === expiredInviteAt && !lessonRequest
+    ? "invite-expired"
+    : bootstrapStatus;
+  if (screenStatus !== "ready" || !envelope || !intake) {
     return (
       <BootstrapScreen
-        status={bootstrapStatus}
+        status={screenStatus}
         error={bootstrapError}
         onRetry={() => setBootstrapAttempt((attempt) => attempt + 1)}
       />

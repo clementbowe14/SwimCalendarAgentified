@@ -117,6 +117,8 @@ test("client invite intake and request creation use the public invite routes", a
   assert.equal(calls[1].url, "http://api.test/api/public/client-invites/invite_sofia_0826/lesson-requests");
   assert.equal(calls[0].init?.credentials, "omit");
   assert.equal(calls[1].init?.credentials, "omit");
+  assert.equal(calls[0].init?.redirect, "error");
+  assert.equal(calls[1].init?.redirect, "error");
   assert.deepEqual(JSON.parse(String(calls[0].init?.body)), {
     ...intake, guardian_phone: intake.phone, guardian_email: intake.email,
   });
@@ -148,6 +150,7 @@ test("completes intake with token-scoped details and preferences", async () => {
   assert.equal(calls[0].url, "http://api.test/api/public/client-invites/invite%2Fwith%20spaces/intake/complete");
   assert.equal(calls[0].init?.method, "POST");
   assert.equal(calls[0].init?.credentials, "omit");
+  assert.equal(calls[0].init?.redirect, "error");
   assert.equal(calls[0].init?.referrerPolicy, "no-referrer");
   assert.deepEqual(JSON.parse(String(calls[0].init?.body)), {
     name: "Sofia Martinez",

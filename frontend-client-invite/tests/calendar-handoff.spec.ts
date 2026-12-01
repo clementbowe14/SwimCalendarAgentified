@@ -17,7 +17,11 @@ async function setup(page: Page, weekly = false) {
     if (path.endsWith("/lesson-requests")) return route.fulfill({ json: request });
     if (path.includes("/lesson-requests/")) return route.fulfill(failRefresh ? { status: 503, json: { error: { message: "Status refresh unavailable", code: "UNAVAILABLE" } } } : { json: request });
     return route.fulfill({
-      json: { ...inviteEnvelope, completed_preferences: { duration_mins: inviteEnvelope.preferred_duration_mins, windows: [] } },
+      json: {
+        ...inviteEnvelope,
+        expires_at_iso: new Date(Date.now() + 24 * 60 * 60 * 1_000).toISOString(),
+        completed_preferences: { duration_mins: inviteEnvelope.preferred_duration_mins, windows: [] },
+      },
     });
   });
   await page.goto("/?invite_token=bearer-secret");

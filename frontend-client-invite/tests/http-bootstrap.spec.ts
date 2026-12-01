@@ -11,7 +11,7 @@ const serverEnvelope: ClientInviteEnvelope = {
   service_location: {
     address: "500 Provider Plaza",
   },
-  expires_at_iso: "2027-01-01T00:00:00Z",
+  expires_at_iso: new Date(Date.now() + 24 * 60 * 60 * 1_000).toISOString(),
   preferred_duration_mins: 60,
   allowed_durations_mins: [30, 60],
   completed_preferences: null,
@@ -280,6 +280,56 @@ test.describe("one-time availability search", () => {
     const alternative = page.getByRole("button", { name: /Sat, Jan 30 at 10:15 AM/ });
     await expect(alternative).toContainText("30 min · 42 Server Lane");
     await expect(alternative).not.toContainText(/travel|buffer|distance|weekly/i);
+  });
+
+  test("hides saved intake when an idle invitation expires", async ({ page }) => {
+    await page.clock.install({ time: new Date("2026-08-27T12:00:00Z") });
+    let reads = 0;
+    await page.route(apiPattern, (route) => {
+      reads++;
+      return route.fulfill({ json: {
+        ...serverEnvelope,
+        expires_at_iso: "2026-08-27T12:01:00.123456",
+        completed_preferences: { duration_mins: 30, windows: [] },
+      } });
+    });
+
+    await page.goto("/?invite_token=server-invite-token");
+    const saved = page.getByRole("region", { name: "Saved details" });
+    await expect(saved.getByText("Avery Chen", { exact: true })).toBeVisible();
+    await expect(saved.getByText("42 Server Lane", { exact: true })).toBeVisible();
+    const readsBeforeExpiry = reads;
+    await page.clock.fastForward(61_000);
+    await expect(page.getByRole("heading", { name: "Invitation expired" })).toBeVisible();
+    await expect(saved).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Show available times" })).toHaveCount(0);
+    expect(reads).toBe(readsBeforeExpiry);
+  });
+
+  test("keeps the appointment request available after its invite expires", async ({ page }) => {
+    await page.clock.install({ time: new Date("2026-08-27T12:00:00Z") });
+    const requested = { ...createRequestedLesson(rangeResponse.slots[0]), invite_token: serverEnvelope.invite_token };
+    await page.route(apiPattern, (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path.endsWith("/availability/search")) return route.fulfill({ json: rangeResponse });
+      if (path.endsWith("/lesson-requests")) return route.fulfill({ json: requested });
+      return route.fulfill({ json: {
+        ...serverEnvelope,
+        expires_at_iso: "2026-08-27T05:01:00-07:00",
+        completed_preferences: { duration_mins: 30, windows: [] },
+      } });
+    });
+    await page.route(`http://127.0.0.1:3109/api/public/lesson-requests/${requested.id}`, (route) =>
+      route.fulfill({ json: { ...requested, status: "needs_new_times", alternative_slots: [rangeResponse.slots[1]] } }),
+    );
+
+    await page.goto("/?invite_token=server-invite-token");
+    await page.getByRole("button", { name: "Show available times" }).click();
+    await page.getByRole("button", { name: "Request this time" }).click();
+    await expect(page.getByRole("heading", { name: "Your appointment request" })).toBeVisible();
+    await page.clock.fastForward(61_000);
+    await page.getByRole("button", { name: "Check confirmation" }).click();
+    await expect(page.getByRole("button", { name: /Thu, Feb 4 at 4:30 PM/ })).toBeVisible();
   });
 
   test("keeps the searched dates visible when no times are returned", async ({ page }) => {

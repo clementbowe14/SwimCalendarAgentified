@@ -242,6 +242,7 @@ export class FetchClientInviteApi implements ClientInviteApi {
     const response = await fetch(`${this.baseUrl}${path}`, {
       ...init,
       credentials: "omit",
+      redirect: "error",
       referrerPolicy: "no-referrer",
       headers: {
         "content-type": "application/json",

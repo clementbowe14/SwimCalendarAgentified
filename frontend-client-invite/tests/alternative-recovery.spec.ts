@@ -14,6 +14,7 @@ const otherStaleSlot = {
 const pending = createRequestedLesson(originalSlot);
 const completedInvite = {
   ...inviteEnvelope,
+  expires_at_iso: new Date(Date.now() + 24 * 60 * 60 * 1_000).toISOString(),
   completed_preferences: { duration_mins: inviteEnvelope.preferred_duration_mins, windows: [] },
 };
 const statusUrl = `${apiUrl}/lesson-requests/${pending.id}`;
