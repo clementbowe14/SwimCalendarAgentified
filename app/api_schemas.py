@@ -5,7 +5,10 @@ import re
 import unicodedata
 from typing import Annotated, Literal, Optional
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
+from pydantic import (
+    AliasChoices, AwareDatetime, BaseModel, ConfigDict, EmailStr, Field,
+    computed_field, field_validator, model_validator,
+)
 
 from app import timezones
 from app.models import SlotFeasibilityEvidence
@@ -1129,16 +1132,39 @@ class ClientInviteLocation(PublicClientInviteLocation):
 
 class ClientInviteIntakeResponse(BaseModel):
     client_name: str
-    guardian_phone: str = ""
-    guardian_email: str = ""
+    phone: str = Field(default="", validation_alias=AliasChoices("phone", "guardian_phone"))
+    email: str = Field(default="", validation_alias=AliasChoices("email", "guardian_email"))
     notes: str = ""
     location_type: Literal["home", "facility"] = "home"
     location: PublicClientInviteLocation
+
+    @computed_field(deprecated="Use phone.")
+    @property
+    def guardian_phone(self) -> str:
+        return self.phone
+
+    @computed_field(deprecated="Use email.")
+    @property
+    def guardian_email(self) -> str:
+        return self.email
 
 
 class ClientInviteIntake(ClientInviteIntakeResponse):
     client_name: str = Field(min_length=1, max_length=120)
     location: ClientInviteLocation
+
+
+class ClientInviteCompletion(CoachClientMutation):
+    @model_validator(mode="after")
+    def validate_provider_location(self) -> "ClientInviteCompletion":
+        if self.location_mode == "service_location" and self.client_location is not None:
+            raise ValueError("Choose the provider location or enter your own address.")
+        return self
+
+
+class ClientInviteCompletedPreferences(BaseModel):
+    duration_mins: int
+    windows: list[CoachClientAvailabilityWindowMutation]
 
 
 class ClientInviteEnvelopeResponse(BaseModel):
@@ -1149,6 +1175,7 @@ class ClientInviteEnvelopeResponse(BaseModel):
     service_location: PublicAppointmentAddress | None = None
     expires_at_iso: datetime
     intake: ClientInviteIntakeResponse
+    completed_preferences: ClientInviteCompletedPreferences | None = None
     preferred_duration_mins: int
     allowed_durations_mins: list[int]
 

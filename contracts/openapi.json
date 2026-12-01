@@ -530,6 +530,112 @@
         "title": "ClientInviteCalendarLinks",
         "type": "object"
       },
+      "ClientInviteCompletedPreferences": {
+        "properties": {
+          "duration_mins": {
+            "title": "Duration Mins",
+            "type": "integer"
+          },
+          "windows": {
+            "items": {
+              "$ref": "#/components/schemas/CoachClientAvailabilityWindowMutation"
+            },
+            "title": "Windows",
+            "type": "array"
+          }
+        },
+        "required": [
+          "duration_mins",
+          "windows"
+        ],
+        "title": "ClientInviteCompletedPreferences",
+        "type": "object"
+      },
+      "ClientInviteCompletion": {
+        "additionalProperties": false,
+        "properties": {
+          "availability": {
+            "items": {
+              "$ref": "#/components/schemas/CoachClientAvailabilityWindowMutation"
+            },
+            "maxItems": 64,
+            "title": "Availability",
+            "type": "array"
+          },
+          "client_location": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CoachClientLocationMutation"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "default_duration_mins": {
+            "maximum": 240.0,
+            "minimum": 15.0,
+            "multipleOf": 15.0,
+            "title": "Default Duration Mins",
+            "type": "integer"
+          },
+          "email": {
+            "anyOf": [
+              {
+                "format": "email",
+                "maxLength": 254,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Email"
+          },
+          "location_mode": {
+            "enum": [
+              "client_location",
+              "service_location"
+            ],
+            "title": "Location Mode",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "notes": {
+            "maxLength": 4000,
+            "title": "Notes",
+            "type": "string"
+          },
+          "phone": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Phone"
+          }
+        },
+        "required": [
+          "name",
+          "phone",
+          "email",
+          "notes",
+          "location_mode",
+          "default_duration_mins",
+          "availability"
+        ],
+        "title": "ClientInviteCompletion",
+        "type": "object"
+      },
       "ClientInviteEnvelopeResponse": {
         "properties": {
           "allowed_durations_mins": {
@@ -542,6 +648,16 @@
           "business_name": {
             "title": "Business Name",
             "type": "string"
+          },
+          "completed_preferences": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ClientInviteCompletedPreferences"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "expires_at_iso": {
             "format": "date-time",
@@ -605,14 +721,9 @@
             "title": "Client Name",
             "type": "string"
           },
-          "guardian_email": {
+          "email": {
             "default": "",
-            "title": "Guardian Email",
-            "type": "string"
-          },
-          "guardian_phone": {
-            "default": "",
-            "title": "Guardian Phone",
+            "title": "Email",
             "type": "string"
           },
           "location": {
@@ -631,6 +742,11 @@
             "default": "",
             "title": "Notes",
             "type": "string"
+          },
+          "phone": {
+            "default": "",
+            "title": "Phone",
+            "type": "string"
           }
         },
         "required": [
@@ -646,13 +762,20 @@
             "title": "Client Name",
             "type": "string"
           },
-          "guardian_email": {
+          "email": {
             "default": "",
+            "title": "Email",
+            "type": "string"
+          },
+          "guardian_email": {
+            "deprecated": true,
+            "readOnly": true,
             "title": "Guardian Email",
             "type": "string"
           },
           "guardian_phone": {
-            "default": "",
+            "deprecated": true,
+            "readOnly": true,
             "title": "Guardian Phone",
             "type": "string"
           },
@@ -672,11 +795,18 @@
             "default": "",
             "title": "Notes",
             "type": "string"
+          },
+          "phone": {
+            "default": "",
+            "title": "Phone",
+            "type": "string"
           }
         },
         "required": [
           "client_name",
-          "location"
+          "location",
+          "guardian_phone",
+          "guardian_email"
         ],
         "title": "ClientInviteIntakeResponse",
         "type": "object"
@@ -2039,6 +2169,22 @@
           "clients"
         ],
         "title": "CoachClientListResponse",
+        "type": "object"
+      },
+      "CoachClientLocationMutation": {
+        "additionalProperties": false,
+        "properties": {
+          "address": {
+            "maxLength": 300,
+            "minLength": 1,
+            "title": "Address",
+            "type": "string"
+          }
+        },
+        "required": [
+          "address"
+        ],
+        "title": "CoachClientLocationMutation",
         "type": "object"
       },
       "CoachClientLocationResponse": {
@@ -7833,6 +7979,108 @@
           }
         },
         "summary": "Submit Client Intake",
+        "tags": [
+          "public"
+        ]
+      }
+    },
+    "/api/public/client-invites/{token}/intake/complete": {
+      "post": {
+        "operationId": "complete_client_intake_api_public_client_invites__token__intake_complete_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "token",
+            "required": true,
+            "schema": {
+              "title": "Token",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClientInviteCompletion"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClientInviteEnvelopeResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The intake location or duration could not be used."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The invitation is unavailable."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The intake already completed or provider location is unavailable."
+          },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The invitation expired."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The client details or availability are invalid."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The intake could not be saved."
+          }
+        },
+        "summary": "Complete Client Intake",
         "tags": [
           "public"
         ]

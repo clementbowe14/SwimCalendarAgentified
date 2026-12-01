@@ -4,9 +4,10 @@ import hashlib
 import json
 from collections.abc import Callable
 from typing import Optional
+from uuid import uuid4
 
 from pydantic import ValidationError
-from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app import db, timezones, tools
@@ -21,6 +22,7 @@ from app.api_errors import (
     GeocodingFailed as GeocodingFailedApiError,
     IdempotencyConflict,
     InvalidSchedulingRequest,
+    InviteNotFound,
     LessonRequestExpired,
     ProviderSetupRequired,
     ResourceNotFound,
@@ -45,6 +47,8 @@ from app.api_schemas import (
     ClientInviteAvailabilityRangeResponse,
     ClientInviteAvailabilityWindow,
     ClientInviteCalendarLinks,
+    ClientInviteCompletedPreferences,
+    ClientInviteCompletion,
     ClientInviteEnvelopeResponse,
     ClientInviteIntake,
     ClientInviteIntakeResponse,
@@ -55,6 +59,7 @@ from app.api_schemas import (
     ClientInviteLocation,
     ClientInviteSlot,
     ClientInviteUnavailableWindow,
+    CoachClientLocationResponse,
     PublicAppointmentAddress,
     PublicAvailabilitySearchRequest,
     PublicAvailabilitySearchResponse,
@@ -66,7 +71,10 @@ from app.api_schemas import (
     PublicTimeSlotResponse,
 )
 from app.availability_search import AvailabilityRange, search_one_time_availability
-from app.models import AppointmentDB, InviteIntakeDB, InviteSlotOfferDB, LessonRequestDB, LocationInfo, TimeSlotDTO
+from app.models import (
+    AppointmentDB, ClientAvailabilityWindowDB, ClientDB, InviteIntakeDB, InviteSlotOfferDB,
+    InviteTokenDB, LessonRequestDB, LocationInfo, TimeSlotDTO,
+)
 from app.provider_settings import (
     ProviderConfiguration,
     ProviderNotFound,
@@ -81,6 +89,7 @@ from app.public_tokens import (
     InviteContext,
     LessonRequestRecord,
     create_lesson_request,
+    invite_context,
     is_range_slot_offer,
     require_active_invite,
     require_active_lesson_request_invite,
@@ -112,7 +121,7 @@ _CONTROL_EXCEPTIONS = (asyncio.CancelledError, KeyboardInterrupt, SystemExit, Ge
 
 def get_client_invite_envelope(invite_token: str) -> ClientInviteEnvelopeResponse:
     invite = resolve_invite(invite_token)
-    return _envelope_response(invite, _load_or_default_intake(invite))
+    return _envelope_response(invite, *_load_or_default_intake(invite))
 
 
 def get_legacy_invite(invite_token: str) -> PublicInviteResponse:
@@ -144,25 +153,166 @@ def submit_client_invite_intake(
         raise InvalidSchedulingRequest("Enter a home pool address.")
     with db.SessionLocal.begin() as session:
         require_active_invite(session, invite.token, instructor_id=invite.instructor_id, lock=True)
-        existing = session.query(InviteIntakeDB).filter_by(invite_token=invite.token).first()
-        if existing is None:
-            existing = InviteIntakeDB(id=_intake_id(invite.token), invite_token=invite.token)
-            session.add(existing)
-        existing.client_name = intake.client_name
-        existing.guardian_phone = intake.guardian_phone
-        existing.guardian_email = intake.guardian_email
-        existing.notes = intake.notes
-        existing.location_type = intake.location_type
-        existing.location_address = intake.location.address
-        existing.lat = intake.location.lat
-        existing.lng = intake.location.lng
-        existing.is_instructor_facility = intake.location.is_instructor_facility
-        existing.updated_at = datetime.datetime.utcnow()
+        existing = _find_intake(session, invite.token)
+        if existing is not None and existing.completion is not None:
+            return _saved_intake_envelope(invite, existing)
+        existing = _store_intake(session, invite.token, existing, intake)
         session.flush()
         # The intake write may have waited on a row lock while the invite expired.
         require_active_invite(session, invite.token, instructor_id=invite.instructor_id)
         public_intake = _intake_response(existing)
     return _envelope_response(invite, public_intake)
+
+
+def complete_client_invite_intake(
+    token: str, request: ClientInviteCompletion,
+) -> ClientInviteEnvelopeResponse:
+    fingerprint = hashlib.sha256(json.dumps(
+        request.model_dump(mode="json"), sort_keys=True, separators=(",", ":"),
+    ).encode()).hexdigest()
+    try:
+        with db.SessionLocal() as session:
+            invite = require_active_invite(session, token)
+            current = invite_context(session, invite)
+            prior = _find_intake(session, token)
+            if prior is not None and prior.completion is not None:
+                return _saved_intake_envelope(current, prior, fingerprint)
+            _linked_intake_client(session, invite, lock=False)
+            _require_completion_settings(current, request)
+
+        # A routing request can wait on the network. Take write locks after it returns.
+        client_location = _geocode_intake_address(request.client_location.address) if request.client_location else None
+        with db.SessionLocal.begin() as session:
+            invite = require_active_invite(session, token, instructor_id=current.instructor_id, lock=True)
+            current = invite_context(session, invite)
+            prior = _find_intake(session, token)
+            if prior is not None and prior.completion is not None:
+                return _saved_intake_envelope(current, prior, fingerprint)
+            _require_completion_settings(current, request)
+
+            client = _linked_intake_client(session, invite, lock=True)
+            if client is None:
+                client = ClientDB(id=f"client_{uuid4().hex}", instructor_id=invite.instructor_id, revision=1)
+                session.add(client)
+                invite.client = client
+            else:
+                client.revision += 1
+            client.name = request.name
+            client.phone = request.phone
+            client.email = request.email
+            client.notes = request.notes
+            client.location_mode = request.location_mode
+            client.default_location_address = client_location.address if client_location else None
+            client.default_lat = client_location.lat if client_location else None
+            client.default_lng = client_location.lng if client_location else None
+            client.default_duration_mins = request.default_duration_mins
+            client.availability_windows = [
+                ClientAvailabilityWindowDB(
+                    id=f"window_{uuid4().hex}",
+                    instructor_id=invite.instructor_id,
+                    day_mask=sum(1 << PROVIDER_WEEKDAYS.index(day) for day in window.days),
+                    start_time=datetime.time.fromisoformat(window.start_time),
+                    end_time=datetime.time.fromisoformat(window.end_time),
+                    position=position,
+                )
+                for position, window in enumerate(request.availability)
+            ]
+
+            at_service = client_location is None
+            location = current.service_location if at_service else client_location
+            assert location is not None  # The settings check requires a provider location in service mode.
+            saved = _store_intake(session, token, prior, ClientInviteIntake(
+                client_name=request.name,
+                phone=request.phone or "",
+                email=request.email or "",
+                notes=request.notes,
+                location_type="facility" if at_service else "home",
+                location=ClientInviteLocation(
+                    address=location.address,
+                    lat=location.lat,
+                    lng=location.lng,
+                    is_instructor_facility=at_service,
+                ),
+            ))
+            saved.completion = {
+                "fingerprint": fingerprint,
+                "preferences": ClientInviteCompletedPreferences(
+                    duration_mins=request.default_duration_mins,
+                    windows=request.availability,
+                ).model_dump(mode="json"),
+            }
+            session.flush()
+            # A profile or availability row can block the flush past the invite expiry.
+            require_active_invite(session, token, instructor_id=invite.instructor_id)
+            return _saved_intake_envelope(current, saved)
+    except SQLAlchemyError:
+        raise ApiException("INTAKE_UNAVAILABLE", "We couldn’t save these details. Try again.", 503) from None
+
+
+def _require_completion_settings(invite: InviteContext, request: ClientInviteCompletion) -> None:
+    if request.default_duration_mins not in invite.allowed_durations_mins:
+        raise InvalidSchedulingRequest("Choose one of the available session lengths.")
+    if request.location_mode == "service_location" and invite.service_location is None:
+        raise ProviderSetupRequired(public=True)
+
+
+def _geocode_intake_address(address: str) -> CoachClientLocationResponse:
+    if address.casefold() == HOME_POOL_ADDRESS_PROMPT.casefold():
+        raise InvalidSchedulingRequest("Enter an appointment address.")
+    try:
+        lat, lng = tools.routing_provider.geocode(address)
+        return CoachClientLocationResponse(address=address, lat=lat, lng=lng)
+    except (GeocodeFailed, ValidationError):
+        raise GeocodingFailedApiError({"field": "client_location.address"}) from None
+    except RoutingProviderNotConfigured:
+        raise RoutingConfigurationError() from None
+    except RoutingTimeout:
+        raise RoutingTimeoutApiError() from None
+    except (RoutingProviderUnavailable, RouteEstimateFailed):
+        raise RoutingProviderUnavailableApiError() from None
+
+
+def _linked_intake_client(session: Session, invite: InviteTokenDB, *, lock: bool) -> ClientDB | None:
+    if invite.client_id is None:
+        return None
+    query = session.query(ClientDB).filter_by(
+        id=invite.client_id, instructor_id=invite.instructor_id, status="active",
+    )
+    client = (query.with_for_update(of=ClientDB, key_share=True) if lock else query).one_or_none()
+    if client is None:
+        raise InviteNotFound()
+    return client
+
+
+def _find_intake(session: Session, token: str) -> InviteIntakeDB | None:
+    return session.query(InviteIntakeDB).filter_by(invite_token=token).one_or_none()
+
+
+def _store_intake(
+    session: Session, token: str, saved: InviteIntakeDB | None, intake: ClientInviteIntake,
+) -> InviteIntakeDB:
+    if saved is None:
+        saved = InviteIntakeDB(id=_intake_id(token), invite_token=token)
+        session.add(saved)
+    saved.client_name = intake.client_name
+    saved.guardian_phone = intake.phone
+    saved.guardian_email = intake.email
+    saved.notes = intake.notes
+    saved.location_type = intake.location_type
+    saved.location_address = intake.location.address
+    saved.lat = intake.location.lat
+    saved.lng = intake.location.lng
+    saved.is_instructor_facility = intake.location.is_instructor_facility
+    saved.updated_at = datetime.datetime.utcnow()
+    return saved
+
+
+def _saved_intake_envelope(
+    invite: InviteContext, intake: InviteIntakeDB, fingerprint: str | None = None,
+) -> ClientInviteEnvelopeResponse:
+    if fingerprint is not None and intake.completion["fingerprint"] != fingerprint:
+        raise ApiException("INTAKE_ALREADY_COMPLETED", "These details have already been saved.", 409)
+    return _envelope_response(invite, _intake_response(intake), _completed_preferences(intake))
 
 
 def search_client_invite_slots(
@@ -838,19 +988,31 @@ def _require_public_provider_setup(instructor_id: str) -> ProviderConfiguration:
         raise ProviderSetupRequired(public=True) from exc
 
 
-def _load_or_default_intake(invite: InviteContext) -> ClientInviteIntakeResponse:
+def _load_or_default_intake(
+    invite: InviteContext,
+) -> tuple[ClientInviteIntakeResponse, ClientInviteCompletedPreferences | None]:
     with db.SessionLocal() as session:
         require_active_invite(session, invite.token, instructor_id=invite.instructor_id)
-        intake = session.query(InviteIntakeDB).filter_by(invite_token=invite.token).first()
-        if intake:
-            return _intake_response(intake)
+        intake = _find_intake(session, invite.token)
+        if intake is not None:
+            return _intake_response(intake), _completed_preferences(intake)
     return ClientInviteIntakeResponse(
         client_name="",
         location=PublicClientInviteLocation(address=HOME_POOL_ADDRESS_PROMPT),
-    )
+    ), None
 
 
-def _envelope_response(invite: InviteContext, intake: ClientInviteIntakeResponse) -> ClientInviteEnvelopeResponse:
+def _completed_preferences(intake: InviteIntakeDB) -> ClientInviteCompletedPreferences | None:
+    if intake.completion is None:
+        return None
+    return ClientInviteCompletedPreferences.model_validate(intake.completion["preferences"])
+
+
+def _envelope_response(
+    invite: InviteContext,
+    intake: ClientInviteIntakeResponse,
+    completed_preferences: ClientInviteCompletedPreferences | None = None,
+) -> ClientInviteEnvelopeResponse:
     if intake.location_type == "facility" or intake.location.is_instructor_facility:
         intake = intake.model_copy(update={
             "location_type": "facility",
@@ -866,6 +1028,7 @@ def _envelope_response(invite: InviteContext, intake: ClientInviteIntakeResponse
         service_location=_public_service_location(invite),
         expires_at_iso=invite.expires_at,
         intake=intake,
+        completed_preferences=completed_preferences,
         preferred_duration_mins=invite.preferred_duration_mins,
         allowed_durations_mins=list(invite.allowed_durations_mins),
     )
@@ -905,8 +1068,8 @@ def _project_authoritative_facility_intake(
 def _intake_response(intake: InviteIntakeDB) -> ClientInviteIntakeResponse:
     return ClientInviteIntakeResponse(
         client_name=intake.client_name,
-        guardian_phone=intake.guardian_phone or "",
-        guardian_email=intake.guardian_email or "",
+        phone=intake.guardian_phone or "",
+        email=intake.guardian_email or "",
         notes=intake.notes or "",
         location_type=intake.location_type,
         location=PublicClientInviteLocation(

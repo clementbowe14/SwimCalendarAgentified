@@ -9,9 +9,10 @@ from app.api_errors import (
     LessonRequestNotFound, SlotOfferNotFound,
 )
 from app.config import demo_data_access_enabled_from_env
-from app.models import InstructorDB, InviteSlotOfferDB, InviteTokenDB, LessonRequestDB, ProviderAccountDB
+from app.models import ClientDB, InstructorDB, InviteSlotOfferDB, InviteTokenDB, LessonRequestDB, ProviderAccountDB
 from app.provider_settings import ProviderLocation, ProviderNotFound, load_provider_configuration
 from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.orm import Session
 
 
 @dataclass(frozen=True)
@@ -63,32 +64,32 @@ def is_range_slot_offer(slot_id: str | None) -> bool:
 
 
 def resolve_invite(token: str) -> InviteContext:
-    session = db.SessionLocal()
+    with db.SessionLocal() as session:
+        return invite_context(session, require_active_invite(session, token))
+
+
+def invite_context(session: Session, invite: InviteTokenDB) -> InviteContext:
     try:
-        invite = require_active_invite(session, token)
-        try:
-            provider = load_provider_configuration(invite.instructor_id)
-        except ProviderNotFound as exc:
-            raise InviteNotFound() from exc
-        instructor_name = provider.display_name or "Provider"
-        allowed_durations = _parse_durations(invite.allowed_durations_mins)
-        preferred_duration = provider.default_duration_mins or allowed_durations[0]
-        if preferred_duration not in allowed_durations:
-            allowed_durations = (*allowed_durations, preferred_duration)
-        return InviteContext(
-            token=invite.token,
-            instructor_id=invite.instructor_id,
-            instructor_name=instructor_name,
-            business_name=provider.business_name or instructor_name,
-            location_label="Client pool",
-            service_name=provider.service_name,
-            service_location=provider.service_location,
-            preferred_duration_mins=preferred_duration,
-            allowed_durations_mins=allowed_durations,
-            expires_at=invite.expires_at,
-        )
-    finally:
-        session.close()
+        provider = load_provider_configuration(invite.instructor_id, session=session)
+    except ProviderNotFound:
+        raise InviteNotFound() from None
+    instructor_name = provider.display_name or "Provider"
+    allowed_durations = _parse_durations(invite.allowed_durations_mins)
+    preferred_duration = provider.default_duration_mins or allowed_durations[0]
+    if preferred_duration not in allowed_durations:
+        allowed_durations = (*allowed_durations, preferred_duration)
+    return InviteContext(
+        token=invite.token,
+        instructor_id=invite.instructor_id,
+        instructor_name=instructor_name,
+        business_name=provider.business_name or instructor_name,
+        location_label="Client pool",
+        service_name=provider.service_name,
+        service_location=provider.service_location,
+        preferred_duration_mins=preferred_duration,
+        allowed_durations_mins=allowed_durations,
+        expires_at=invite.expires_at,
+    )
 
 
 def require_active_invite(
@@ -174,11 +175,17 @@ def create_lesson_request(
         if original_slot_offer_id is not None:
             offer = require_active_search_offer(session, invite_token, instructor_id, original_slot_offer_id)
         capped_expires_at = _request_expires_at(invite, expires_at)
+        client_id = None
+        if invite.client_id is not None:
+            client_id = session.query(ClientDB.id).filter_by(
+                id=invite.client_id, instructor_id=instructor_id, status="active",
+            ).scalar()
         request = LessonRequestDB(
             id=f"lr_{uuid4().hex[:12]}",
             request_token=f"req_{uuid4().hex[:12]}",
             invite_token=invite_token,
             instructor_id=instructor_id,
+            client_id=client_id,
             client_name=client_name,
             client_address=client_address,
             requested_date=requested_date,

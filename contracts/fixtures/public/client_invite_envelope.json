@@ -5,10 +5,12 @@
     60
   ],
   "business_name": "Swim Command",
+  "completed_preferences": null,
   "expires_at_iso": "2026-09-27T16:20:44",
   "instructor_name": "Coach Sarah",
   "intake": {
     "client_name": "Sofia Martinez",
+    "email": "ana.martinez@example.com",
     "guardian_email": "ana.martinez@example.com",
     "guardian_phone": "(512) 555-0194",
     "location": {
@@ -16,7 +18,8 @@
       "is_instructor_facility": false
     },
     "location_type": "home",
-    "notes": "Beginner swimmer. Prefers shallow end warmup."
+    "notes": "Beginner swimmer. Prefers shallow end warmup.",
+    "phone": "(512) 555-0194"
   },
   "invite_token": "invite_sofia_0826",
   "preferred_duration_mins": 45,
