@@ -6,6 +6,7 @@ import {
   MockClientInviteApi,
 } from "../src/api/clientInviteApi.js";
 import { resolveClientInviteDataMode } from "../src/api/dataMode.js";
+import { inviteEnvelope } from "../src/data/mockInvite.js";
 
 test("exact true selects mock only for serve and test without an API URL", () => {
   assert.deepEqual(resolveClientInviteDataMode({ VITE_USE_MOCK_API: "true" }, "serve"), {
@@ -60,7 +61,7 @@ test("missing, empty, and exact false flags select HTTP with a trimmed URL", asy
   let requestedUrl = "";
   globalThis.fetch = (async (input) => {
     requestedUrl = String(input);
-    return new Response(JSON.stringify({}), { headers: { "content-type": "application/json" } });
+    return new Response(JSON.stringify(inviteEnvelope), { headers: { "content-type": "application/json" } });
   }) as typeof fetch;
   try {
     await api.getInvite("invite-token");

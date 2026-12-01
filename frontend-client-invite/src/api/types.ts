@@ -16,21 +16,34 @@ export type LocationInfo = {
   is_instructor_facility: boolean;
 };
 
-export type AvailabilityWindow = {
-  id: string;
+export type AvailabilityWindowInput = {
   days: DayKey[];
   start_time: string;
   end_time: string;
 };
 
+export type AvailabilityWindow = AvailabilityWindowInput & { id: string };
+
 export type ClientIntake = {
   client_name: string;
-  guardian_phone: string;
-  guardian_email: string;
+  phone: string;
+  email: string;
   notes: string;
   location_type: LessonLocationType;
   location: LocationInfo;
 };
+
+export type ClientIntakeCompletionRequest = {
+  name: string;
+  phone: string | null;
+  email: string | null;
+  notes: string;
+  default_duration_mins: number;
+  availability: AvailabilityWindowInput[];
+} & (
+  | { location_mode: "client_location"; client_location: { address: string } }
+  | { location_mode: "service_location"; client_location: null }
+);
 
 export type ClientAvailabilitySearchRequest = {
   client_name: string;
@@ -38,7 +51,7 @@ export type ClientAvailabilitySearchRequest = {
   is_instructor_facility: boolean;
   duration_mins: number;
   limit?: number;
-  windows?: Array<Omit<AvailabilityWindow, "id">>;
+  windows?: AvailabilityWindowInput[];
 };
 
 export type AvailabilitySlot = {
@@ -91,6 +104,7 @@ export type ClientInviteEnvelope = {
   service_location: { address: string } | null;
   expires_at_iso: string;
   intake: ClientIntake;
+  completed_preferences: { duration_mins: number; windows: AvailabilityWindowInput[] } | null;
   preferred_duration_mins: number;
   allowed_durations_mins: number[];
 };
@@ -98,6 +112,7 @@ export type ClientInviteEnvelope = {
 export interface ClientInviteApi {
   getInvite(inviteToken: string): Promise<ClientInviteEnvelope>;
   submitIntake(inviteToken: string, intake: ClientIntake): Promise<ClientInviteEnvelope>;
+  completeIntake(inviteToken: string, request: ClientIntakeCompletionRequest): Promise<ClientInviteEnvelope>;
   findAvailableSlots(inviteToken: string, request: ClientAvailabilitySearchRequest): Promise<AvailabilitySearchResponse>;
   requestLessonSlot(inviteToken: string, slotId: string, idempotencyKey?: string): Promise<LessonRequest>;
   getLessonRequestStatus(requestId: string): Promise<LessonRequest>;

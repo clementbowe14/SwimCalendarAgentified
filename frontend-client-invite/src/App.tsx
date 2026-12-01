@@ -13,8 +13,9 @@ import { BrandHeader } from "./components/BrandHeader";
 import { FlowProgress } from "./components/FlowProgress";
 import { inviteEnvelope } from "./data/mockInvite";
 import {
+  buildIntakeCompletionRequest,
   buildSearchRequest,
-  initialAvailabilityWindows,
+  restoreAvailabilityWindows,
   type InviteFlowState,
   type InviteStep,
 } from "./features/inviteFlow/flowModel";
@@ -48,9 +49,12 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
   );
   const [bootstrapError, setBootstrapError] = useState("");
   const [bootstrapAttempt, setBootstrapAttempt] = useState(0);
+  const [expiredInviteAt, setExpiredInviteAt] = useState<string | null>(null);
+  const inviteExpiry = dataMode === "http" ? envelope?.expires_at_iso : undefined;
   const stepTitleRef = useRef<HTMLHeadingElement>(null);
   const previousStepRef = useRef<InviteStep>(flow.step);
   const previousRequestStatusRef = useRef<RequestStatus | null>(lessonRequest?.status ?? null);
+  const intakeActionInFlight = useRef(false);
   const requestUpdateInFlight = useRef(false);
   const rejectedAlternatives = useRef(new Set<string>());
 
@@ -88,6 +92,31 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
   }, [api, bootstrapAttempt, dataMode, inviteToken]);
 
   useEffect(() => {
+    if (!inviteExpiry) return;
+    // The invite API also returns UTC timestamps without an explicit offset.
+    const expiryIso = /(?:Z|[+-]\d{2}:\d{2})$/i.test(inviteExpiry) ? inviteExpiry : inviteExpiry + "Z";
+    const expiresAt = Date.parse(expiryIso);
+    if (!Number.isFinite(expiresAt)) return;
+
+    let timer: number | undefined;
+    const checkExpiry = () => {
+      window.clearTimeout(timer);
+      const remaining = expiresAt - Date.now();
+      if (remaining <= 0) {
+        setExpiredInviteAt(inviteExpiry);
+      } else {
+        timer = window.setTimeout(checkExpiry, Math.min(remaining, 2_147_483_647));
+      }
+    };
+    checkExpiry();
+    document.addEventListener("visibilitychange", checkExpiry);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", checkExpiry);
+    };
+  }, [inviteExpiry]);
+
+  useEffect(() => {
     const didStepChange = previousStepRef.current !== flow.step;
     const requestStatus = lessonRequest?.status ?? null;
     const didRequestStatusChange = previousRequestStatusRef.current !== requestStatus;
@@ -102,10 +131,13 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
     return () => window.cancelAnimationFrame(frame);
   }, [flow.step, lessonRequest?.status]);
 
-  if (bootstrapStatus !== "ready" || !envelope || !intake) {
+  const screenStatus = bootstrapStatus === "ready" && inviteExpiry === expiredInviteAt && !lessonRequest
+    ? "invite-expired"
+    : bootstrapStatus;
+  if (screenStatus !== "ready" || !envelope || !intake) {
     return (
       <BootstrapScreen
-        status={bootstrapStatus}
+        status={screenStatus}
         error={bootstrapError}
         onRetry={() => setBootstrapAttempt((attempt) => attempt + 1)}
       />
@@ -120,7 +152,7 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
     setBootstrapStatus("request-unavailable");
   };
 
-  const handleInviteActionError = (error: unknown) => {
+  const handleInviteActionError = (error: unknown, message?: string) => {
     const inactive = getInactiveInviteStatus(error);
     if (inactive) {
       setEnvelope(null);
@@ -131,32 +163,72 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
       setBootstrapStatus(inactive);
       return;
     }
-    setErrorMessage(readApiError(error));
+    setErrorMessage(message ?? readApiError(error));
+  };
+
+  const applyCompletedInvite = (nextEnvelope: ClientInviteEnvelope) => {
+    if (!nextEnvelope.completed_preferences) {
+      throw new Error("We couldn’t verify your saved details. Try again.");
+    }
+    const nextFlow = createFlow(nextEnvelope);
+    setEnvelope(nextEnvelope);
+    setIntake(nextEnvelope.intake);
+    setFlow(nextFlow);
+    return nextFlow;
   };
 
   const continueFromIntake = async () => {
+    if (intakeActionInFlight.current) return;
+    intakeActionInFlight.current = true;
     setLoading(true);
     setErrorMessage(null);
     try {
       const nextEnvelope = await api.submitIntake(envelope.invite_token, intake);
+      if (nextEnvelope.completed_preferences) {
+        applyCompletedInvite(nextEnvelope);
+        return;
+      }
       setEnvelope(nextEnvelope);
       setIntake(nextEnvelope.intake);
-      goToStep("preferences");
+      setFlow((current) => ({
+        ...current,
+        step: "preferences",
+        duration_mins: nextEnvelope.allowed_durations_mins.includes(current.duration_mins)
+          ? current.duration_mins
+          : nextEnvelope.preferred_duration_mins,
+      }));
     } catch (error) {
       handleInviteActionError(error);
     } finally {
+      intakeActionInFlight.current = false;
       setLoading(false);
     }
   };
 
+  const backToIntake = () => {
+    setErrorMessage(null);
+    goToStep("intake");
+  };
+
   const findSlots = async () => {
-    if (loading) return;
+    if (intakeActionInFlight.current) return;
+    intakeActionInFlight.current = true;
     setLoading(true);
     setErrorMessage(null);
+    let searchInvite = envelope;
+    let searchFlow = flow;
     try {
+      if (!searchInvite.completed_preferences) {
+        const completed = await api.completeIntake(
+          envelope.invite_token,
+          buildIntakeCompletionRequest(intake, flow.duration_mins, flow.windows),
+        );
+        searchFlow = applyCompletedInvite(completed);
+        searchInvite = completed;
+      }
       const response = await api.findAvailableSlots(
-        envelope.invite_token,
-        buildSearchRequest(intake, flow.duration_mins, flow.windows),
+        searchInvite.invite_token,
+        buildSearchRequest(searchInvite.intake, searchFlow.duration_mins, searchFlow.windows),
       );
       setSlotResponse(response);
       setFlow((current) => ({
@@ -165,8 +237,20 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
         selectedSlotId: response.slots[0]?.id ?? null,
       }));
     } catch (error) {
-      handleInviteActionError(error);
+      if (searchInvite.completed_preferences) {
+        handleInviteActionError(error);
+      } else if (error instanceof ClientInviteApiError && error.status === 409 && error.code === "INTAKE_ALREADY_COMPLETED") {
+        try {
+          applyCompletedInvite(await api.getInvite(envelope.invite_token));
+          setErrorMessage("Details are already saved for this invitation. Review the name and address before showing available times.");
+        } catch (reloadError) {
+          handleInviteActionError(reloadError, "We couldn’t load your saved details. Try again.");
+        }
+      } else {
+        handleInviteActionError(error, intakeCompletionErrorMessage(error));
+      }
     } finally {
+      intakeActionInFlight.current = false;
       setLoading(false);
     }
   };
@@ -290,7 +374,7 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
         titleRef={stepTitleRef}
       />
       <FlowProgress currentStep={flow.step} />
-      {errorMessage ? (
+      {errorMessage && flow.step !== "intake" && flow.step !== "preferences" ? (
         <div className="error-strip" role="alert">
           {errorMessage}
         </div>
@@ -304,6 +388,7 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
           serviceLocation={envelope.service_location}
           onChange={setIntake}
           onContinue={continueFromIntake}
+          errorMessage={errorMessage}
           saving={loading}
         />
       ) : null}
@@ -316,6 +401,9 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
           onDurationChange={(duration) => setFlow((current) => ({ ...current, duration_mins: duration }))}
           onWindowsChange={(windows) => setFlow((current) => ({ ...current, windows }))}
           onFindSlots={findSlots}
+          onBackToDetails={envelope.completed_preferences ? undefined : backToIntake}
+          savedDetails={envelope.completed_preferences ? envelope.intake : undefined}
+          errorMessage={errorMessage}
           searching={loading}
         />
       ) : null}
@@ -427,16 +515,28 @@ function BootstrapScreen({
 }
 
 function createFlow(envelope: ClientInviteEnvelope | null): InviteFlowState {
+  const saved = envelope?.completed_preferences;
   return {
-    step: "intake",
+    step: saved ? "preferences" : "intake",
     selectedSlotId: null,
-    duration_mins: envelope?.preferred_duration_mins ?? 0,
-    windows: envelope ? cloneAvailabilityWindows() : [],
+    duration_mins: saved && envelope.allowed_durations_mins.includes(saved.duration_mins)
+      ? saved.duration_mins
+      : envelope?.preferred_duration_mins ?? 0,
+    windows: envelope ? restoreAvailabilityWindows(saved?.windows) : [],
   };
 }
 
-function cloneAvailabilityWindows() {
-  return initialAvailabilityWindows.map((window) => ({ ...window, days: [...window.days] }));
+function intakeCompletionErrorMessage(error: unknown): string | undefined {
+  if (error instanceof TypeError) {
+    return "We couldn’t save your details. Try showing available times again.";
+  }
+  if (!(error instanceof ClientInviteApiError)) return;
+  if (error.code === "GEOCODING_FAILED") {
+    return "Check the appointment address in your details, then try again.";
+  }
+  if (error.code === "VALIDATION_ERROR") {
+    return "Check your details and availability, then try again.";
+  }
 }
 
 function createMockEnvelope(inviteToken: string): ClientInviteEnvelope {

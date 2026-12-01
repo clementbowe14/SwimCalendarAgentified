@@ -1,4 +1,4 @@
-import { expect, request as playwrightRequest, test } from "@playwright/test";
+import { expect, request as playwrightRequest, test, type APIRequestContext, type Page } from "@playwright/test";
 import ICAL from "ical.js";
 import { readFile } from "node:fs/promises";
 import type { LessonConfirmation, LessonRequest } from "../src/api/types";
@@ -7,12 +7,14 @@ const apiBase = process.env.VITE_CLIENT_INVITE_API_URL;
 if (!apiBase) {
   throw new Error("VITE_CLIENT_INVITE_API_URL is required for the client invite live Playwright suite.");
 }
+const backend = new URL(apiBase).origin;
 
 test.describe("live backend calendar and notification handoff", () => {
   test("one-time booking, canonical coach confirmation, notification refresh and parsed calendar download", async ({ page, request, context }, testInfo) => {
-    const backend = new URL(apiBase).origin;
     const backendUrl = new URL(backend);
-    const token = process.env.VITE_CLIENT_INVITE_TOKEN || "invite_sofia_0826";
+    const token = await mintClientInvite();
+    const name = "Calendar Test Client";
+    const email = `calendar.${testInfo.project.name}@example.com`;
     await context.addCookies([{
       name: "swim_session",
       value: "public-client-must-not-send-coach-cookie",
@@ -22,22 +24,42 @@ test.describe("live backend calendar and notification handoff", () => {
       secure: backendUrl.protocol === "https:",
       sameSite: "Strict",
     }]);
-    const inviteResponse = page.waitForResponse((response) => response.url().endsWith(`/client-invites/${token}`));
+    const inviteResponse = page.waitForResponse((response) =>
+      response.request().method() === "GET" && response.url().endsWith(`/client-invites/${token}`),
+    );
     await page.goto(`/?invite_token=${encodeURIComponent(token)}`);
     const inviteNetworkResponse = await inviteResponse;
     expect(inviteNetworkResponse.ok()).toBeTruthy();
     expect((await inviteNetworkResponse.request().allHeaders()).cookie ?? "").not.toContain("swim_session");
+    expect(await inviteNetworkResponse.json()).toMatchObject({ completed_preferences: null });
     await expect(page.locator("html")).toHaveAttribute("data-data-mode", "http");
     await expect(page.getByText("Mock data", { exact: true })).toHaveCount(0);
-    await expect(page.getByLabel("Client name")).toHaveValue("Sofia Martinez");
-    await page.getByRole("button", { name: "Continue to availability" }).click();
-    const excludedDays = testInfo.project.name === "mobile-chrome" ? ["Tue", "Thu"] : ["Sat"];
+    await expect(page.getByLabel("Client name")).toHaveValue("");
+    await submitClientDetails(page, name, email, "client_location");
+    const mobile = testInfo.project.name === "mobile-chrome";
+    const excludedDays = mobile ? ["Tue", "Thu"] : ["Sat"];
     for (const day of excludedDays) {
       await page.getByRole("button", { name: day, exact: true }).click();
     }
     await page.getByLabel("Weekdays time availability")
       .getByRole("button", { name: "10 AM-12 PM", exact: true }).click();
+    const completion = page.waitForResponse((response) =>
+      response.request().method() === "POST" && response.url().endsWith("/intake/complete"),
+    );
     await page.getByRole("button", { name: "Show available times" }).click();
+    const completed = await completion;
+    expect(completed.ok(), await completed.text()).toBeTruthy();
+    const savedDetails = {
+      intake: { client_name: name, phone: "", email },
+      completed_preferences: {
+        duration_mins: 45,
+        windows: [{ days: mobile ? ["saturday"] : ["tuesday", "thursday"], start_time: "10:00", end_time: "12:00" }],
+      },
+    };
+    expect(await completed.json()).toMatchObject(savedDetails);
+    const savedInvite = await request.get(`${apiBase}/client-invites/${encodeURIComponent(token)}`);
+    expect(savedInvite.ok(), await savedInvite.text()).toBeTruthy();
+    expect(await savedInvite.json()).toMatchObject(savedDetails);
     await expect(page.getByRole("button", { name: "Request this time" })).toBeEnabled();
     const createdPromise = page.waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith("/lesson-requests"));
     await page.getByRole("button", { name: "Request this time" }).click();
@@ -58,7 +80,7 @@ test.describe("live backend calendar and notification handoff", () => {
     expect(persisted.id).toBe(created.id);
     expect(persisted.status).toBe("requested");
     expect(eventInstants(persisted.slot)).toEqual(selectedOccurrence);
-    const coachConfirmation = await confirmWithIsolatedCoachSession(backend, created.id);
+    const coachConfirmation = await confirmWithIsolatedCoachSession(created.id);
     expect(coachConfirmation.status).toBe("confirmed");
     expect(coachConfirmation.appointment_ids).toHaveLength(1);
     expect(coachConfirmation.calendar_links).not.toBeNull();
@@ -118,15 +140,15 @@ test.describe("live backend calendar and notification handoff", () => {
         expect(event.description).toBe("Confirmed swim lesson.");
       }
       expect(text).not.toContain(token);
-      expect(text).not.toContain("ana.martinez");
+      expect(text).not.toContain(email);
     }
     await expect(page.getByText(/Added to Google|Text sent|Email sent/)).toHaveCount(0);
   });
 
-  test("shows general suggestions when the provider cannot offer any times", async ({ page }) => {
-    const token = process.env.VITE_CLIENT_INVITE_TOKEN || "invite_sofia_0826";
+  test("shows general suggestions when the provider cannot offer any times", async ({ page }, testInfo) => {
+    const token = await mintClientInvite();
     await page.goto(`/?invite_token=${encodeURIComponent(token)}`);
-    await page.getByRole("button", { name: "Continue to availability" }).click();
+    await submitClientDetails(page, "No Availability Test Client", `no-times.${testInfo.project.name}@example.com`, "service_location");
     for (const group of ["Weekdays", "Weekend"]) {
       await page.getByLabel(`${group} time availability`)
         .getByRole("button", { name: "8 PM-10 PM", exact: true }).click();
@@ -155,6 +177,34 @@ test.describe("live backend calendar and notification handoff", () => {
   });
 });
 
+async function submitClientDetails(
+  page: Page,
+  name: string,
+  email: string,
+  location: "client_location" | "service_location",
+) {
+  await page.getByLabel("Client name").fill(name);
+  await page.getByLabel("Email", { exact: true }).fill(email);
+  if (location === "client_location") {
+    await page.getByLabel("Appointment address").fill("820 Lakeview Dr, Austin, TX");
+  } else {
+    await page.getByRole("button", { name: "Provider location" }).click();
+  }
+  await page.getByRole("button", { name: "Continue to availability" }).click();
+}
+
+async function mintClientInvite(): Promise<string> {
+  return withIsolatedCoachSession(async (coach) => {
+    const response = await coach.post(`${backend}/api/coach/invites`, {
+      data: {},
+      headers: { "X-CSRF-Protection": "1" },
+    });
+    expect(response.status(), await response.text()).toBe(201);
+    const invite = await response.json() as { id: string };
+    return invite.id;
+  });
+}
+
 function eventInstants(value: { start_iso: string; end_iso: string }): { start: string; end: string } {
   return {
     start: new Date(value.start_iso).toISOString(),
@@ -162,14 +212,26 @@ function eventInstants(value: { start_iso: string; end_iso: string }): { start: 
   };
 }
 
-async function confirmWithIsolatedCoachSession(
-  backend: string,
-  requestId: string,
-): Promise<{
+type CoachConfirmation = {
   status: "confirmed";
   appointment_ids: string[];
   calendar_links: LessonConfirmation["calendar_links"] | null;
-}> {
+};
+
+async function confirmWithIsolatedCoachSession(
+  requestId: string,
+): Promise<CoachConfirmation> {
+  return withIsolatedCoachSession(async (coach) => {
+    const response = await coach.post(`${backend}/api/coach/lesson-requests/${requestId}/confirm`, {
+      data: {},
+      headers: { "X-CSRF-Protection": "1" },
+    });
+    expect(response.ok(), await response.text()).toBeTruthy();
+    return await response.json() as CoachConfirmation;
+  });
+}
+
+async function withIsolatedCoachSession<T>(run: (coach: APIRequestContext) => Promise<T>): Promise<T> {
   const coach = await playwrightRequest.newContext();
   try {
     const login = await coach.post(`${backend}/api/auth/coach/sign-in`, {
@@ -186,20 +248,7 @@ async function confirmWithIsolatedCoachSession(
     expect(session).not.toHaveProperty("access_token");
     expect(session).not.toHaveProperty("token_type");
 
-    const confirmationResponse = await coach.post(
-      `${backend}/api/coach/lesson-requests/${requestId}/confirm`,
-      {
-        data: {},
-        headers: { "X-CSRF-Protection": "1" },
-      },
-    );
-    const confirmationBody = await confirmationResponse.text();
-    expect(confirmationResponse.ok(), confirmationBody).toBeTruthy();
-    return JSON.parse(confirmationBody) as {
-      status: "confirmed";
-      appointment_ids: string[];
-      calendar_links: LessonConfirmation["calendar_links"] | null;
-    };
+    return await run(coach);
   } finally {
     await coach.post(`${backend}/api/auth/coach/sign-out`, {
       headers: { "X-CSRF-Protection": "1" },

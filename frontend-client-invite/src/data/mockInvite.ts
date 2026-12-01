@@ -16,10 +16,11 @@ export const inviteEnvelope: ClientInviteEnvelope = {
   expires_at_iso: "2026-09-05T23:59:00-05:00",
   preferred_duration_mins: 45,
   allowed_durations_mins: [30, 45, 60],
+  completed_preferences: null,
   intake: {
     client_name: "Sofia Martinez",
-    guardian_phone: "(512) 555-0194",
-    guardian_email: "ana.martinez@example.com",
+    phone: "(512) 555-0194",
+    email: "ana.martinez@example.com",
     notes: "Please call upon arrival.",
     location_type: "home",
     location: {
