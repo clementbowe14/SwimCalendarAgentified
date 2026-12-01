@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import insert
 
 from app import client_invites, db, timezones
-from app.models import InstructorDB, InviteSlotOfferDB, InviteTokenDB, LessonRequestDB
+from app.models import AppointmentDB, InstructorDB, InviteSlotOfferDB, InviteTokenDB, LessonRequestDB
 from tests.db_test_utils import TEST_DATABASE_URL
 from tests.test_public_client_invite_api import _slot_search_request
 
@@ -94,9 +94,21 @@ def test_replay_rejects_a_different_selection_or_invite(api_client):
 
     other_path = f"/api/public/client-invites/{db.DEMO_INVITE_TOKEN}"
     other_slot_id = _search_future_slots(api_client, db.DEMO_INVITE_TOKEN)[0]["id"]
-    reused_key = api_client.post(f"{other_path}/lesson-requests", json={**payload, "slot_id": other_slot_id})
+    reused_payload = {**payload, "slot_id": other_slot_id}
+    reused_key = api_client.post(f"{other_path}/lesson-requests", json=reused_payload)
     assert reused_key.status_code == 409, reused_key.text
     assert reused_key.json()["error"]["code"] == "IDEMPOTENCY_KEY_CONFLICT"
+
+    with db.SessionLocal.begin() as session:
+        offer = session.get(InviteSlotOfferDB, other_slot_id)
+        session.add(AppointmentDB(
+            id="replay-conflict-block", instructor_id=offer.instructor_id,
+            title="Unavailable", start_time=offer.slot_start, end_time=offer.slot_end,
+            event_type="block", blocker_kind="unavailable", status="scheduled", is_break=False,
+        ))
+    blocked_reuse = api_client.post(f"{other_path}/lesson-requests", json=reused_payload)
+    assert blocked_reuse.status_code == 409, blocked_reuse.text
+    assert blocked_reuse.json() == reused_key.json()
 
 
 @pytest.mark.parametrize(("field", "status", "code"), [

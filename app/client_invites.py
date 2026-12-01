@@ -612,9 +612,14 @@ def _create_client_invite_slot_request(
 ) -> LessonRequestRecord:
     with db.SessionLocal() as session:
         offer = require_active_search_offer(session, invite.token, invite.instructor_id, slot_id)
+        if offer.recurrence == "weekly" and not offer.recurrence_available:
+            raise InvalidSchedulingRequest("The selected lesson time is not available for weekly booking.")
+        # Authorize the offer before checking the global key. A committed conflict
+        # takes precedence over revalidating the caller's current availability.
+        committed_key = session.query(LessonRequestDB.id).filter_by(idempotency_key=idempotency_key).first()
+        if committed_key is not None:
+            raise IdempotencyConflict()
         session.expunge(offer)
-    if offer.recurrence == "weekly" and not offer.recurrence_available:
-        raise InvalidSchedulingRequest("The selected lesson time is not available for weekly booking.")
 
     provider = _require_public_provider_setup(offer.instructor_id)
     _validate_current_facility_offer(offer, provider)
