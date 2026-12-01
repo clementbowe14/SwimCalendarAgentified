@@ -5,7 +5,10 @@ import re
 import unicodedata
 from typing import Annotated, Literal, Optional
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
+from pydantic import (
+    AliasChoices, AwareDatetime, BaseModel, ConfigDict, EmailStr, Field,
+    computed_field, field_validator, model_validator,
+)
 
 from app import timezones
 from app.models import SlotFeasibilityEvidence
@@ -395,11 +398,14 @@ class CoachClientAvailabilityWindowMutation(BaseModel):
         return self
 
 
+CLIENT_PHONE_MAX_LENGTH = 64
+
+
 class CoachClientMutation(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str = Field(min_length=1, max_length=120, strict=True)
-    phone: Optional[str] = Field(max_length=64, strict=True)
+    phone: Optional[str] = Field(max_length=CLIENT_PHONE_MAX_LENGTH, strict=True)
     email: Optional[EmailStr] = Field(max_length=254)
     notes: str = Field(max_length=4000, strict=True)
     location_mode: Literal["client_location", "service_location"]
@@ -428,6 +434,8 @@ class CoachClientMutation(BaseModel):
     def normalize_phone(cls, value: object) -> object:
         if value is None or not isinstance(value, str):
             return value
+        if len(value) > CLIENT_PHONE_MAX_LENGTH:
+            raise ValueError("Phone number is too long.")
         if _contains_unsafe_plain_text_character(value):
             raise ValueError("Phone number cannot contain control characters.")
         normalized = value.strip(" ")
@@ -1129,16 +1137,42 @@ class ClientInviteLocation(PublicClientInviteLocation):
 
 class ClientInviteIntakeResponse(BaseModel):
     client_name: str
-    guardian_phone: str = ""
-    guardian_email: str = ""
+    phone: str = ""
+    email: str = ""
     notes: str = ""
     location_type: Literal["home", "facility"] = "home"
     location: PublicClientInviteLocation
 
+    @computed_field(deprecated="Use phone.")
+    @property
+    def guardian_phone(self) -> str:
+        return self.phone
+
+    @computed_field(deprecated="Use email.")
+    @property
+    def guardian_email(self) -> str:
+        return self.email
+
 
 class ClientInviteIntake(ClientInviteIntakeResponse):
     client_name: str = Field(min_length=1, max_length=120)
+    # Older bundles spread the envelope and edit its guardian-named fields.
+    phone: str = Field(default="", validation_alias=AliasChoices("guardian_phone", "phone"))
+    email: str = Field(default="", validation_alias=AliasChoices("guardian_email", "email"))
     location: ClientInviteLocation
+
+
+class ClientInviteCompletion(CoachClientMutation):
+    @model_validator(mode="after")
+    def validate_provider_location(self) -> "ClientInviteCompletion":
+        if self.location_mode == "service_location" and self.client_location is not None:
+            raise ValueError("Choose the provider location or enter your own address.")
+        return self
+
+
+class ClientInviteCompletedPreferences(BaseModel):
+    duration_mins: int
+    windows: list[CoachClientAvailabilityWindowMutation]
 
 
 class ClientInviteEnvelopeResponse(BaseModel):
@@ -1149,6 +1183,7 @@ class ClientInviteEnvelopeResponse(BaseModel):
     service_location: PublicAppointmentAddress | None = None
     expires_at_iso: datetime
     intake: ClientInviteIntakeResponse
+    completed_preferences: ClientInviteCompletedPreferences | None = None
     preferred_duration_mins: int
     allowed_durations_mins: list[int]
 

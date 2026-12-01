@@ -15,6 +15,7 @@ from app.api_schemas import (
     ClientInviteAvailabilityRangeRequest,
     ClientInviteAvailabilityRangeResponse,
     ClientInviteCalendarLinks,
+    ClientInviteCompletion,
     ClientInviteEnvelopeResponse,
     ClientInviteIntake,
     ClientInviteAlternativeSelectionRequest,
@@ -29,6 +30,7 @@ from app.api_schemas import (
     PublicRequestStatusResponse,
 )
 from app.client_invites import (
+    complete_client_invite_intake,
     get_client_calendar_ics,
     get_client_calendar_links,
     get_client_invite_envelope,
@@ -117,6 +119,22 @@ def read_client_invite(token: str) -> ClientInviteEnvelopeResponse:
 @router.post("/client-invites/{token}/intake", response_model=ClientInviteEnvelopeResponse)
 def submit_client_intake(token: str, intake: ClientInviteIntake) -> ClientInviteEnvelopeResponse:
     return submit_client_invite_intake(token, intake)
+
+
+@router.post(
+    "/client-invites/{token}/intake/complete",
+    response_model=ClientInviteEnvelopeResponse,
+    responses={
+        400: {"model": ErrorResponse, "description": "The intake location or duration could not be used."},
+        404: {"model": ErrorResponse, "description": "The invitation is unavailable."},
+        409: {"model": ErrorResponse, "description": "The intake already completed or provider location is unavailable."},
+        410: {"model": ErrorResponse, "description": "The invitation expired."},
+        422: {"model": ErrorResponse, "description": "The client details or availability are invalid."},
+        503: {"model": ErrorResponse, "description": "The intake could not be saved."},
+    },
+)
+def complete_client_intake(token: str, intake: ClientInviteCompletion) -> ClientInviteEnvelopeResponse:
+    return complete_client_invite_intake(token, intake)
 
 
 @router.post(

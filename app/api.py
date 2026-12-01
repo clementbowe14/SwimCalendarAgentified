@@ -14,6 +14,7 @@ from app.api_errors import (
     AuthenticationRequired,
     api_exception_handler,
     is_availability_search_path,
+    is_intake_completion_path,
     unexpected_exception_handler,
     validation_exception_handler,
 )
@@ -91,7 +92,7 @@ def create_app() -> FastAPI:
                 return security_failure
             response = await call_next(request)
         except Exception as exc:
-            if not is_availability_search_path(path):
+            if not (is_availability_search_path(path) or is_intake_completion_path(path)):
                 raise
             response = await unexpected_exception_handler(request, exc)
         is_coach_calendar_handoff = (

@@ -933,6 +933,7 @@ class InviteIntakeDB(Base):
     guardian_phone = Column(String, nullable=True)
     guardian_email = Column(String, nullable=True)
     notes = Column(Text, nullable=True)
+    completion = Column(JSON, nullable=True)
     location_type = Column(String, nullable=False, default="home")
     location_address = Column(String, nullable=False)
     lat = Column(Float, nullable=True)
