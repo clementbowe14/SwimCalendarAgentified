@@ -247,7 +247,7 @@ def _replay_lesson_request(existing: LessonRequestDB, requested: LessonRequestDB
         matches = (
             existing.invite_token == requested.invite_token
             and existing.instructor_id == requested.instructor_id
-            and _matches_submitted_slot(existing, requested.submitted_slot_offer_id)
+            and existing.submitted_slot_offer_id == requested.submitted_slot_offer_id
         )
     else:
         fields = (
@@ -311,27 +311,9 @@ def find_client_slot_request_replay(
     ).first()
     if request is None:
         return None
-    if not _matches_submitted_slot(request, slot_id):
+    if request.submitted_slot_offer_id != slot_id:
         raise IdempotencyConflict()
     return _lesson_request_record(request)
-
-
-def _matches_submitted_slot(request: LessonRequestDB, slot_id: str) -> bool:
-    if request.submitted_slot_offer_id is not None:
-        return request.submitted_slot_offer_id == slot_id
-    if request.original_slot_offer_id != slot_id:
-        return False
-
-    # An older writer may leave the submitted ID unset. Its original search
-    # offer can still prove the submission after the offer expires.
-    offer = request.original_slot_offer
-    return (
-        offer is not None
-        and offer.invite_token == request.invite_token
-        and offer.instructor_id == request.instructor_id
-        and offer.offer_kind == "search"
-        and offer.lesson_request_id is None
-    )
 
 
 def resolve_lesson_request_by_idempotency_key(idempotency_key: Optional[str]) -> Optional[LessonRequestRecord]:

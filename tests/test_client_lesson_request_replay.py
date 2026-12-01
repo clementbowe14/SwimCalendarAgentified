@@ -5,6 +5,7 @@ from threading import Barrier, Event
 from alembic import command
 from alembic.config import Config
 import pytest
+from sqlalchemy import insert
 
 from app import client_invites, db, timezones
 from app.models import InstructorDB, InviteSlotOfferDB, InviteTokenDB, LessonRequestDB
@@ -34,26 +35,39 @@ def test_committed_replay_survives_expired_offer(api_client, key_fields):
     assert fresh.json()["error"]["code"] == "SLOT_OFFER_NOT_FOUND"
 
 
-def test_old_writer_replay_requires_an_identifiable_same_scope_search_offer(api_client):
-    slot_id = _search_future_slots(api_client)[0]["id"]
-    payload = {"slot_id": slot_id, "idempotency_key": KEY}
-    created = api_client.post(CREATE_PATH, json=payload)
-    assert created.status_code == 200, created.text
+def test_old_writer_keeps_the_submitted_slot_through_replacement(authenticated_api_client):
+    client = authenticated_api_client
+    original, candidate, *_ = _search_future_slots(client)
+    original_id = original["id"]
+    request_token = "req_old_writer_submission"
     with db.SessionLocal.begin() as session:
-        request = session.query(LessonRequestDB).filter_by(idempotency_key=KEY).one()
-        request.submitted_slot_offer_id = None
-        session.get(InviteSlotOfferDB, slot_id).expires_at = datetime.utcnow() - timedelta(minutes=1)
+        offer = session.get(InviteSlotOfferDB, original_id)
+        # An old API only includes the mutable original_slot_offer_id field.
+        session.execute(insert(LessonRequestDB.__table__).values(
+            id="lr_old_writer_submission", request_token=request_token,
+            invite_token=offer.invite_token, instructor_id=offer.instructor_id,
+            client_name=offer.client_name, client_address=offer.client_address,
+            requested_date=offer.requested_date, slot_start=offer.slot_start, slot_end=offer.slot_end,
+            duration_mins=offer.duration_mins, location_type=offer.location_type,
+            lat=offer.lat, lng=offer.lng, travel_time_mins=offer.travel_time_mins,
+            buffer_mins=offer.buffer_mins, distance_miles=offer.distance_miles,
+            expires_at=datetime.utcnow() + timedelta(hours=24),
+            original_slot_offer_id=original_id, idempotency_key=KEY,
+        ))
 
-    replay = api_client.post(CREATE_PATH, json=payload)
+    replacement_id = _publish_replacement(client, request_token, candidate["id"])
+    confirmation = client.post(
+        f"/api/coach/lesson-requests/{request_token}/confirm", json={"slot_id": replacement_id},
+    )
+    assert confirmation.status_code == 200, confirmation.text
+    _remove_offer(original_id)
+
+    replay = client.post(CREATE_PATH, json={"slot_id": original_id, "idempotency_key": KEY})
     assert replay.status_code == 200, replay.text
-    assert replay.json() == created.json()
-
-    with db.SessionLocal.begin() as session:
-        session.get(InviteSlotOfferDB, slot_id).invite_token = db.DEMO_INVITE_TOKEN
-    foreign_offer = api_client.post(CREATE_PATH, json=payload)
-    assert foreign_offer.status_code == 409, foreign_offer.text
-    assert foreign_offer.json()["error"]["code"] == "IDEMPOTENCY_KEY_CONFLICT"
-
+    assert replay.json()["id"] == request_token
+    assert replay.json()["status"] == "confirmed"
+    assert replay.json()["slot"]["id"] == replacement_id
+    assert replay.json()["confirmation"] is not None
 
 def test_replay_rejects_a_different_selection_or_invite(api_client):
     submitted, different, *_ = _search_future_slots(api_client)

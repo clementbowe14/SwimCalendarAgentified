@@ -26,6 +26,35 @@ def upgrade() -> None:
           AND offer.lesson_request_id IS NULL
     """)
 
+    # Older API workers can still insert while the new release rolls out.
+    op.execute("""
+        CREATE FUNCTION capture_lesson_request_submitted_slot() RETURNS trigger
+        LANGUAGE plpgsql AS $$
+        BEGIN
+            SELECT offer.id INTO NEW.submitted_slot_offer_id
+            FROM invite_slot_offers AS offer
+            WHERE offer.id = NEW.original_slot_offer_id
+              AND offer.invite_token = NEW.invite_token
+              AND offer.instructor_id = NEW.instructor_id
+              AND offer.offer_kind = 'search'
+              AND offer.lesson_request_id IS NULL;
+            RETURN NEW;
+        END;
+        $$
+    """)
+    op.execute("""
+        CREATE TRIGGER capture_lesson_request_submitted_slot
+        BEFORE INSERT ON lesson_requests
+        FOR EACH ROW WHEN (
+            NEW.idempotency_key IS NOT NULL
+            AND NEW.original_slot_offer_id IS NOT NULL
+            AND NEW.submitted_slot_offer_id IS NULL
+        )
+        EXECUTE FUNCTION capture_lesson_request_submitted_slot()
+    """)
+
 
 def downgrade() -> None:
+    op.execute("DROP TRIGGER capture_lesson_request_submitted_slot ON lesson_requests")
+    op.execute("DROP FUNCTION capture_lesson_request_submitted_slot()")
     op.drop_column("lesson_requests", "submitted_slot_offer_id")
