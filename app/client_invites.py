@@ -93,6 +93,7 @@ from app.public_tokens import (
     InviteContext,
     LessonRequestRecord,
     create_lesson_request,
+    find_client_slot_request_replay,
     invite_context,
     is_range_slot_offer,
     require_active_invite,
@@ -585,22 +586,41 @@ def request_client_invite_lesson_slot(
     invite_token: str,
     request: ClientInviteLessonRequestCreate,
 ) -> ClientInviteLessonRequestResponse:
-    invite = resolve_invite(invite_token)
+    slot_id = request.slot_id
+    idempotency_key = request.idempotency_key or f"public-slot:{invite_token}:{slot_id}"
     with db.SessionLocal() as session:
-        offer = require_active_search_offer(session, invite.token, invite.instructor_id, request.slot_id)
-        session.expunge(offer)
-    if offer.recurrence == "weekly" and not offer.recurrence_available:
-        raise InvalidSchedulingRequest("The selected lesson time is not available for weekly booking.")
-    idempotency_key = request.idempotency_key or f"public-slot:{invite.token}:{request.slot_id}"
-    existing = resolve_lesson_request_by_idempotency_key(idempotency_key)
-    if existing is not None:
-        if (
-            existing.invite_token != invite.token
-            or existing.instructor_id != invite.instructor_id
-            or existing.original_slot_offer_id != offer.id
-        ):
+        link = require_active_invite(session, invite_token)
+        record = find_client_slot_request_replay(session, link, idempotency_key, slot_id)
+        if record is None:
+            invite = invite_context(session, link)
+
+    if record is None:
+        try:
+            record = _create_client_invite_slot_request(invite, slot_id, idempotency_key)
+        except ApiException:
+            # Another submission may have committed during validation and changed the slot's availability.
+            with db.SessionLocal() as session:
+                link = require_active_invite(session, invite.token, instructor_id=invite.instructor_id)
+                record = find_client_slot_request_replay(session, link, idempotency_key, slot_id)
+            if record is None:
+                raise
+
+    return _lesson_request_response(record.request_token, active_invite_token=invite_token)
+
+
+def _create_client_invite_slot_request(
+    invite: InviteContext, slot_id: str, idempotency_key: str,
+) -> LessonRequestRecord:
+    with db.SessionLocal() as session:
+        offer = require_active_search_offer(session, invite.token, invite.instructor_id, slot_id)
+        if offer.recurrence == "weekly" and not offer.recurrence_available:
+            raise InvalidSchedulingRequest("The selected lesson time is not available for weekly booking.")
+        # Authorize the offer before checking the global key. A committed conflict
+        # takes precedence over revalidating the caller's current availability.
+        committed_key = session.query(LessonRequestDB.id).filter_by(idempotency_key=idempotency_key).first()
+        if committed_key is not None:
             raise IdempotencyConflict()
-        return _lesson_request_response(existing.request_token)
+        session.expunge(offer)
 
     provider = _require_public_provider_setup(offer.instructor_id)
     _validate_current_facility_offer(offer, provider)
@@ -613,7 +633,7 @@ def request_client_invite_lesson_slot(
         buffer_mins=offer.buffer_mins,
         distance_miles=offer.distance_miles,
     )
-    record = _create_request_for_slot(
+    return _create_request_for_slot(
         invite, slot, location,
         client_name=offer.client_name,
         requested_date=offer.requested_date,
@@ -621,7 +641,6 @@ def request_client_invite_lesson_slot(
         idempotency_key=idempotency_key,
         offer=offer,
     )
-    return _lesson_request_response(record.request_token)
 
 
 def request_legacy_lesson_at_start(
@@ -1205,12 +1224,17 @@ def _upsert_slot_offer(
     existing.updated_at = datetime.datetime.utcnow()
 
 
-def _lesson_request_response(request_token: str) -> ClientInviteLessonRequestResponse:
+def _lesson_request_response(
+    request_token: str, *, active_invite_token: str | None = None,
+) -> ClientInviteLessonRequestResponse:
     with db.SessionLocal() as session:
         # Read the parent and its options from the same committed batch.
         session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
         now = datetime.datetime.utcnow()
+        invite = require_active_invite(session, active_invite_token) if active_invite_token is not None else None
         request = require_public_lesson_request(session, request_token)
+        if invite is not None and (request.invite_token, request.instructor_id) != (invite.token, invite.instructor_id):
+            raise InviteNotFound()
         appointments = _request_appointments(session, request)
         offers = _current_alternative_offers(session, request, now)
         status = _public_request_status(request, has_alternatives=bool(offers), now=now)
