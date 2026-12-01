@@ -319,8 +319,10 @@ def test_expired_choices_are_hidden_and_have_a_refresh_error(authenticated_api_c
     _expire_offer(alternatives[0]["id"])
 
     status = api_client.get(public_path).json()
-    assert status["status"] == "needs_new_times"
+    assert status["status"] == "awaiting_alternatives"
     assert status["alternative_slots"] == []
+    legacy = api_client.get(f"/api/public/requests/{request_token}")
+    assert legacy.json()["status"] == "awaiting_alternatives"
     stale = api_client.post(f"{public_path}/select-alternative", json={"slot_id": alternatives[0]["id"]})
     assert stale.status_code == 409
     assert stale.json()["error"]["code"] == "ALTERNATIVE_SELECTION_CONFLICT"
@@ -338,7 +340,7 @@ def test_legacy_batches_with_unknown_membership_are_hidden_until_republished(aut
 
     public_path = f"/api/public/lesson-requests/{request_token}"
     status = authenticated_api_client.get(public_path).json()
-    assert status["status"] == "needs_new_times"
+    assert status["status"] == "awaiting_alternatives"
     assert status["alternative_slots"] == []
     coach_request = next(
         row for row in db.get_pending_lesson_requests_for_instructor("inst_001")
@@ -1101,9 +1103,71 @@ def test_coach_can_decline_request_without_exposing_private_schedule(
 
     public_status = api_client.get(f"/api/public/lesson-requests/{SEEDED_REQUEST_TOKEN}")
     assert public_status.status_code == 200
-    assert public_status.json()["status"] == "needs_new_times"
+    assert public_status.json()["status"] == "declined"
+    assert public_status.json()["alternative_slots"] == []
     assert public_status.json()["confirmation"] is None
     assert_public_payload_safe(public_status.json())
+
+    _expire_request(SEEDED_REQUEST_TOKEN)
+    assert api_client.get(f"/api/public/lesson-requests/{SEEDED_REQUEST_TOKEN}").json()["status"] == "declined"
+    legacy = api_client.get(f"/api/public/requests/{SEEDED_REQUEST_TOKEN}")
+    assert legacy.json()["status"] == "declined"
+    assert "declined" in legacy.json()["message"]
+
+
+def test_public_cancelled_request_disables_calendar_after_confirmation(
+    authenticated_api_client, assert_public_payload_safe,
+):
+    client = authenticated_api_client
+    token = SEEDED_REQUEST_TOKEN
+    path = f"/api/public/lesson-requests/{token}"
+    confirmed = client.post(f"/api/coach/lesson-requests/{token}/confirm", json={})
+    assert confirmed.status_code == 200, confirmed.text
+    calendar_path = client.get(path).json()["confirmation"]["calendar_links"]["ics"]
+    assert client.get(calendar_path).status_code == 200
+
+    with db.SessionLocal.begin() as session:
+        request = session.query(LessonRequestDB).filter_by(request_token=token).one()
+        request.status = "cancelled"
+        request.expires_at = dt.datetime.utcnow() - dt.timedelta(minutes=1)
+    # A scheduled row in old history cannot restore a cancelled request's calendar.
+    response = client.get(path)
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["status"] == "cancelled"
+    assert payload["confirmation"] is None
+    assert payload["alternative_slots"] == []
+    assert_public_payload_safe(payload)
+    assert client.get(f"{path}/calendar-links").status_code == 409
+    assert client.get(calendar_path).status_code == 409
+    legacy = client.get(f"/api/public/requests/{token}")
+    assert legacy.json()["status"] == "cancelled"
+    assert "cancelled" in legacy.json()["message"]
+
+
+@pytest.mark.parametrize("expire_invite", [False, True])
+def test_public_open_request_expires_at_either_deadline(api_client, expire_invite):
+    token = SEEDED_REQUEST_TOKEN
+    path = f"/api/public/lesson-requests/{token}"
+    legacy_path = f"/api/public/requests/{token}"
+    assert api_client.get(path).json()["status"] == "requested"
+    pending = api_client.get(legacy_path).json()
+    assert pending["status"] == "pending"
+    assert "Someone else may book" in pending["message"]
+
+    if expire_invite:
+        with db.SessionLocal.begin() as session:
+            request = session.query(LessonRequestDB).filter_by(request_token=token).one()
+            request.invite.expires_at = dt.datetime.utcnow() - dt.timedelta(minutes=1)
+    else:
+        _expire_request(token)
+
+    response = api_client.get(path)
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "expired"
+    assert response.json()["alternative_slots"] == []
+    assert response.json()["confirmation"] is None
+    assert api_client.get(legacy_path).json()["status"] == "expired"
 
 
 def test_coach_lesson_request_action_routes_require_coach_dependency(migrated_postgres_db):

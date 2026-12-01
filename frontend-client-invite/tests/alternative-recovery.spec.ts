@@ -17,6 +17,8 @@ const completedInvite = {
   expires_at_iso: new Date(Date.now() + 24 * 60 * 60 * 1_000).toISOString(),
   completed_preferences: { duration_mins: inviteEnvelope.preferred_duration_mins, windows: [] },
 };
+const inviteUrl = `${apiUrl}/client-invites/${inviteEnvelope.invite_token}`;
+const createUrl = `${inviteUrl}/lesson-requests`;
 const statusUrl = `${apiUrl}/lesson-requests/${pending.id}`;
 const selectionUrl = `${statusUrl}/select-alternative`;
 
@@ -114,6 +116,34 @@ test("refreshes an empty waiting state and recovers when a status check fails", 
   expect(statusReads).toBe(4);
 });
 
+test("waits when the only returned alternative is filtered out and refreshes to new choices", async ({ page }) => {
+  let reportedRequest: LessonRequest = { ...pending, status: "awaiting_alternatives" };
+  await page.route(statusUrl, (route) => route.fulfill({ json: reportedRequest }));
+  await page.route(selectionUrl, (route) => route.fulfill(apiError(404, "SLOT_OFFER_NOT_FOUND")));
+
+  await openPendingRequest(page);
+  await page.getByRole("button", { name: "Check confirmation" }).click();
+  const waitingHeading = page.getByRole("heading", { name: "Waiting for new times" });
+  const choices = page.getByRole("group", { name: "Alternative appointment times" });
+  const refresh = page.getByRole("button", { name: "Refresh status" });
+  await expect(waitingHeading).toBeVisible();
+  await expect(choices).toHaveCount(0);
+
+  reportedRequest = alternatives(staleSlot);
+  await refresh.click();
+  await alternativeButton(page, staleSlot).click();
+  await expect(page.getByRole("alert")).toContainText("We refreshed your request status.");
+  await expect(waitingHeading).toBeVisible();
+  await expect(choices).toHaveCount(0);
+  await refresh.click();
+  await expect(refresh).toBeEnabled();
+  await expect(choices).toHaveCount(0);
+
+  reportedRequest = alternatives(currentSlot);
+  await refresh.click();
+  await expect(alternativeButton(page, currentSlot)).toBeEnabled();
+});
+
 for (const { status, code, latest, heading } of [
   { status: 409, code: "LESSON_REQUEST_EXPIRED", latest: { ...pending, status: "expired" }, heading: "Request expired" },
   { status: 400, code: "INVALID_SCHEDULING_REQUEST", latest: alternatives(staleSlot, currentSlot), heading: "Choose a new time" },
@@ -135,7 +165,7 @@ for (const { status, code, latest, heading } of [
     expect(statusReads).toBe(2);
     if (latest.status === "expired") {
       let restarted = 0;
-      await page.route(`${apiUrl}/client-invites/${inviteEnvelope.invite_token}/lesson-requests`, (route) =>
+      await page.route(createUrl, (route) =>
         ++restarted === 1 ? route.abort() : route.fulfill({ json: { ...pending, id: "replacement-request" } }),
       );
       await page.getByRole("button", { name: "Find another time" }).click();
@@ -175,28 +205,64 @@ test("hides choices when the alternative request becomes unavailable", async ({ 
   await page.getByRole("button", { name: "Check confirmation" }).click();
   await alternativeButton(page, staleSlot).click();
   await expect(page.getByRole("heading", { name: "Request unavailable" })).toBeVisible();
-  await expect(page.getByRole("status")).toContainText("Ask your provider for a new invitation.");
+  await expect(page.getByRole("status")).toContainText("Ask your service provider for a new scheduling link.");
   await expect(alternativeButton(page, staleSlot)).toHaveCount(0);
 });
 
-test("asks for a new link when the invite has also expired", async ({ page }) => {
-  await page.route(statusUrl, (route) => route.fulfill({ json: { ...pending, status: "expired" } }));
-  await openPendingRequest(page);
-  await page.getByRole("button", { name: "Check confirmation" }).click();
-  await page.route(`${apiUrl}/client-invites/${inviteEnvelope.invite_token}`, (route) =>
-    route.fulfill(apiError(410, "INVITE_EXPIRED")),
-  );
-  await page.getByRole("button", { name: "Find another time" }).click();
-  await expect(page.getByRole("heading", { name: "Request unavailable" })).toBeVisible();
-  await expect(page.getByRole("status")).toContainText("Ask your provider for a new link.");
-  await expect(page.getByRole("button", { name: "Show available times" })).toHaveCount(0);
-});
+for (const { status, heading, message, action } of [
+  { status: "declined", heading: "Request declined", message: "declined your request for this time", action: "Request a different time" },
+  { status: "cancelled", heading: "Appointment cancelled", message: "This appointment is no longer scheduled", action: "Find a new appointment" },
+  { status: "expired", heading: "Request expired", message: "This request expired before it could be confirmed", action: "Find another time" },
+] as const) {
+  test(`${status} starts another request from the same invite with a fresh key`, async ({ page }) => {
+    await page.route(statusUrl, (route) => route.fulfill({ json: { ...pending, status } }));
+    const originalPost = page.waitForRequest((request) => request.url() === createUrl && request.method() === "POST");
+    await openPendingRequest(page);
+    const originalBody = (await originalPost).postDataJSON();
+    await page.getByRole("button", { name: "Check confirmation" }).click();
+    await expect(page.getByRole("heading", { name: heading })).toBeVisible();
+    await expect(page.getByRole("status")).toContainText(message);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+
+    await page.route(inviteUrl, (route) => route.fulfill({ json: completedInvite }));
+    await page.route(createUrl, (route) => route.fulfill({ json: { ...pending, id: "replacement-request" } }));
+    const inviteRecheck = page.waitForRequest((request) => request.url() === inviteUrl && request.method() === "GET");
+    await page.getByRole("button", { name: action, exact: true }).click();
+    await inviteRecheck;
+    await expect(page.getByRole("heading", { name: "Saved details" })).toBeVisible();
+    await page.getByRole("button", { name: "Show available times" }).click();
+    const replacementPost = page.waitForRequest((request) => request.url() === createUrl && request.method() === "POST");
+    await page.getByRole("button", { name: "Request this time" }).click();
+    const replacementBody = (await replacementPost).postDataJSON();
+    expect(replacementBody).toEqual({ slot_id: originalBody.slot_id, idempotency_key: expect.any(String) });
+    expect(replacementBody.idempotency_key).not.toBe(originalBody.idempotency_key);
+    await expect(page.getByRole("status")).toContainText("Pending confirmation");
+  });
+}
+
+for (const { requestStatus, action, status, code, heading } of [
+  { requestStatus: "expired", action: "Find another time", status: 410, code: "INVITE_EXPIRED", heading: "Invitation expired" },
+  { requestStatus: "cancelled", action: "Find a new appointment", status: 404, code: "INVITE_NOT_FOUND", heading: "Invitation unavailable" },
+] as const) {
+  test(`asks for a new scheduling link when a restart finds the ${heading.toLowerCase()}`, async ({ page }) => {
+    await page.route(statusUrl, (route) => route.fulfill({ json: { ...pending, status: requestStatus } }));
+    await openPendingRequest(page);
+    await page.getByRole("button", { name: "Check confirmation" }).click();
+    await page.route(inviteUrl, (route) => route.fulfill(apiError(status, code)));
+
+    await page.getByRole("button", { name: action, exact: true }).click();
+    await expect(page.getByRole("heading", { name: heading })).toBeVisible();
+    await expect(page.getByRole("alert")).toContainText("Ask your service provider for a new scheduling link.");
+    await expect(page.getByRole("button", { name: "Show available times" })).toHaveCount(0);
+    await expect(page.getByText(completedInvite.intake.client_name, { exact: true })).toHaveCount(0);
+  });
+}
 
 test("uses the current invite duration when restarting an expired request", async ({ page }) => {
   await page.route(statusUrl, (route) => route.fulfill({ json: { ...pending, status: "expired" } }));
   await openPendingRequest(page);
   await page.getByRole("button", { name: "Check confirmation" }).click();
-  await page.route(`${apiUrl}/client-invites/${inviteEnvelope.invite_token}`, (route) => route.fulfill({
+  await page.route(inviteUrl, (route) => route.fulfill({
     json: { ...completedInvite, allowed_durations_mins: [60, 90], preferred_duration_mins: 90 },
   }));
 

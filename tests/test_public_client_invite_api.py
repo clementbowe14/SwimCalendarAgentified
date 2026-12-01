@@ -254,8 +254,9 @@ def test_unknown_lesson_request_returns_stable_public_error(client):
     ("stored_status", "expired", "canonical_status", "legacy_status"),
     [
         ("pending", False, "requested", "pending"),
-        ("alternatives_sent", False, "needs_new_times", "needs_new_times"),
-        ("declined", False, "needs_new_times", "needs_new_times"),
+        ("alternatives_sent", False, "awaiting_alternatives", "awaiting_alternatives"),
+        ("declined", False, "declined", "declined"),
+        ("cancelled", False, "cancelled", "cancelled"),
         ("alternatives_sent", True, "expired", "expired"),
         ("confirmed", True, "confirmed", "confirmed"),
     ],

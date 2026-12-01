@@ -921,6 +921,9 @@
               "requested",
               "confirmed",
               "needs_new_times",
+              "awaiting_alternatives",
+              "declined",
+              "cancelled",
               "expired"
             ],
             "title": "Status",
@@ -4693,6 +4696,9 @@
               "pending",
               "confirmed",
               "needs_new_times",
+              "awaiting_alternatives",
+              "declined",
+              "cancelled",
               "expired"
             ],
             "title": "Status",

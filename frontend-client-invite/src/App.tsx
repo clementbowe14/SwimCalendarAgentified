@@ -146,10 +146,17 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
 
   const heroContent = getHeroContent(flow.step, envelope.instructor_name, lessonRequest);
   const goToStep = (step: InviteStep) => setFlow((current) => ({ ...current, step }));
-  const showUnavailableRequest = (message: string) => {
-    setLessonRequest(null);
-    setBootstrapError(message);
-    setBootstrapStatus("request-unavailable");
+  const applyLessonRequest = (request: LessonRequest) => {
+    const status = request.status === "needs_new_times" && request.alternative_slots.length === 0
+      ? "awaiting_alternatives"
+      : request.status;
+    const confirmation = status === "confirmed" && request.confirmation?.calendar_links
+      ? request.confirmation
+      : null;
+    setLessonRequest({ ...request, status, confirmation });
+    if (status !== "confirmed") {
+      setFlow((current) => current.step === "calendar" ? { ...current, step: "request" } : current);
+    }
   };
 
   const handleInviteActionError = (error: unknown, message?: string) => {
@@ -266,7 +273,7 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
         : `invite-request:${envelope.invite_token}:${flow.selectedSlotId}`;
       const request = await api.requestLessonSlot(envelope.invite_token, flow.selectedSlotId, idempotencyKey);
       rejectedAlternatives.current.clear();
-      setLessonRequest(request);
+      applyLessonRequest(request);
       setFlow((current) => ({ ...current, step: "request" }));
     } catch (error) {
       handleInviteActionError(error);
@@ -286,7 +293,7 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
       if (slotId !== undefined) {
         try {
           const idempotencyKey = `invite-alternative:${requestId}:${slotId}`;
-          setLessonRequest(await api.selectAlternativeSlot(requestId, slotId, idempotencyKey));
+          applyLessonRequest(await api.selectAlternativeSlot(requestId, slotId, idempotencyKey));
           return;
         } catch (error) {
           if (isUnavailableRequest(error)) throw error;
@@ -299,13 +306,13 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
           } else {
             rejectedAlternatives.current.add(slotId);
           }
-          setLessonRequest({ ...lessonRequest, alternative_slots: [] });
+          applyLessonRequest({ ...lessonRequest, alternative_slots: [] });
         }
       }
 
       const nextRequest = await api.getLessonRequestStatus(requestId);
       // A manual refresh can recover a time that was temporarily unavailable.
-      setLessonRequest({
+      applyLessonRequest({
         ...nextRequest,
         alternative_slots: nextRequest.alternative_slots.filter(
           (slot) => slot.id !== temporarilyRejected && !rejectedAlternatives.current.has(slot.id),
@@ -316,7 +323,8 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
       }
     } catch (error) {
       if (isUnavailableRequest(error)) {
-        showUnavailableRequest("This request is no longer available. Ask your provider for a new invitation.");
+        setLessonRequest(null);
+        setBootstrapStatus("request-unavailable");
         return;
       }
       setErrorMessage(slotId === undefined
@@ -330,8 +338,8 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
 
   const refreshStatus = () => updateLessonRequest();
 
-  const restartExpiredRequest = async () => {
-    if (lessonRequest?.status !== "expired" || requestUpdateInFlight.current) return;
+  const findAnotherTime = async () => {
+    if (!lessonRequest || requestUpdateInFlight.current) return;
     requestUpdateInFlight.current = true;
     setLoading(true);
     setErrorMessage(null);
@@ -341,6 +349,7 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
       window.history.replaceState({ ...window.history.state, clientInviteRestartId: crypto.randomUUID() }, "");
       setEnvelope(latestInvite);
       setIntake(latestInvite.intake);
+      setSlotResponse(null);
       setLessonRequest(null);
       rejectedAlternatives.current.clear();
       setFlow((current) => ({
@@ -352,11 +361,7 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
           : latestInvite.preferred_duration_mins,
       }));
     } catch (error) {
-      if (getInactiveInviteStatus(error)) {
-        showUnavailableRequest("This invitation is no longer active. Ask your provider for a new link.");
-      } else {
-        setErrorMessage("We couldn’t check your invitation. Try again.");
-      }
+      handleInviteActionError(error, "We couldn’t check your invitation. Try again.");
     } finally {
       requestUpdateInFlight.current = false;
       setLoading(false);
@@ -371,6 +376,7 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
         title={heroContent.title}
         copy={heroContent.copy}
         businessName={envelope.business_name}
+        showAvailabilityProof={flow.step !== "request" && flow.step !== "calendar"}
         titleRef={stepTitleRef}
       />
       <FlowProgress currentStep={flow.step} />
@@ -426,7 +432,7 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
           instructorName={envelope.instructor_name}
           onRefreshStatus={refreshStatus}
           onSelectAlternative={updateLessonRequest}
-          onFindNewTimes={restartExpiredRequest}
+          onFindNewTimes={findAnotherTime}
           onCalendar={() => goToStep("calendar")}
           checkingStatus={loading}
         />
@@ -471,7 +477,7 @@ function BootstrapScreen({
         <section className="bootstrap-card" role="status">
           <p className="eyebrow">Client invitation</p>
           <h1>Request unavailable</h1>
-          <p>{error}</p>
+          <p>This request is no longer available. Ask your service provider for a new scheduling link.</p>
         </section>
       </main>
     );

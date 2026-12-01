@@ -82,6 +82,17 @@ test("weekly Google action exposes each dated occurrence", async ({ page }, test
   await page.screenshot({ path: testInfo.outputPath("weekly-calendar.png"), fullPage: true });
 });
 
+test("keeps legacy single-event calendar links on a confirmed request", async ({ page }) => {
+  const { request } = await setup(page);
+  const links = request.confirmation!.calendar_links;
+  links.google_events = [];
+  await page.getByRole("button", { name: "Refresh status" }).click();
+  await page.getByRole("button", { name: "Add to calendar" }).click();
+  await expect(page.getByRole("link", { name: "Google Calendar" })).toHaveAttribute("href", links.google);
+  await expect(page.getByRole("button", { name: "Apple Calendar" })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "Download .ics" })).toBeEnabled();
+});
+
 test("Apple and ICS download from backend origin; HTTP errors never download", async ({ page }) => {
   await setup(page);
   await page.getByRole("button", { name: "Add to calendar" }).click();
@@ -137,5 +148,52 @@ for (const screen of ["request", "handoff"]) {
     await expect(page.getByRole("button", { name: "Add to calendar" })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Download .ics" })).toHaveCount(0);
     await expect(page.getByText(/Sep 5|Aug 29|slot is held|time is held|Request sent/)).toHaveCount(0);
+  });
+}
+
+for (const { status, heading, action } of [
+  { status: "requested", heading: "Request sent", action: "Check confirmation" },
+  { status: "needs_new_times", heading: "Choose a new time", action: "Refresh status" },
+  { status: "awaiting_alternatives", heading: "Waiting for new times", action: "Refresh status" },
+  { status: "declined", heading: "Request declined", action: "Request a different time" },
+  { status: "cancelled", heading: "Appointment cancelled", action: "Find a new appointment" },
+  { status: "expired", heading: "Request expired", action: "Find another time" },
+] as const) {
+  test(`calendar refresh returns to request status for ${status} with stale confirmation`, async ({ page }) => {
+    const { request } = await setup(page);
+    await page.getByRole("button", { name: "Add to calendar" }).click();
+    await expect(page.getByRole("link", { name: "Google Calendar" })).toBeVisible();
+    await expect(page.getByText("Step 5 of 5: Calendar")).toBeVisible();
+
+    request.status = status;
+    request.alternative_slots = [schedulerSlots[1]];
+    if (status === "cancelled") {
+      request.notifications = [
+        { kind: "confirmation", channel: "sms", status: "accepted", updated_at: "2026-08-29T12:00:00Z" },
+        { kind: "invite", channel: "email", status: "delivered", updated_at: "2026-08-27T12:00:00Z" },
+      ];
+    }
+    await page.getByRole("button", { name: "Refresh status" }).click();
+
+    await expect(page.getByRole("heading", { name: "Your appointment request", level: 1 })).toBeFocused();
+    await expect(page.getByRole("heading", { name: heading, level: 2 })).toBeVisible();
+    await expect(page.getByText("Step 4 of 5: Status")).toBeVisible();
+    await expect(page.getByRole("button", { name: action, exact: true })).toBeEnabled();
+    await expect(page.getByLabel("Active appointment dates")).toHaveCount(0);
+    await expect(page.getByText(request.confirmation!.message, { exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Add to calendar" })).toHaveCount(0);
+    await expect(page.getByRole("link", { name: "Google Calendar" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Apple Calendar" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Download .ics" })).toHaveCount(0);
+    await expect(page.getByText("Only appointment times that are available to request are shown.")).toHaveCount(0);
+    await expect(page.getByRole("group", { name: "Alternative appointment times" })).toHaveCount(status === "needs_new_times" ? 1 : 0);
+    if (status === "declined" || status === "cancelled" || status === "expired") {
+      await expect(page.locator(".request-timeline")).toHaveCount(0);
+    }
+    if (status === "cancelled") {
+      await expect(page.getByText("Confirmation message history")).toBeVisible();
+      await expect(page.getByText("Text: accepted by provider (delivery unconfirmed)")).toBeVisible();
+      await expect(page.getByText(/: delivered/)).toHaveCount(0);
+    }
   });
 }

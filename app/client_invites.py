@@ -57,6 +57,7 @@ from app.api_schemas import (
     ClientInviteAlternativeSelectionRequest,
     ClientInviteLessonRequestCreate,
     ClientInviteLessonRequestResponse,
+    ClientInviteRequestStatus,
     ClientInviteLocation,
     ClientInviteSlot,
     ClientInviteUnavailableWindow,
@@ -759,13 +760,19 @@ def get_client_lesson_request_status(request_token: str) -> ClientInviteLessonRe
 
 def get_legacy_request_status(request_token: str) -> PublicRequestStatusResponse:
     with db.SessionLocal() as session:
+        session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+        now = datetime.datetime.utcnow()
         request = require_public_lesson_request(session, request_token)
-        status = _public_request_status(request)
+        offers = _current_alternative_offers(session, request, now)
+        status = _public_request_status(request, has_alternatives=bool(offers), now=now)
         messages = {
-            "requested": "Your lesson request is waiting for instructor confirmation.",
-            "confirmed": "Your lesson request was confirmed by the instructor.",
-            "needs_new_times": "The instructor needs you to choose new lesson times.",
-            "expired": "This lesson request has expired. Please choose a new time.",
+            "requested": "Your request is pending confirmation. Someone else may book this time.",
+            "confirmed": "Your provider confirmed the appointment.",
+            "needs_new_times": "Your provider offered different appointment times.",
+            "awaiting_alternatives": "Your request is waiting for new appointment times.",
+            "declined": "Your provider declined this request. You can request a different time.",
+            "cancelled": "Your provider cancelled this appointment. You can request a new appointment.",
+            "expired": "This request expired before confirmation. You can request another time.",
         }
         return PublicRequestStatusResponse(
             request_token=request.request_token,
@@ -1206,6 +1213,7 @@ def _lesson_request_response(request_token: str) -> ClientInviteLessonRequestRes
         request = require_public_lesson_request(session, request_token)
         appointments = _request_appointments(session, request)
         offers = _current_alternative_offers(session, request, now)
+        status = _public_request_status(request, has_alternatives=bool(offers), now=now)
         notifications = public_notifications(session, request.id)
     timezone_name, uses_authoritative_timezone = _instructor_response_timezone(
         request.instructor_id
@@ -1228,7 +1236,7 @@ def _lesson_request_response(request_token: str) -> ClientInviteLessonRequestRes
         id=request.request_token,
         invite_token=request.invite_token,
         slot=slot,
-        status=_public_request_status(request, now=now),
+        status=status,
         requested_at_iso=request.created_at,
         alternative_slots=[
             _offer_slot_response(
@@ -1278,7 +1286,7 @@ def _confirmation_response(
             for index, _ in enumerate(appointments)
         ],
         message=(
-            "Your swim lesson is confirmed for "
+            "Your appointment is confirmed for "
             f"{_display_slot(local_start, timezone_label=timezone_label)}."
         ),
         confirmed_at_iso=first.created_at,
@@ -1391,13 +1399,21 @@ def _instructor_response_timezone(instructor_id: str) -> tuple[str, bool]:
         return "UTC", False
 
 
-def _public_request_status(request: LessonRequestDB, *, now: datetime.datetime | None = None) -> str:
-    if _is_expired(request, now=now):
-        return "expired"
-    if request.status in {"accepted", "confirmed"}:
+def _public_request_status(
+    request: LessonRequestDB, *, has_alternatives: bool, now: datetime.datetime,
+) -> ClientInviteRequestStatus:
+    if request.status == "declined":
+        return "declined"
+    if request.status == "cancelled":
+        return "cancelled"
+    if request.status == "confirmed":
         return "confirmed"
-    if request.status in {"alternatives_sent", "declined", "cancelled"}:
-        return "needs_new_times"
+    if _is_expired(request, now=now) or request.invite.expires_at <= now:
+        return "expired"
+    if request.status == "accepted":
+        return "confirmed"
+    if request.status == "alternatives_sent":
+        return "needs_new_times" if has_alternatives else "awaiting_alternatives"
     return "requested"
 
 

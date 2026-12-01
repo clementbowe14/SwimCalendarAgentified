@@ -1,11 +1,11 @@
 export type LessonLocationType = "home" | "facility";
 export type RequestStatus =
-  | "draft"
-  | "searching"
-  | "slots_ready"
   | "requested"
   | "confirmed"
   | "needs_new_times"
+  | "awaiting_alternatives"
+  | "declined"
+  | "cancelled"
   | "expired";
 export type CalendarProvider = "google" | "apple" | "ics";
 

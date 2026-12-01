@@ -1122,7 +1122,7 @@ class PublicLessonRequestResponse(BaseModel):
 class PublicRequestStatusResponse(BaseModel):
     notifications: list[NotificationStatus] = Field(default_factory=list)
     request_token: str
-    status: Literal["pending", "confirmed", "needs_new_times", "expired"]
+    status: Literal["pending", "confirmed", "needs_new_times", "awaiting_alternatives", "declined", "cancelled", "expired"]
     message: str
 
 
@@ -1258,12 +1258,17 @@ class ClientInviteLessonConfirmation(BaseModel):
     calendar_links: ClientInviteCalendarLinks
 
 
+ClientInviteRequestStatus = Literal[
+    "requested", "confirmed", "needs_new_times", "awaiting_alternatives", "declined", "cancelled", "expired",
+]
+
+
 class ClientInviteLessonRequestResponse(BaseModel):
     notifications: list[NotificationStatus] = Field(default_factory=list)
     id: str
     invite_token: str
     slot: ClientInviteSlot
-    status: Literal["requested", "confirmed", "needs_new_times", "expired"]
+    status: ClientInviteRequestStatus
     requested_at_iso: datetime
     alternative_slots: list[ClientInviteSlot] = Field(default_factory=list)
     confirmation: Optional[ClientInviteLessonConfirmation] = None

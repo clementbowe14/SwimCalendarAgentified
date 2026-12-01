@@ -6,10 +6,11 @@ type BrandHeaderProps = {
   title: string;
   copy?: string;
   businessName: string;
+  showAvailabilityProof: boolean;
   titleRef: RefObject<HTMLHeadingElement | null>;
 };
 
-export function BrandHeader({ eyebrow, title, copy, businessName, titleRef }: BrandHeaderProps) {
+export function BrandHeader({ eyebrow, title, copy, businessName, showAvailabilityProof, titleRef }: BrandHeaderProps) {
   return (
     <section className="client-hero">
       <div className="brand-row">
@@ -29,10 +30,12 @@ export function BrandHeader({ eyebrow, title, copy, businessName, titleRef }: Br
       <p className="eyebrow">{eyebrow}</p>
       <h1 ref={titleRef} tabIndex={-1}>{title}</h1>
       {copy ? <p>{copy}</p> : null}
-      <div className="hero-proof">
-        <CalendarIcon />
-        <span>Only appointment times that are available to request are shown.</span>
-      </div>
+      {showAvailabilityProof ? (
+        <div className="hero-proof">
+          <CalendarIcon />
+          <span>Only appointment times that are available to request are shown.</span>
+        </div>
+      ) : null}
     </section>
   );
 }

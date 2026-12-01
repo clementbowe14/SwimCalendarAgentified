@@ -104,11 +104,14 @@ test.describe("client invite self-booking flow", () => {
     await page.goto("/");
     await page.getByRole("button", { name: "Continue to availability" }).click();
     await page.getByRole("button", { name: "Show available times" }).click();
+    const availabilityProof = page.getByText("Only appointment times that are available to request are shown.");
+    await expect(availabilityProof).toBeVisible();
     await page.getByRole("button", { name: "Request this time" }).click();
 
     const requestHeading = page.getByRole("heading", { name: "Your appointment request" });
     await expect(requestHeading).toBeVisible();
     await expect(requestHeading).toBeFocused();
+    await expect(availabilityProof).toHaveCount(0);
     await expect(page.getByRole("status")).toContainText("Pending confirmation. Someone else may book this time.");
     await expect(page.getByText(/(slot|time) is held/i)).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Add to calendar" })).toHaveCount(0);
@@ -153,6 +156,7 @@ test.describe("client invite self-booking flow", () => {
     await expect(calendarHeading).toBeVisible();
     await expect(calendarHeading).toBeFocused();
     await expect(page.getByRole("heading", { name: "Ready for your calendar" })).toBeVisible();
+    await expect(page.getByText("Only appointment times that are available to request are shown.")).toHaveCount(0);
     await expectInviteProgress(page, "Step 5 of 5: Calendar", 100);
     await expect(page.getByRole("link", { name: "Google Calendar" })).toHaveAttribute("href", /https:\/\/calendar.google.com\/calendar\/render/);
     await expect(page.getByText("Added to Google Calendar.")).toHaveCount(0);
