@@ -5,8 +5,8 @@ from uuid import uuid4
 
 from app import db, timezones
 from app.api_errors import (
-    ApiException, CalendarAvailabilityUnavailable, InviteExpired, InviteNotFound, LessonRequestExpired,
-    LessonRequestNotFound, SlotOfferNotFound,
+    ApiException, CalendarAvailabilityUnavailable, IdempotencyConflict, InviteExpired, InviteNotFound,
+    LessonRequestExpired, LessonRequestNotFound, SlotOfferNotFound,
 )
 from app.config import demo_data_access_enabled_from_env
 from app.models import ClientDB, InstructorDB, InviteSlotOfferDB, InviteTokenDB, LessonRequestDB, ProviderAccountDB
@@ -173,6 +173,10 @@ def create_lesson_request(
         invite = require_active_invite(session, invite_token, instructor_id=instructor_id, lock=True)
         offer = None
         if original_slot_offer_id is not None:
+            if idempotency_key:
+                replay = find_client_slot_request_replay(session, invite, idempotency_key, original_slot_offer_id)
+                if replay is not None:
+                    return replay
             offer = require_active_search_offer(session, invite_token, instructor_id, original_slot_offer_id)
         capped_expires_at = _request_expires_at(invite, expires_at)
         client_id = None
@@ -207,6 +211,7 @@ def create_lesson_request(
             idempotency_key=idempotency_key,
             recurrence=recurrence,
             recurrence_count=recurrence_count,
+            submitted_slot_offer_id=original_slot_offer_id,
             original_slot_offer_id=original_slot_offer_id,
             client_availability_windows=offer.client_availability_windows if offer is not None else None,
             expires_at=capped_expires_at,
@@ -238,12 +243,20 @@ def create_lesson_request(
 
 
 def _replay_lesson_request(existing: LessonRequestDB, requested: LessonRequestDB) -> LessonRequestRecord:
-    fields = (
-        "invite_token", "instructor_id", "original_slot_offer_id", "client_name", "client_address",
-        "slot_start", "slot_end", "duration_mins", "travel_time_mins", "buffer_mins",
-        "distance_miles", "location_type", "recurrence", "recurrence_count",
-    )
-    if any(getattr(existing, field) != getattr(requested, field) for field in fields):
+    if requested.submitted_slot_offer_id is not None:
+        matches = (
+            existing.invite_token == requested.invite_token
+            and existing.instructor_id == requested.instructor_id
+            and _matches_submitted_slot(existing, requested.submitted_slot_offer_id)
+        )
+    else:
+        fields = (
+            "invite_token", "instructor_id", "original_slot_offer_id", "client_name", "client_address",
+            "slot_start", "slot_end", "duration_mins", "travel_time_mins", "buffer_mins",
+            "distance_miles", "location_type", "recurrence", "recurrence_count",
+        )
+        matches = all(getattr(existing, field) == getattr(requested, field) for field in fields)
+    if not matches:
         raise db.IdempotencyKeyConflictError("Idempotency key was already used for a different request.")
     return _lesson_request_record(existing)
 
@@ -287,6 +300,37 @@ def _retire_request_offers(
         instructor_id=request.instructor_id,
     ).filter(InviteSlotOfferDB.offer_kind.in_(offer_kinds), InviteSlotOfferDB.expires_at > now).update(
         {InviteSlotOfferDB.expires_at: now}, synchronize_session=False,
+    )
+
+
+def find_client_slot_request_replay(
+    session: Session, invite: InviteTokenDB, idempotency_key: str, slot_id: str,
+) -> LessonRequestRecord | None:
+    request = session.query(LessonRequestDB).filter_by(
+        idempotency_key=idempotency_key, invite_token=invite.token, instructor_id=invite.instructor_id,
+    ).first()
+    if request is None:
+        return None
+    if not _matches_submitted_slot(request, slot_id):
+        raise IdempotencyConflict()
+    return _lesson_request_record(request)
+
+
+def _matches_submitted_slot(request: LessonRequestDB, slot_id: str) -> bool:
+    if request.submitted_slot_offer_id is not None:
+        return request.submitted_slot_offer_id == slot_id
+    if request.original_slot_offer_id != slot_id:
+        return False
+
+    # An older writer may leave the submitted ID unset. Its original search
+    # offer can still prove the submission after the offer expires.
+    offer = request.original_slot_offer
+    return (
+        offer is not None
+        and offer.invite_token == request.invite_token
+        and offer.instructor_id == request.instructor_id
+        and offer.offer_kind == "search"
+        and offer.lesson_request_id is None
     )
 
 
