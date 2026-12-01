@@ -25,6 +25,10 @@ def is_availability_search_path(path: str) -> bool:
     )
 
 
+def is_intake_completion_path(path: str) -> bool:
+    return path.startswith("/api/public/client-invites/") and path.rstrip("/").endswith("/intake/complete")
+
+
 class ApiException(Exception):
     def __init__(
         self,
@@ -371,6 +375,11 @@ async def api_exception_handler(request: Request, exc: ApiException) -> JSONResp
 
 async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
     path = google_calendar_oauth_route_path(request.scope["path"], request.scope.get("root_path", "")).rstrip("/")
+    if is_intake_completion_path(path):
+        return JSONResponse(
+            status_code=422,
+            content=error_payload("VALIDATION_ERROR", "Check your contact details, location, and availability."),
+        )
     redact_inputs = path.startswith(("/api/auth/coach", "/api/public/")) or is_availability_search_path(path)
     details = {
         "fields": [

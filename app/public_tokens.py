@@ -179,7 +179,9 @@ def create_lesson_request(
         if invite.client_id is not None:
             client_id = session.query(ClientDB.id).filter_by(
                 id=invite.client_id, instructor_id=instructor_id, status="active",
-            ).scalar()
+            ).with_for_update(read=True, of=ClientDB).scalar()
+            if client_id is None:
+                raise InviteNotFound()
         request = LessonRequestDB(
             id=f"lr_{uuid4().hex[:12]}",
             request_token=f"req_{uuid4().hex[:12]}",

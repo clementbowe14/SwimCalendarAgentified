@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time, timedelta, timezone
 from threading import Barrier
+from time import monotonic
 from unittest.mock import Mock
 
 import pytest
@@ -13,6 +14,7 @@ from app.models import (
     InviteIntakeDB, InviteTokenDB, LessonRequestDB,
 )
 from app.routing import GeocodeFailed
+from app.routing_providers import routing_request_deadline
 
 
 CLIENTS = "/api/coach/clients"
@@ -72,7 +74,11 @@ def test_new_intake_persists_profile_before_a_request_and_links_future_requests(
     assert draft.json()["completed_preferences"] is None
     assert _client_list(api, headers) == initial
 
-    geocode = Mock(return_value=(30.3300, -97.7200))
+    def bounded_geocode(_address):
+        assert monotonic() < routing_request_deadline.get() <= monotonic() + 15
+        return 30.3300, -97.7200
+
+    geocode = Mock(side_effect=bounded_geocode)
     monkeypatch.setattr(tools.routing_provider, "geocode", geocode)
     response = _complete(api, token, {**BASE, "name": " Robin Client ", "notes": " Use the side entrance. "})
     assert response.status_code == 200, response.text
@@ -356,6 +362,57 @@ def test_conversion_refuses_inactive_or_foreign_link_and_hides_profile_data(
     geocode.assert_not_called()
 
 
+def test_unexpected_completion_failure_returns_a_private_error(api_client, coach_auth_headers, monkeypatch, caplog):
+    token = _new_link(api_client, coach_auth_headers)
+    monkeypatch.setattr(tools.routing_provider, "geocode", Mock(side_effect=RuntimeError("private routing context")))
+    result = _complete(api_client, token)
+    assert result.status_code == 500
+    assert result.json()["error"]["code"] == "INTERNAL_SERVER_ERROR"
+    assert result.headers["Cache-Control"] == "private, no-store"
+    assert "private routing context" not in result.text
+    assert "private routing context" not in caplog.text
+
+
+def test_locked_client_returns_retryable_failure_without_saving_intake(api_client, coach_auth_headers):
+    api, headers = api_client, coach_auth_headers
+    client_id = "client_sofia"
+    token = _new_link(api, headers, client_id)
+    initial = _client_list(api, headers)
+    with db.SessionLocal.begin() as session:
+        session.query(ClientDB).filter_by(id=client_id).with_for_update().one()
+        result = _complete(api, token, _provider_location())
+        assert result.status_code == 503, result.text
+        assert result.json()["error"]["code"] == "INTAKE_UNAVAILABLE"
+    assert _client_list(api, headers) == initial
+    assert api.get(f"{PUBLIC}/{token}").json()["completed_preferences"] is None
+    assert _complete(api, token, _provider_location()).status_code == 200
+
+
+def test_completed_link_refuses_inactive_client_replay_and_redemption(api_client, coach_auth_headers):
+    api, headers = api_client, coach_auth_headers
+    client_id = "client_sofia"
+    token = _new_link(api, headers, client_id)
+    payload = _provider_location()
+    assert _complete(api, token, payload).status_code == 200
+    result = api.post(f"{PUBLIC}/{token}/availability/search", json={
+        "client_name": BASE["name"], "is_instructor_facility": True, "duration_mins": 60, "limit": 1,
+    })
+    assert result.status_code == 200, result.text
+    [slot] = result.json()["slots"]
+    with db.SessionLocal.begin() as session:
+        client = session.get(ClientDB, client_id)
+        client.status = "deactivated"
+        client.deactivated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+
+    readback = api.get(f"{PUBLIC}/{token}")
+    retry = _complete(api, token, payload)
+    booking = api.post(f"{PUBLIC}/{token}/lesson-requests", json={"slot_id": slot["id"]})
+    assert readback.status_code == retry.status_code == booking.status_code == 404
+    assert readback.json() == retry.json() == booking.json()
+    with db.SessionLocal() as session:
+        assert session.query(LessonRequestDB).filter_by(invite_token=token).count() == 0
+
+
 def test_invalid_input_or_unresolvable_location_never_creates_a_profile(
     api_client, coach_auth_headers, assert_public_payload_safe, monkeypatch,
 ):
@@ -365,14 +422,19 @@ def test_invalid_input_or_unresolvable_location_never_creates_a_profile(
     for body in (
         {**BASE, "phone": "", "email": ""},
         {**BASE, "phone": "private invalid contact"},
+        {**BASE, "phone": "1" * 65},
+        {**BASE, "email": "private-contact@@example.com"},
+        {**BASE, "private-field-name": "private-field-value"},
         {**BASE, "availability": [WINDOWS[0], WINDOWS[0]]},
         {**BASE, "client_location": {"address": HOME_ADDRESS, "lat": 12, "lng": 34}},
         {**BASE, "recurrence": "weekly"},
     ):
         invalid = _complete(api, token, body)
         assert invalid.status_code == 422, invalid.text
-        assert "private invalid contact" not in invalid.text
-        assert all("input" not in error for error in invalid.json()["error"]["details"]["fields"])
+        assert invalid.json() == {"error": {
+            "code": "VALIDATION_ERROR", "message": "Check your contact details, location, and availability.",
+        }}
+        assert invalid.headers["Cache-Control"] == "private, no-store"
     bad_duration = _complete(api, token, {**BASE, "default_duration_mins": 15})
     assert bad_duration.status_code == 400
     geocode = Mock(side_effect=GeocodeFailed("Provider response with private routing details"))

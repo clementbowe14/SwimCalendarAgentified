@@ -398,11 +398,14 @@ class CoachClientAvailabilityWindowMutation(BaseModel):
         return self
 
 
+CLIENT_PHONE_MAX_LENGTH = 64
+
+
 class CoachClientMutation(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str = Field(min_length=1, max_length=120, strict=True)
-    phone: Optional[str] = Field(max_length=64, strict=True)
+    phone: Optional[str] = Field(max_length=CLIENT_PHONE_MAX_LENGTH, strict=True)
     email: Optional[EmailStr] = Field(max_length=254)
     notes: str = Field(max_length=4000, strict=True)
     location_mode: Literal["client_location", "service_location"]
@@ -431,6 +434,8 @@ class CoachClientMutation(BaseModel):
     def normalize_phone(cls, value: object) -> object:
         if value is None or not isinstance(value, str):
             return value
+        if len(value) > CLIENT_PHONE_MAX_LENGTH:
+            raise ValueError("Phone number is too long.")
         if _contains_unsafe_plain_text_character(value):
             raise ValueError("Phone number cannot contain control characters.")
         normalized = value.strip(" ")

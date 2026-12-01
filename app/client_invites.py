@@ -3,6 +3,7 @@ import datetime
 import hashlib
 import json
 from collections.abc import Callable
+from threading import BoundedSemaphore
 from typing import Optional
 from uuid import uuid4
 
@@ -70,7 +71,9 @@ from app.api_schemas import (
     PublicRequestStatusResponse,
     PublicTimeSlotResponse,
 )
-from app.availability_search import AvailabilityRange, search_one_time_availability
+from app.availability_search import (
+    AvailabilityRange, availability_search_deadline, availability_search_session, search_one_time_availability,
+)
 from app.models import (
     AppointmentDB, ClientAvailabilityWindowDB, ClientDB, InviteIntakeDB, InviteSlotOfferDB,
     InviteTokenDB, LessonRequestDB, LocationInfo, TimeSlotDTO,
@@ -110,11 +113,13 @@ from app.routing import (
 from app.engine import BufferPolicy
 from app.scheduler_settings import load_buffer_policy
 from app.routing_cache import read_only_database_route_cache
+from app.routing_providers import routing_request_deadline
 
 
 WEEKLY_OCCURRENCE_COUNT = 4
 WEEKDAY_ABBREVIATIONS = {day[:3]: day for day in PROVIDER_WEEKDAYS}
 HOME_POOL_ADDRESS_PROMPT = "Enter home pool address"
+_INTAKE_GEOCODING_SLOTS = BoundedSemaphore(4)
 _CalendarSourceBuilder = Callable[[Callable[[], Session]], CalendarBusySource]
 _CONTROL_EXCEPTIONS = (asyncio.CancelledError, KeyboardInterrupt, SystemExit, GeneratorExit)
 
@@ -152,9 +157,10 @@ def submit_client_invite_intake(
     ):
         raise InvalidSchedulingRequest("Enter a home pool address.")
     with db.SessionLocal.begin() as session:
-        require_active_invite(session, invite.token, instructor_id=invite.instructor_id, lock=True)
+        link = require_active_invite(session, invite.token, instructor_id=invite.instructor_id, lock=True)
         existing = _find_intake(session, invite.token)
         if existing is not None and existing.completion is not None:
+            _linked_intake_client(session, link, lock=False)
             return _saved_intake_envelope(invite, existing)
         existing = _store_intake(session, invite.token, existing, intake)
         session.flush()
@@ -170,27 +176,30 @@ def complete_client_invite_intake(
     fingerprint = hashlib.sha256(json.dumps(
         request.model_dump(mode="json"), sort_keys=True, separators=(",", ":"),
     ).encode()).hexdigest()
+    deadline = availability_search_deadline()
     try:
-        with db.SessionLocal() as session:
+        with availability_search_session(deadline) as session:
             invite = require_active_invite(session, token)
+            _linked_intake_client(session, invite, lock=False)
             current = invite_context(session, invite)
             prior = _find_intake(session, token)
             if prior is not None and prior.completion is not None:
                 return _saved_intake_envelope(current, prior, fingerprint)
-            _linked_intake_client(session, invite, lock=False)
             _require_completion_settings(current, request)
 
         # A routing request can wait on the network. Take write locks after it returns.
-        client_location = _geocode_intake_address(request.client_location.address) if request.client_location else None
-        with db.SessionLocal.begin() as session:
+        client_location = None
+        if request.client_location is not None:
+            client_location = _geocode_intake_address(request.client_location.address, deadline)
+
+        with availability_search_session(deadline) as session, session.begin():
             invite = require_active_invite(session, token, instructor_id=current.instructor_id, lock=True)
+            client = _linked_intake_client(session, invite, lock=True)
             current = invite_context(session, invite)
             prior = _find_intake(session, token)
             if prior is not None and prior.completion is not None:
                 return _saved_intake_envelope(current, prior, fingerprint)
             _require_completion_settings(current, request)
-
-            client = _linked_intake_client(session, invite, lock=True)
             if client is None:
                 client = ClientDB(id=f"client_{uuid4().hex}", instructor_id=invite.instructor_id, revision=1)
                 session.add(client)
@@ -247,7 +256,7 @@ def complete_client_invite_intake(
             # A profile or availability row can block the flush past the invite expiry.
             require_active_invite(session, token, instructor_id=invite.instructor_id)
             return _saved_intake_envelope(current, saved)
-    except SQLAlchemyError:
+    except (SQLAlchemyError, AvailabilitySearchBudgetExceeded):
         raise ApiException("INTAKE_UNAVAILABLE", "We couldn’t save these details. Try again.", 503) from None
 
 
@@ -258,9 +267,12 @@ def _require_completion_settings(invite: InviteContext, request: ClientInviteCom
         raise ProviderSetupRequired(public=True)
 
 
-def _geocode_intake_address(address: str) -> CoachClientLocationResponse:
+def _geocode_intake_address(address: str, deadline: float) -> CoachClientLocationResponse:
     if address.casefold() == HOME_POOL_ADDRESS_PROMPT.casefold():
         raise InvalidSchedulingRequest("Enter an appointment address.")
+    if not _INTAKE_GEOCODING_SLOTS.acquire(blocking=False):
+        raise RoutingProviderUnavailableApiError()
+    deadline_token = routing_request_deadline.set(deadline)
     try:
         lat, lng = tools.routing_provider.geocode(address)
         return CoachClientLocationResponse(address=address, lat=lat, lng=lng)
@@ -272,6 +284,9 @@ def _geocode_intake_address(address: str) -> CoachClientLocationResponse:
         raise RoutingTimeoutApiError() from None
     except (RoutingProviderUnavailable, RouteEstimateFailed):
         raise RoutingProviderUnavailableApiError() from None
+    finally:
+        routing_request_deadline.reset(deadline_token)
+        _INTAKE_GEOCODING_SLOTS.release()
 
 
 def _linked_intake_client(session: Session, invite: InviteTokenDB, *, lock: bool) -> ClientDB | None:
@@ -994,9 +1009,11 @@ def _load_or_default_intake(
     invite: InviteContext,
 ) -> tuple[ClientInviteIntakeResponse, ClientInviteCompletedPreferences | None]:
     with db.SessionLocal() as session:
-        require_active_invite(session, invite.token, instructor_id=invite.instructor_id)
+        link = require_active_invite(session, invite.token, instructor_id=invite.instructor_id)
         intake = _find_intake(session, invite.token)
         if intake is not None:
+            if intake.completion is not None:
+                _linked_intake_client(session, link, lock=False)
             return _intake_response(intake), _completed_preferences(intake)
     return ClientInviteIntakeResponse(
         client_name="",
