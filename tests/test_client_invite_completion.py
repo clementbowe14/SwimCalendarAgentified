@@ -121,7 +121,16 @@ def test_new_intake_persists_profile_before_a_request_and_links_future_requests(
     })
     assert result.status_code == 200, result.text
     [slot] = result.json()["slots"]
-    requested = api.post(f"{PUBLIC}/{token}/lesson-requests", json={"slot_id": slot["id"]})
+    request_url = f"{PUBLIC}/{token}/lesson-requests"
+    selection = {"slot_id": slot["id"]}
+    with db.SessionLocal.begin() as session:
+        session.query(ClientDB).filter_by(id=client_id).with_for_update().one()
+        unavailable = api.post(request_url, json=selection)
+        assert unavailable.status_code == 503, unavailable.text
+        assert unavailable.json()["error"]["code"] == "REQUEST_UNAVAILABLE"
+        assert_public_payload_safe(unavailable.json())
+        assert session.query(LessonRequestDB).filter_by(invite_token=token).count() == 0
+    requested = api.post(request_url, json=selection)
     assert requested.status_code == 200, requested.text
     assert_public_payload_safe(requested.json())
     with db.SessionLocal() as session:

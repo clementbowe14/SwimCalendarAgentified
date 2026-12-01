@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from app import db, timezones
 from app.api_errors import (
-    CalendarAvailabilityUnavailable, InviteExpired, InviteNotFound, LessonRequestExpired,
+    ApiException, CalendarAvailabilityUnavailable, InviteExpired, InviteNotFound, LessonRequestExpired,
     LessonRequestNotFound, SlotOfferNotFound,
 )
 from app.config import demo_data_access_enabled_from_env
@@ -177,9 +177,12 @@ def create_lesson_request(
         capped_expires_at = _request_expires_at(invite, expires_at)
         client_id = None
         if invite.client_id is not None:
-            client_id = session.query(ClientDB.id).filter_by(
-                id=invite.client_id, instructor_id=instructor_id, status="active",
-            ).with_for_update(read=True, of=ClientDB).scalar()
+            try:
+                client_id = session.query(ClientDB.id).filter_by(
+                    id=invite.client_id, instructor_id=instructor_id, status="active",
+                ).with_for_update(read=True, nowait=True, of=ClientDB).scalar()
+            except OperationalError:
+                raise ApiException("REQUEST_UNAVAILABLE", "We couldn’t save your request. Try again.", 503) from None
             if client_id is None:
                 raise InviteNotFound()
         request = LessonRequestDB(
