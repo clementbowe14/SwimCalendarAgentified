@@ -828,6 +828,8 @@ class LessonRequestDB(Base):
     status = Column(String, nullable=False, default="pending")
     recurrence = Column(String, nullable=False, default="single")
     recurrence_count = Column(Integer, nullable=False, default=1)
+    # The submitted ID remains available after the selected offer changes or is deleted.
+    submitted_slot_offer_id = Column(String, nullable=True)
     original_slot_offer_id = Column(String, ForeignKey("invite_slot_offers.id"), nullable=True)
     confirmed_slot_offer_id = Column(String, ForeignKey("invite_slot_offers.id"), nullable=True)
     alternative_selected_by_client = Column(Boolean, nullable=False, default=False, server_default=text("false"))
