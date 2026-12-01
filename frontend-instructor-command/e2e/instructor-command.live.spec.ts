@@ -567,13 +567,19 @@ test.describe("instructor command real-backend integration", () => {
       return { id: invite.id, url: url.href };
     };
 
+    const clients = await getJson<{ clients: Array<{ id: string; name: string }> }>(
+      page.context().request, `${liveApiBase}/coach/clients`, "existing invite recipient",
+    );
+    const existing = clients.clients.find(({ id }) => id === "client_sofia");
+    expect(existing).toBeDefined();
     const newLink = await createAndCopy(null, "New client");
-    const linked = await createAndCopy("client_sofia", "Sofia Martinez");
+    const linked = await createAndCopy(existing!.id, existing!.name);
     const clientPage = await browser.newPage({ viewport: { width: 393, height: 851 } });
     try {
       await clientPage.goto(newLink.url);
       await expect(clientPage.getByLabel("Client name")).toHaveValue("");
       await clientPage.getByLabel("Client name").fill("Live invite client");
+      await clientPage.getByLabel("Phone number").fill("+15125550120");
       await clientPage.getByRole("button", { name: "Provider location" }).click();
       await expect(clientPage.getByLabel("Service location")).not.toHaveValue("");
       await clientPage.getByRole("button", { name: "Continue to availability" }).click();
@@ -604,7 +610,8 @@ test.describe("instructor command real-backend integration", () => {
       await clientPage.goto(linked.url);
       await expect(clientPage.getByLabel("Client name")).toHaveValue("");
       await expect(clientPage.getByLabel("Email")).toHaveValue("");
-      await clientPage.getByLabel("Client name").fill("Live linked client");
+      await clientPage.getByLabel("Client name").fill(existing!.name);
+      await clientPage.getByLabel("Phone number").fill("+15125550121");
       await clientPage.getByLabel("Appointment address").fill("820 Lakeview Dr, Austin, TX");
       await clientPage.getByRole("button", { name: "Continue to availability" }).click();
       await clientPage.getByLabel("Weekdays time availability").getByRole("button", { name: "10 AM-12 PM" }).click();
@@ -636,7 +643,7 @@ test.describe("instructor command real-backend integration", () => {
     let requestToken: string;
     let selectedSlot: LiveSlot;
     try {
-      requestToken = await requestAppointmentFromInvite(clientPage, clientName);
+      requestToken = await requestAppointmentFromInvite(clientPage, coachRequest, clientName);
       await signIn(staleCoachPage);
       await staleCoachPage.getByRole("button", { name: "Requests", exact: true }).click();
       const staleConfirm = staleCoachPage.locator("article.request-card").filter({ hasText: clientName })
@@ -767,13 +774,146 @@ test.describe("instructor command real-backend integration", () => {
       { start: selectedStart, end: selectedEnd },
     ]);
   });
+
+  test("persists invite intake before booking and updates the same client from a linked invite", async ({ browser, page }) => {
+    await signIn(page);
+    const coach = page.context().request;
+    const clientName = `Live intake ${Date.now().toString(36)}`;
+    const address = "450 North Blvd, Austin, TX";
+    const readClients = async () => {
+      const { clients } = await getJson<{ clients: Array<{ id: string; name: string; revision: number }> }>(
+        coach, `${liveApiBase}/coach/clients`, "provider client list",
+      );
+      return clients;
+    };
+    const originalClients = await readClients();
+    const first = await createLiveClientInvite(coach, null);
+    const client = await browser.newPage({ viewport: { width: 393, height: 851 } });
+    const offerTimes = client.getByRole("button", { name: "Show available times" });
+    const starts = client.getByRole("button", { name: "Request this time" });
+    const showProviderRecord = async (id: string, locationLabel: string, expectedAddress: string) => {
+      await page.reload();
+      await page.getByRole("button", { name: "Find", exact: true }).click();
+      const finder = page.locator(".finder-form");
+      await finder.getByRole("combobox", { name: "Client", exact: true }).selectOption(id, { timeout: 5_000 });
+      await expect(finder.getByRole("heading", { name: clientName, exact: true })).toBeVisible();
+      await expect(finder.getByLabel(locationLabel, { exact: true })).toHaveValue(expectedAddress);
+      await expect(finder.getByLabel("Availability windows")).toHaveValue(/tuesday 10:00-12:00/);
+    };
+
+    try {
+      await client.goto(first.share_url!);
+      await client.getByLabel("Client name").fill(clientName);
+      await client.getByLabel("Phone number").fill("+15125550142");
+      await client.getByLabel("Appointment address").fill(address);
+      await client.getByLabel(/should know/).fill("Use the side entrance.");
+      await client.getByRole("button", { name: "Continue to availability" }).click();
+      await chooseLiveIntakePreferences(client, 60);
+      expect(await readClients()).toEqual(originalClients);
+
+      let completions = 0;
+      let searches = 0;
+      client.on("request", (request) => {
+        if (request.url().endsWith("/availability/search")) searches++;
+      });
+      await client.route(`${publicApiBase}/client-invites/${first.id}/intake/complete`, async (route) => {
+        completions++;
+        if (completions === 1) {
+          const saved = await route.fetch();
+          expect(saved.status()).toBe(200);
+          await route.abort();
+        } else {
+          await route.continue();
+        }
+      });
+
+      await offerTimes.click();
+      await expect(client.getByRole("alert")).toBeVisible();
+      expect(searches).toBe(0);
+      const profiles = (await readClients()).filter(({ name }) => name === clientName);
+      expect(profiles).toHaveLength(1);
+      const [created] = profiles;
+      expect(created).toMatchObject({
+        phone: "+15125550142", email: null, notes: "Use the side entrance.",
+        location_mode: "client_location", client_location: { address },
+        default_duration_mins: 60, revision: 1,
+        availability: expect.arrayContaining([expect.objectContaining({
+          days: ["tuesday"], start_time: "10:00", end_time: "12:00",
+        })]),
+      });
+
+      await offerTimes.click();
+      await expect(starts).toBeEnabled();
+      expect(completions).toBe(2);
+      expect((await readClients()).filter(({ name }) => name === clientName)).toEqual(profiles);
+      await client.reload();
+      await expect(offerTimes).toBeVisible();
+      await expect(client.getByRole("button", { name: "60 min", exact: true })).toHaveAttribute("aria-pressed", "true");
+      await showProviderRecord(created.id, "Client location", address);
+
+      const linked = await createLiveClientInvite(coach, created.id);
+      try {
+        await client.goto(linked.share_url!);
+        await expect(client.getByLabel("Client name")).toHaveValue("");
+        await client.getByLabel("Client name").fill(clientName);
+        await client.getByLabel("Email", { exact: true }).fill("client-intake@example.com");
+        await client.getByRole("button", { name: "Provider location" }).click();
+        const serviceAddress = await client.getByLabel("Service location").inputValue();
+        await client.getByRole("button", { name: "Continue to availability" }).click();
+        await chooseLiveIntakePreferences(client, 30);
+        await offerTimes.click();
+        await expect(starts).toBeEnabled();
+        const current = (await readClients()).filter(({ name }) => name === clientName);
+        expect(current).toHaveLength(1);
+        expect(current[0]).toMatchObject({
+          id: created.id, revision: created.revision + 1,
+          phone: null, email: "client-intake@example.com",
+          location_mode: "service_location", client_location: null,
+          effective_location: { address: serviceAddress }, default_duration_mins: 30,
+        });
+        await showProviderRecord(created.id, "Facility location", serviceAddress);
+      } finally {
+        await coach.post(`${liveApiBase}/coach/invites/${linked.id}/revoke`, { headers: { "X-CSRF-Protection": "1" }, timeout: 3_000 });
+      }
+    } finally {
+      await client.close();
+      await coach.post(`${liveApiBase}/coach/invites/${first.id}/revoke`, { headers: { "X-CSRF-Protection": "1" }, timeout: 3_000 });
+    }
+  });
 });
 
-async function requestAppointmentFromInvite(page: Page, clientName: string): Promise<string> {
-  const inviteToken = process.env.VITE_INSTRUCTOR_E2E_INVITE_TOKEN ?? "demo-invite-token";
-  await page.goto(`http://127.0.0.1:3001/?invite_token=${encodeURIComponent(inviteToken)}`);
+async function createLiveClientInvite(coach: APIRequestContext, clientId: string | null): Promise<ClientInvite> {
+  const response = await coach.post(`${liveApiBase}/coach/invites`, {
+    headers: { "X-CSRF-Protection": "1" },
+    data: { client_id: clientId },
+  });
+  const invite = await jsonResponse<ClientInvite>(response, "create live invite");
+  expect(invite.share_url).toBeTruthy();
+  return invite;
+}
+
+async function chooseLiveIntakePreferences(page: Page, duration: number): Promise<void> {
+  await page.getByRole("button", { name: `${duration} min`, exact: true }).click();
+  const weekdays = page.getByLabel("Weekdays days");
+  for (const name of ["Mon", "Tue", "Wed", "Thu", "Fri"]) {
+    const day = weekdays.getByRole("button", { name, exact: true });
+    const selected = await day.getAttribute("aria-pressed") === "true";
+    if (selected !== (name === "Tue")) await day.click();
+  }
+  await page.getByLabel("Weekdays time availability").getByRole("button", { name: "10 AM-12 PM" }).click();
+}
+
+async function requestAppointmentFromInvite(
+  page: Page, coach: APIRequestContext, clientName: string,
+): Promise<string> {
+  const inviteToken = process.env.VITE_INSTRUCTOR_E2E_INVITE_TOKEN;
+  const url = inviteToken
+    ? `http://127.0.0.1:3001/?invite_token=${encodeURIComponent(inviteToken)}`
+    : (await createLiveClientInvite(coach, null)).share_url!;
+  await page.goto(url);
   await expect(page.locator("html")).toHaveAttribute("data-data-mode", "http");
   await page.getByLabel("Client name").fill(clientName);
+  await page.getByLabel("Phone number").fill("+15125550143");
   await page.getByRole("button", { name: "Provider location" }).click();
   await page.getByRole("button", { name: "Continue to availability" }).click();
   await page.getByLabel("Weekdays time availability").getByRole("button", { name: "10 AM-12 PM" }).click();

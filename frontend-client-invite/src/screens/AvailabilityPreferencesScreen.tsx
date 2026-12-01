@@ -1,16 +1,15 @@
-import { HomeIcon } from "@radix-ui/react-icons";
+import { ArrowLeftIcon, HomeIcon } from "@radix-ui/react-icons";
 import type { AvailabilityWindow, DayKey } from "../api/types";
 import { SectionCard } from "../components/SectionCard";
 import { ToggleButton } from "../components/ToggleButton";
 import {
+  availabilityGroups,
   dayLabel,
   formatTimeRange,
   summarizeAvailability,
   timeWindowPresets,
   upsertWindowDays,
   upsertWindowTime,
-  weekdayOptions,
-  weekendOptions,
 } from "../features/inviteFlow/flowModel";
 
 type AvailabilityPreferencesScreenProps = {
@@ -20,8 +19,12 @@ type AvailabilityPreferencesScreenProps = {
   onDurationChange: (duration: number) => void;
   onWindowsChange: (windows: AvailabilityWindow[]) => void;
   onFindSlots: () => void;
+  onBackToDetails?: () => void;
+  errorMessage: string | null;
   searching: boolean;
 };
+
+const allDays = availabilityGroups.flatMap((group) => group.days);
 
 export function AvailabilityPreferencesScreen({
   durationMins,
@@ -30,17 +33,22 @@ export function AvailabilityPreferencesScreen({
   onDurationChange,
   onWindowsChange,
   onFindSlots,
+  onBackToDetails,
+  errorMessage,
   searching,
 }: AvailabilityPreferencesScreenProps) {
-  const weekdayWindow = windows.find((window) => window.id === "weekday_after_school") ?? windows[0];
-  const weekendWindow = windows.find((window) => window.id === "weekend_late_morning") ?? windows[1];
-
-  const toggleDay = (windowId: string, day: DayKey) => {
-    const window = windows.find((item) => item.id === windowId);
-    if (!window) return;
+  const toggleDay = (window: AvailabilityWindow, day: DayKey) => {
     const days = window.days.includes(day) ? window.days.filter((item) => item !== day) : [...window.days, day];
-    onWindowsChange(upsertWindowDays(windows, windowId, days));
+    onWindowsChange(upsertWindowDays(windows, window.id, days));
   };
+
+  const standardGroups = availabilityGroups.flatMap(({ title, days, initialWindow }) => {
+    const window = windows.find((item) => item.id === initialWindow.id);
+    return window ? [{ title, days, window }] : [];
+  });
+  const savedGroups = windows
+    .filter((window) => !standardGroups.some((group) => group.window === window))
+    .map((window) => ({ title: "Saved window", days: allDays, window }));
 
   return (
     <div className="screen-stack preference-screen">
@@ -59,32 +67,33 @@ export function AvailabilityPreferencesScreen({
         </div>
       </SectionCard>
 
-      <AvailabilityGroup
-        title="Weekdays"
-        days={weekdayOptions}
-        window={weekdayWindow}
-        disabled={searching}
-        onToggleDay={toggleDay}
-        onTimeChange={(start, end) => onWindowsChange(upsertWindowTime(windows, weekdayWindow.id, start, end))}
-      />
-
-      <AvailabilityGroup
-        title="Weekend"
-        days={weekendOptions}
-        window={weekendWindow}
-        disabled={searching}
-        onToggleDay={toggleDay}
-        onTimeChange={(start, end) => onWindowsChange(upsertWindowTime(windows, weekendWindow.id, start, end))}
-      />
+      {[...standardGroups, ...savedGroups].map(({ title, days, window }) => (
+        <AvailabilityGroup
+          key={window.id}
+          title={title}
+          days={days}
+          window={window}
+          disabled={searching}
+          onToggleDay={(day) => toggleDay(window, day)}
+          onTimeChange={(start, end) => onWindowsChange(upsertWindowTime(windows, window.id, start, end))}
+        />
+      ))}
 
       <div className="summary-strip icon-strip">
         <HomeIcon />
         <span>{summarizeAvailability(windows)}</span>
       </div>
 
+      {errorMessage ? <div className="error-strip" role="alert">{errorMessage}</div> : null}
       <button className="primary-button" type="button" onClick={onFindSlots} disabled={searching}>
         {searching ? "Finding available times" : "Show available times"}
       </button>
+      {onBackToDetails ? (
+        <button className="back-link" type="button" onClick={onBackToDetails} disabled={searching}>
+          <ArrowLeftIcon aria-hidden="true" />
+          Back to details
+        </button>
+      ) : null}
     </div>
   );
 }
@@ -94,7 +103,7 @@ type AvailabilityGroupProps = {
   days: DayKey[];
   window: AvailabilityWindow;
   disabled: boolean;
-  onToggleDay: (windowId: string, day: DayKey) => void;
+  onToggleDay: (day: DayKey) => void;
   onTimeChange: (startTime: string, endTime: string) => void;
 };
 
@@ -107,7 +116,7 @@ function AvailabilityGroup({ title, days, window, disabled, onToggleDay, onTimeC
             selected={window.days.includes(day)}
             key={day}
             disabled={disabled}
-            onClick={() => onToggleDay(window.id, day)}
+            onClick={() => onToggleDay(day)}
           >
             {dayLabel(day)}
           </ToggleButton>

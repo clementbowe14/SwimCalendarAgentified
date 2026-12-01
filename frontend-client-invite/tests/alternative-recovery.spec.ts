@@ -12,6 +12,10 @@ const otherStaleSlot = {
   display: "Thu, Sep 3 at 5:00 PM",
 };
 const pending = createRequestedLesson(originalSlot);
+const completedInvite = {
+  ...inviteEnvelope,
+  completed_preferences: { duration_mins: inviteEnvelope.preferred_duration_mins, windows: [] },
+};
 const statusUrl = `${apiUrl}/lesson-requests/${pending.id}`;
 const selectionUrl = `${statusUrl}/select-alternative`;
 
@@ -148,7 +152,6 @@ for (const { status, code, latest, heading } of [
       });
       await expect(page.getByRole("alert")).toBeVisible();
       await page.reload();
-      await page.getByRole("button", { name: "Continue to availability" }).click();
       await page.getByRole("button", { name: "Show available times" }).click();
       const resend = page.waitForRequest((request) =>
         request.method() === "POST" && request.url().endsWith("/lesson-requests"),
@@ -193,7 +196,7 @@ test("uses the current invite duration when restarting an expired request", asyn
   await openPendingRequest(page);
   await page.getByRole("button", { name: "Check confirmation" }).click();
   await page.route(`${apiUrl}/client-invites/${inviteEnvelope.invite_token}`, (route) => route.fulfill({
-    json: { ...inviteEnvelope, allowed_durations_mins: [60, 90], preferred_duration_mins: 90 },
+    json: { ...completedInvite, allowed_durations_mins: [60, 90], preferred_duration_mins: 90 },
   }));
 
   await page.getByRole("button", { name: "Find another time" }).click();
@@ -209,10 +212,9 @@ async function openPendingRequest(page: Page) {
     const path = new URL(route.request().url()).pathname;
     if (path.endsWith("/availability/search")) return route.fulfill({ json: slotResponse });
     if (path.endsWith("/lesson-requests")) return route.fulfill({ json: pending });
-    return route.fulfill({ json: inviteEnvelope });
+    return route.fulfill({ json: completedInvite });
   });
   await page.goto(`/?invite_token=${inviteEnvelope.invite_token}`);
-  await page.getByRole("button", { name: "Continue to availability" }).click();
   await page.getByRole("button", { name: "Show available times" }).click();
   await page.getByRole("button", { name: "Request this time" }).click();
 }

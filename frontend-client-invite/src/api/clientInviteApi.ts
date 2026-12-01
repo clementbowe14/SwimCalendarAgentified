@@ -12,6 +12,7 @@ import type {
   ClientInviteApi,
   ClientInviteEnvelope,
   ClientIntake,
+  ClientIntakeCompletionRequest,
   LessonConfirmation,
   LessonRequest,
 } from "./types.js";
@@ -31,6 +32,16 @@ type ApiErrorResponse = {
   };
 };
 
+type InviteEnvelopeResponse = Omit<ClientInviteEnvelope, "intake" | "completed_preferences"> & {
+  intake: Omit<ClientIntake, "phone" | "email"> & {
+    phone?: string;
+    email?: string;
+    guardian_phone?: string;
+    guardian_email?: string;
+  };
+  completed_preferences?: ClientInviteEnvelope["completed_preferences"];
+};
+
 export class ClientInviteApiError extends Error {
   constructor(
     readonly status: number,
@@ -44,24 +55,50 @@ export class ClientInviteApiError extends Error {
 }
 
 export class MockClientInviteApi implements ClientInviteApi {
+  private readonly invites = new Map<string, ClientInviteEnvelope>();
   private lessonRequest: LessonRequest | null = null;
   private offeredSlots: AvailabilitySlot[] = [];
 
   async getInvite(inviteToken: string): Promise<ClientInviteEnvelope> {
     await wait(120);
-    return {
-      ...inviteEnvelope,
-      invite_token: inviteToken,
-    };
+    return this.readInvite(inviteToken);
   }
 
   async submitIntake(inviteToken: string, intake: ClientIntake): Promise<ClientInviteEnvelope> {
     await wait(120);
-    return {
-      ...inviteEnvelope,
-      invite_token: inviteToken,
-      intake,
+    const invite = this.readInvite(inviteToken);
+    if (invite.completed_preferences) return invite;
+    const draft = { ...invite, intake };
+    this.invites.set(inviteToken, draft);
+    return draft;
+  }
+
+  async completeIntake(inviteToken: string, request: ClientIntakeCompletionRequest): Promise<ClientInviteEnvelope> {
+    await wait(120);
+    const invite = this.readInvite(inviteToken);
+    if (invite.completed_preferences) return invite;
+    const facility = request.location_mode === "service_location";
+    const completed: ClientInviteEnvelope = {
+      ...invite,
+      intake: {
+        client_name: request.name,
+        phone: request.phone ?? "",
+        email: request.email ?? "",
+        notes: request.notes,
+        location_type: facility ? "facility" : "home",
+        location: {
+          address: request.client_location?.address ?? invite.service_location?.address ?? "",
+          is_instructor_facility: facility,
+        },
+      },
+      completed_preferences: { duration_mins: request.default_duration_mins, windows: request.availability },
     };
+    this.invites.set(inviteToken, completed);
+    return completed;
+  }
+
+  private readInvite(inviteToken: string): ClientInviteEnvelope {
+    return this.invites.get(inviteToken) ?? { ...inviteEnvelope, invite_token: inviteToken };
   }
 
   async findAvailableSlots(
@@ -131,13 +168,21 @@ export class FetchClientInviteApi implements ClientInviteApi {
   }
 
   getInvite(inviteToken: string): Promise<ClientInviteEnvelope> {
-    return this.fetchJson(`/client-invites/${encodeURIComponent(inviteToken)}`);
+    return this.fetchInvite(`/client-invites/${encodeURIComponent(inviteToken)}`);
   }
 
   submitIntake(inviteToken: string, intake: ClientIntake): Promise<ClientInviteEnvelope> {
-    return this.fetchJson(`/client-invites/${encodeURIComponent(inviteToken)}/intake`, {
+    return this.fetchInvite(`/client-invites/${encodeURIComponent(inviteToken)}/intake`, {
       method: "POST",
-      body: JSON.stringify(intake),
+      // The draft is readable by both API versions during a rollout.
+      body: JSON.stringify({ ...intake, guardian_phone: intake.phone, guardian_email: intake.email }),
+    });
+  }
+
+  completeIntake(inviteToken: string, request: ClientIntakeCompletionRequest): Promise<ClientInviteEnvelope> {
+    return this.fetchInvite(`/client-invites/${encodeURIComponent(inviteToken)}/intake/complete`, {
+      method: "POST",
+      body: JSON.stringify(request),
     });
   }
 
@@ -177,6 +222,20 @@ export class FetchClientInviteApi implements ClientInviteApi {
 
   getCalendarLinks(requestToken: string): Promise<LessonConfirmation["calendar_links"]> {
     return this.fetchJson(`/lesson-requests/${encodeURIComponent(requestToken)}/calendar-links`);
+  }
+
+  private async fetchInvite(path: string, init?: RequestInit): Promise<ClientInviteEnvelope> {
+    const envelope = await this.fetchJson<InviteEnvelopeResponse>(path, init);
+    const { guardian_phone, guardian_email, ...intake } = envelope.intake;
+    return {
+      ...envelope,
+      completed_preferences: envelope.completed_preferences ?? null,
+      intake: {
+        ...intake,
+        phone: intake.phone ?? guardian_phone ?? "",
+        email: intake.email ?? guardian_email ?? "",
+      },
+    };
   }
 
   private async fetchJson<T>(path: string, init: RequestInit = {}): Promise<T> {

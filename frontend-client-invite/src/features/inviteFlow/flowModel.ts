@@ -1,7 +1,9 @@
 import type {
   AvailabilityWindow,
+  AvailabilityWindowInput,
   ClientAvailabilitySearchRequest,
   ClientIntake,
+  ClientIntakeCompletionRequest,
   DayKey,
 } from "../../api/types.js";
 
@@ -14,25 +16,47 @@ export type InviteFlowState = {
   windows: AvailabilityWindow[];
 };
 
-export const weekdayOptions: DayKey[] = ["monday", "tuesday", "wednesday", "thursday", "friday"];
-export const weekendOptions: DayKey[] = ["saturday", "sunday"];
-
 export const dayLabel = (day: DayKey): string => day[0].toUpperCase() + day.slice(1, 3);
 
-export const initialAvailabilityWindows: AvailabilityWindow[] = [
+export const availabilityGroups: { title: string; days: DayKey[]; initialWindow: AvailabilityWindow }[] = [
   {
-    id: "weekday_after_school",
-    days: ["tuesday", "thursday"],
-    start_time: "16:00",
-    end_time: "18:00",
+    title: "Weekdays",
+    days: ["monday", "tuesday", "wednesday", "thursday", "friday"],
+    initialWindow: {
+      id: "weekday_after_school",
+      days: ["tuesday", "thursday"],
+      start_time: "16:00",
+      end_time: "18:00",
+    },
   },
   {
-    id: "weekend_late_morning",
-    days: ["saturday"],
-    start_time: "10:00",
-    end_time: "12:00",
+    title: "Weekend",
+    days: ["saturday", "sunday"],
+    initialWindow: {
+      id: "weekend_late_morning",
+      days: ["saturday"],
+      start_time: "10:00",
+      end_time: "12:00",
+    },
   },
 ];
+
+export function restoreAvailabilityWindows(saved?: AvailabilityWindowInput[]): AvailabilityWindow[] {
+  if (!saved) {
+    return availabilityGroups.map(({ initialWindow }) => ({ ...initialWindow, days: [...initialWindow.days] }));
+  }
+
+  const windows = saved.map((window, index) => ({ ...window, id: `saved-${index}`, days: [...window.days] }));
+  for (const { days, initialWindow } of availabilityGroups) {
+    const match = windows.find((window) => window.days.length > 0 && window.days.every((day) => days.includes(day)));
+    if (match) {
+      match.id = initialWindow.id;
+    } else {
+      windows.push({ ...initialWindow, days: [] });
+    }
+  }
+  return windows;
+}
 
 export const timeWindowPresets = [
   { id: "early", label: "6 AM-8 AM", start_time: "06:00", end_time: "08:00" },
@@ -75,11 +99,33 @@ export const buildSearchRequest = (
     ...(is_instructor_facility ? {} : { client_address: address }),
     is_instructor_facility,
     duration_mins: durationMins,
-    windows: windows
-      .filter((window) => window.days.length > 0)
-      .map(({ days, start_time, end_time }) => ({ days, start_time, end_time })),
+    windows: serializeWindows(windows),
   };
 };
+
+export function buildIntakeCompletionRequest(
+  intake: ClientIntake,
+  durationMins: number,
+  windows: AvailabilityWindow[],
+): ClientIntakeCompletionRequest {
+  const details = {
+    name: intake.client_name.trim(),
+    phone: intake.phone.trim() || null,
+    email: intake.email.trim() || null,
+    notes: intake.notes.trim(),
+    default_duration_mins: durationMins,
+    availability: serializeWindows(windows),
+  };
+  return intake.location_type === "facility"
+    ? { ...details, location_mode: "service_location", client_location: null }
+    : { ...details, location_mode: "client_location", client_location: { address: intake.location.address.trim() } };
+}
+
+function serializeWindows(windows: AvailabilityWindow[]): AvailabilityWindowInput[] {
+  return windows
+    .filter((window) => window.days.length > 0)
+    .map(({ days, start_time, end_time }) => ({ days, start_time, end_time }));
+}
 
 export const upsertWindowDays = (
   windows: AvailabilityWindow[],

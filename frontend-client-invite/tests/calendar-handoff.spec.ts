@@ -16,12 +16,13 @@ async function setup(page: Page, weekly = false) {
     if (path.endsWith("/availability/search")) return route.fulfill({ json: slotResponse });
     if (path.endsWith("/lesson-requests")) return route.fulfill({ json: request });
     if (path.includes("/lesson-requests/")) return route.fulfill(failRefresh ? { status: 503, json: { error: { message: "Status refresh unavailable", code: "UNAVAILABLE" } } } : { json: request });
-    return route.fulfill({ json: inviteEnvelope });
+    return route.fulfill({
+      json: { ...inviteEnvelope, completed_preferences: { duration_mins: inviteEnvelope.preferred_duration_mins, windows: [] } },
+    });
   });
   await page.goto("/?invite_token=bearer-secret");
   await expect(page.locator("html")).toHaveAttribute("data-data-mode", "http");
   await expect(page.getByText("Mock data", { exact: true })).toHaveCount(0);
-  await page.getByRole("button", { name: "Continue to availability" }).click();
   await page.getByRole("button", { name: "Show available times" }).click();
   await page.getByRole("button", { name: "Request this time" }).click();
   return { request, fail: () => { failRefresh = true; } };

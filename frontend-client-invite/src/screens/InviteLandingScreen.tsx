@@ -6,6 +6,7 @@ import { ToggleButton } from "../components/ToggleButton";
 
 const EMPTY_HOME_LOCATION_SENTINEL = "Enter home pool address";
 const CLIENT_LOCATION_ADDRESS_PROMPT = "Enter appointment address";
+const nonBlankPattern = ".*\\S.*";
 
 type InviteLandingScreenProps = {
   intake: ClientIntake;
@@ -14,6 +15,7 @@ type InviteLandingScreenProps = {
   serviceLocation: ClientInviteEnvelope["service_location"];
   onChange: (intake: ClientIntake) => void;
   onContinue: () => void;
+  errorMessage: string | null;
   saving: boolean;
 };
 
@@ -24,6 +26,7 @@ export function InviteLandingScreen({
   serviceLocation,
   onChange,
   onContinue,
+  errorMessage,
   saving,
 }: InviteLandingScreenProps) {
   const homeLocationDraft = useRef({
@@ -35,7 +38,7 @@ export function InviteLandingScreen({
   const needsHomePoolAddress =
     intake.location_type === "home" && intake.location.address === EMPTY_HOME_LOCATION_SENTINEL;
 
-  const updateField = (field: keyof ClientIntake, value: string) => {
+  const updateField = (field: "client_name" | "phone" | "email" | "notes", value: string) => {
     onChange({ ...intake, [field]: value });
   };
 
@@ -70,30 +73,46 @@ export function InviteLandingScreen({
       <SectionCard eyebrow="Your details" title="A few basics">
         <label>
           <span>Client name</span>
-          <input required value={intake.client_name} onChange={(event) => updateField("client_name", event.target.value)} />
+          <input
+            autoComplete="name"
+            required
+            pattern={nonBlankPattern}
+            disabled={saving}
+            value={intake.client_name}
+            onChange={(event) => updateField("client_name", event.target.value)}
+          />
         </label>
         <label>
           <span>Phone number</span>
           <input
-            inputMode="tel"
-            value={intake.guardian_phone}
-            onChange={(event) => updateField("guardian_phone", event.target.value)}
+            type="tel"
+            autoComplete="tel"
+            required={!intake.email.trim()}
+            pattern={intake.email.trim() ? undefined : nonBlankPattern}
+            aria-describedby="contact-hint"
+            disabled={saving}
+            value={intake.phone}
+            onChange={(event) => updateField("phone", event.target.value)}
           />
         </label>
         <label>
           <span>Email</span>
           <input
-            inputMode="email"
-            value={intake.guardian_email}
-            onChange={(event) => updateField("guardian_email", event.target.value)}
+            type="email"
+            autoComplete="email"
+            aria-describedby="contact-hint"
+            disabled={saving}
+            value={intake.email}
+            onChange={(event) => updateField("email", event.target.value)}
           />
         </label>
+        <small className="contact-hint" id="contact-hint">Enter a phone number or email.</small>
         <div className="segmented-control" aria-label="Appointment location">
-          <ToggleButton selected={intake.location_type === "home"} onClick={() => updateLocationType("home")}>
+          <ToggleButton selected={intake.location_type === "home"} disabled={saving} onClick={() => updateLocationType("home")}>
             <HomeIcon />
             My location
           </ToggleButton>
-          <ToggleButton selected={intake.location_type === "facility"} onClick={() => updateLocationType("facility")}>
+          <ToggleButton selected={intake.location_type === "facility"} disabled={saving} onClick={() => updateLocationType("facility")}>
             <DrawingPinIcon />
             Provider location
           </ToggleButton>
@@ -104,7 +123,10 @@ export function InviteLandingScreen({
             value={needsHomePoolAddress ? "" : intake.location.address}
             placeholder={intake.location_type === "home" ? CLIENT_LOCATION_ADDRESS_PROMPT : undefined}
             required={intake.location_type === "home"}
+            pattern={nonBlankPattern}
+            autoComplete={intake.location_type === "home" ? "street-address" : undefined}
             readOnly={intake.location_type === "facility"}
+            disabled={saving}
             onChange={(event) => {
               const location = {
                 ...intake.location,
@@ -131,10 +153,11 @@ export function InviteLandingScreen({
         </div>
         <label>
           <span>Anything {instructorName} should know?</span>
-          <input value={intake.notes} onChange={(event) => updateField("notes", event.target.value)} />
+          <input disabled={saving} value={intake.notes} onChange={(event) => updateField("notes", event.target.value)} />
         </label>
       </SectionCard>
 
+      {errorMessage ? <div className="error-strip" role="alert">{errorMessage}</div> : null}
       <button className="primary-button" type="submit" disabled={saving}>
         {saving ? "Saving details" : "Continue to availability"}
       </button>
