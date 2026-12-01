@@ -445,7 +445,11 @@ test.describe("one-time availability search", () => {
     await page.getByRole("button", { name: "Continue to availability" }).click();
     const find = page.getByRole("button", { name: "Show available times" });
     await find.click();
-    await expect(page.getByRole("alert")).toContainText("Your details are already saved");
+    await expect(page.getByRole("alert")).toContainText("Details are already saved for this invitation");
+    const savedDetails = page.getByRole("region", { name: "Saved details" });
+    await expect(savedDetails.getByText("Taylor Chen", { exact: true })).toBeVisible();
+    await expect(savedDetails.getByText("70 Saved Way", { exact: true })).toBeVisible();
+    await expect(savedDetails.getByRole("textbox")).toHaveCount(0);
     expect(searches).toBe(0);
     const weekendTimes = page.getByLabel("Weekend time availability");
     const savedDays = page.getByLabel("Saved window days");
@@ -474,6 +478,7 @@ test.describe("one-time availability search", () => {
     await expect(find).toBeEnabled();
     await expect(page.getByRole("button", { name: "30 min", exact: true })).toHaveAttribute("aria-pressed", "true");
     await expect(weekendTimes.getByRole("button", { name: "8 AM-10 AM" })).toHaveAttribute("aria-pressed", "true");
+    await expect(savedDetails.getByText("Taylor Chen", { exact: true })).toBeVisible();
     expect({ drafts, completions, searches }).toEqual({ drafts: 1, completions: 1, searches: 1 });
   });
 });

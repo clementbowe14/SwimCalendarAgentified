@@ -791,6 +791,7 @@ test.describe("instructor command real-backend integration", () => {
     const client = await browser.newPage({ viewport: { width: 393, height: 851 } });
     const offerTimes = client.getByRole("button", { name: "Show available times" });
     const starts = client.getByRole("button", { name: "Request this time" });
+    const savedDetails = client.getByRole("region", { name: "Saved details" });
     const showProviderRecord = async (id: string, locationLabel: string, expectedAddress: string) => {
       await page.reload();
       await page.getByRole("button", { name: "Find", exact: true }).click();
@@ -848,6 +849,8 @@ test.describe("instructor command real-backend integration", () => {
       expect((await readClients()).filter(({ name }) => name === clientName)).toEqual(profiles);
       await client.reload();
       await expect(offerTimes).toBeVisible();
+      await expect(savedDetails.getByText(clientName, { exact: true })).toBeVisible();
+      await expect(savedDetails.getByText(address, { exact: true })).toBeVisible();
       await expect(client.getByRole("button", { name: "60 min", exact: true })).toHaveAttribute("aria-pressed", "true");
       await showProviderRecord(created.id, "Client location", address);
 
@@ -871,6 +874,9 @@ test.describe("instructor command real-backend integration", () => {
           location_mode: "service_location", client_location: null,
           effective_location: { address: serviceAddress }, default_duration_mins: 30,
         });
+        await client.reload();
+        await expect(savedDetails.getByText(clientName, { exact: true })).toBeVisible();
+        await expect(savedDetails.getByText(serviceAddress, { exact: true })).toBeVisible();
         await showProviderRecord(created.id, "Facility location", serviceAddress);
       } finally {
         await coach.post(`${liveApiBase}/coach/invites/${linked.id}/revoke`, { headers: { "X-CSRF-Protection": "1" }, timeout: 3_000 });

@@ -1,5 +1,5 @@
 import { ArrowLeftIcon, HomeIcon } from "@radix-ui/react-icons";
-import type { AvailabilityWindow, DayKey } from "../api/types";
+import type { AvailabilityWindow, ClientIntake, DayKey } from "../api/types";
 import { SectionCard } from "../components/SectionCard";
 import { ToggleButton } from "../components/ToggleButton";
 import {
@@ -20,6 +20,7 @@ type AvailabilityPreferencesScreenProps = {
   onWindowsChange: (windows: AvailabilityWindow[]) => void;
   onFindSlots: () => void;
   onBackToDetails?: () => void;
+  savedDetails?: Pick<ClientIntake, "client_name" | "location">;
   errorMessage: string | null;
   searching: boolean;
 };
@@ -34,6 +35,7 @@ export function AvailabilityPreferencesScreen({
   onWindowsChange,
   onFindSlots,
   onBackToDetails,
+  savedDetails,
   errorMessage,
   searching,
 }: AvailabilityPreferencesScreenProps) {
@@ -85,6 +87,13 @@ export function AvailabilityPreferencesScreen({
       </div>
 
       {errorMessage ? <div className="error-strip" role="alert">{errorMessage}</div> : null}
+      {savedDetails ? (
+        <section className="confirmation-strip saved-intake" aria-labelledby="saved-intake-title">
+          <h2 id="saved-intake-title">Saved details</h2>
+          <strong>{savedDetails.client_name}</strong>
+          <span>{savedDetails.location.address}</span>
+        </section>
+      ) : null}
       <button className="primary-button" type="button" onClick={onFindSlots} disabled={searching}>
         {searching ? "Finding available times" : "Show available times"}
       </button>

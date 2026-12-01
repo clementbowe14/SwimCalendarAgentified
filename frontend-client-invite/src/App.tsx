@@ -212,7 +212,7 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
       } else if (error instanceof ClientInviteApiError && error.status === 409 && error.code === "INTAKE_ALREADY_COMPLETED") {
         try {
           applyCompletedInvite(await api.getInvite(envelope.invite_token));
-          setErrorMessage("Your details are already saved. Review your saved preferences, then show available times.");
+          setErrorMessage("Details are already saved for this invitation. Review the name and address before showing available times.");
         } catch (reloadError) {
           handleInviteActionError(reloadError, "We couldn’t load your saved details. Try again.");
         }
@@ -372,6 +372,7 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
           onWindowsChange={(windows) => setFlow((current) => ({ ...current, windows }))}
           onFindSlots={findSlots}
           onBackToDetails={envelope.completed_preferences ? undefined : backToIntake}
+          savedDetails={envelope.completed_preferences ? envelope.intake : undefined}
           errorMessage={errorMessage}
           searching={loading}
         />
