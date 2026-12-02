@@ -314,18 +314,20 @@ def test_no_intake_no_history_on_reads_or_canonical_retry(authenticated_api_clie
     assert all(e.failure_code=="missing_recipient" for e in events())
 
 
-def test_weekly_confirmation_one_message_per_channel(authenticated_api_client):
-    from tests.test_coach_lesson_request_approval import _create_weekly_offer_id
+def test_one_time_confirmation_queues_one_event_per_channel(authenticated_api_client):
+    from tests.test_coach_lesson_request_approval import _create_search_offer_ids
+
     prepare()
-    slot_id=_create_weekly_offer_id(authenticated_api_client)
-    created = authenticated_api_client.post(
-        f"/api/public/client-invites/{INVITE}/lesson-requests", json={"slot_id": slot_id})
+    client = authenticated_api_client
+    slot_id = _create_search_offer_ids(client)[0]
+    created = client.post(f"/api/public/client-invites/{INVITE}/lesson-requests", json={"slot_id": slot_id})
     assert created.status_code == 200, created.text
     request_token = created.json()["id"]
-    response=authenticated_api_client.post(f"/api/coach/lesson-requests/{request_token}/confirm",json={})
-    assert response.status_code==200,response.text
-    assert len(events())==2
-    assert all(len(e.template_context["occurrences"])==4 for e in events())
+    response = client.post(f"/api/coach/lesson-requests/{request_token}/confirm", json={})
+    assert response.status_code == 200, response.text
+    queued = events()
+    assert [event.channel for event in queued] == ["email", "sms"]
+    assert all(len(event.template_context["occurrences"]) == 1 for event in queued)
 
 
 def test_failed_booking_has_no_events(authenticated_api_client):
