@@ -908,6 +908,17 @@
             "title": "Notifications",
             "type": "array"
           },
+          "refresh_in_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Refresh In Ms"
+          },
           "requested_at_iso": {
             "format": "date-time",
             "title": "Requested At Iso",
@@ -921,6 +932,9 @@
               "requested",
               "confirmed",
               "needs_new_times",
+              "awaiting_alternatives",
+              "declined",
+              "cancelled",
               "expired"
             ],
             "title": "Status",
@@ -4693,6 +4707,9 @@
               "pending",
               "confirmed",
               "needs_new_times",
+              "awaiting_alternatives",
+              "declined",
+              "cancelled",
               "expired"
             ],
             "title": "Status",

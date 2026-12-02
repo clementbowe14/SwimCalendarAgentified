@@ -14,7 +14,7 @@
       "ics": "/api/public/calendar/req_contract_confirmed.ics"
     },
     "confirmed_at_iso": "2026-08-28T16:35:00",
-    "message": "Your swim lesson is confirmed for Sat, Aug 29 at 12:30 PM."
+    "message": "Your appointment is confirmed for Sat, Aug 29 at 12:30 PM."
   },
   "id": "req_contract_confirmed",
   "invite_token": "invite_sofia_0826",

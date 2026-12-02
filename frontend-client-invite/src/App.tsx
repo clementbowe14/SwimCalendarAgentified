@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   AvailabilitySearchResponse,
   ClientIntake,
@@ -7,7 +7,7 @@ import type {
   LessonRequest,
   RequestStatus,
 } from "./api/types";
-import { ClientInviteApiError } from "./api/clientInviteApi";
+import { ClientInviteApiError, parseUtcTimestamp } from "./api/clientInviteApi";
 import type { ClientInviteDataMode } from "./api/dataMode";
 import { BrandHeader } from "./components/BrandHeader";
 import { FlowProgress } from "./components/FlowProgress";
@@ -49,8 +49,14 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
   );
   const [bootstrapError, setBootstrapError] = useState("");
   const [bootstrapAttempt, setBootstrapAttempt] = useState(0);
-  const [expiredInviteAt, setExpiredInviteAt] = useState<string | null>(null);
-  const inviteExpiry = dataMode === "http" ? envelope?.expires_at_iso : undefined;
+  const inviteExpiry = dataMode === "http" ? envelope?.expiresAt ?? envelope?.expires_at_iso : undefined;
+  const inviteExpired = useDeadline(inviteExpiry);
+  const openRequest = lessonRequest && ["requested", "needs_new_times", "awaiting_alternatives"].includes(lessonRequest.status);
+  const requestDeadline = dataMode === "http" && openRequest
+    ? lessonRequest.refreshAt ?? inviteExpiry
+    : undefined;
+  const requestDeadlineReached = useDeadline(requestDeadline);
+  const refreshedDeadline = useRef<string | null>(null);
   const stepTitleRef = useRef<HTMLHeadingElement>(null);
   const previousStepRef = useRef<InviteStep>(flow.step);
   const previousRequestStatusRef = useRef<RequestStatus | null>(lessonRequest?.status ?? null);
@@ -92,31 +98,6 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
   }, [api, bootstrapAttempt, dataMode, inviteToken]);
 
   useEffect(() => {
-    if (!inviteExpiry) return;
-    // The invite API also returns UTC timestamps without an explicit offset.
-    const expiryIso = /(?:Z|[+-]\d{2}:\d{2})$/i.test(inviteExpiry) ? inviteExpiry : inviteExpiry + "Z";
-    const expiresAt = Date.parse(expiryIso);
-    if (!Number.isFinite(expiresAt)) return;
-
-    let timer: number | undefined;
-    const checkExpiry = () => {
-      window.clearTimeout(timer);
-      const remaining = expiresAt - Date.now();
-      if (remaining <= 0) {
-        setExpiredInviteAt(inviteExpiry);
-      } else {
-        timer = window.setTimeout(checkExpiry, Math.min(remaining, 2_147_483_647));
-      }
-    };
-    checkExpiry();
-    document.addEventListener("visibilitychange", checkExpiry);
-    return () => {
-      window.clearTimeout(timer);
-      document.removeEventListener("visibilitychange", checkExpiry);
-    };
-  }, [inviteExpiry]);
-
-  useEffect(() => {
     const didStepChange = previousStepRef.current !== flow.step;
     const requestStatus = lessonRequest?.status ?? null;
     const didRequestStatusChange = previousRequestStatusRef.current !== requestStatus;
@@ -131,26 +112,19 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
     return () => window.cancelAnimationFrame(frame);
   }, [flow.step, lessonRequest?.status]);
 
-  const screenStatus = bootstrapStatus === "ready" && inviteExpiry === expiredInviteAt && !lessonRequest
-    ? "invite-expired"
-    : bootstrapStatus;
-  if (screenStatus !== "ready" || !envelope || !intake) {
-    return (
-      <BootstrapScreen
-        status={screenStatus}
-        error={bootstrapError}
-        onRetry={() => setBootstrapAttempt((attempt) => attempt + 1)}
-      />
-    );
-  }
-
-  const heroContent = getHeroContent(flow.step, envelope.instructor_name, lessonRequest);
   const goToStep = (step: InviteStep) => setFlow((current) => ({ ...current, step }));
-  const showUnavailableRequest = (message: string) => {
-    setLessonRequest(null);
-    setBootstrapError(message);
-    setBootstrapStatus("request-unavailable");
-  };
+  const applyLessonRequest = useCallback((request: LessonRequest) => {
+    const status = request.status === "needs_new_times" && request.alternative_slots.length === 0
+      ? "awaiting_alternatives"
+      : request.status;
+    const confirmation = status === "confirmed" && request.confirmation?.calendar_links
+      ? request.confirmation
+      : null;
+    setLessonRequest({ ...request, status, confirmation });
+    if (!confirmation) {
+      setFlow((current) => current.step === "calendar" ? { ...current, step: "request" } : current);
+    }
+  }, []);
 
   const handleInviteActionError = (error: unknown, message?: string) => {
     const inactive = getInactiveInviteStatus(error);
@@ -178,7 +152,7 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
   };
 
   const continueFromIntake = async () => {
-    if (intakeActionInFlight.current) return;
+    if (!envelope || !intake || intakeActionInFlight.current) return;
     intakeActionInFlight.current = true;
     setLoading(true);
     setErrorMessage(null);
@@ -211,7 +185,7 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
   };
 
   const findSlots = async () => {
-    if (intakeActionInFlight.current) return;
+    if (!envelope || !intake || intakeActionInFlight.current) return;
     intakeActionInFlight.current = true;
     setLoading(true);
     setErrorMessage(null);
@@ -256,7 +230,7 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
   };
 
   const requestSelectedSlot = async () => {
-    if (!flow.selectedSlotId || loading) return;
+    if (!envelope || !flow.selectedSlotId || loading) return;
     setLoading(true);
     setErrorMessage(null);
     try {
@@ -266,7 +240,7 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
         : `invite-request:${envelope.invite_token}:${flow.selectedSlotId}`;
       const request = await api.requestLessonSlot(envelope.invite_token, flow.selectedSlotId, idempotencyKey);
       rejectedAlternatives.current.clear();
-      setLessonRequest(request);
+      applyLessonRequest(request);
       setFlow((current) => ({ ...current, step: "request" }));
     } catch (error) {
       handleInviteActionError(error);
@@ -275,7 +249,7 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
     }
   };
 
-  const updateLessonRequest = async (slotId?: string) => {
+  const updateLessonRequest = useCallback(async (slotId?: string, openCalendar = false) => {
     if (!lessonRequest || requestUpdateInFlight.current) return;
     const requestId = lessonRequest.id;
     requestUpdateInFlight.current = true;
@@ -286,7 +260,7 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
       if (slotId !== undefined) {
         try {
           const idempotencyKey = `invite-alternative:${requestId}:${slotId}`;
-          setLessonRequest(await api.selectAlternativeSlot(requestId, slotId, idempotencyKey));
+          applyLessonRequest(await api.selectAlternativeSlot(requestId, slotId, idempotencyKey));
           return;
         } catch (error) {
           if (isUnavailableRequest(error)) throw error;
@@ -299,24 +273,28 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
           } else {
             rejectedAlternatives.current.add(slotId);
           }
-          setLessonRequest({ ...lessonRequest, alternative_slots: [] });
+          applyLessonRequest({ ...lessonRequest, alternative_slots: [] });
         }
       }
 
       const nextRequest = await api.getLessonRequestStatus(requestId);
       // A manual refresh can recover a time that was temporarily unavailable.
-      setLessonRequest({
+      applyLessonRequest({
         ...nextRequest,
         alternative_slots: nextRequest.alternative_slots.filter(
           (slot) => slot.id !== temporarilyRejected && !rejectedAlternatives.current.has(slot.id),
         ),
       });
+      if (openCalendar && nextRequest.status === "confirmed" && nextRequest.confirmation?.calendar_links) {
+        setFlow((current) => ({ ...current, step: "calendar" }));
+      }
       if (slotId !== undefined) {
         setErrorMessage("We couldn’t select that time. We refreshed your request status.");
       }
     } catch (error) {
       if (isUnavailableRequest(error)) {
-        showUnavailableRequest("This request is no longer available. Ask your provider for a new invitation.");
+        setLessonRequest(null);
+        setBootstrapStatus("request-unavailable");
         return;
       }
       setErrorMessage(slotId === undefined
@@ -326,12 +304,20 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
       requestUpdateInFlight.current = false;
       setLoading(false);
     }
-  };
+  }, [api, lessonRequest, applyLessonRequest]);
+
+  useEffect(() => {
+    if (!requestDeadlineReached || !lessonRequest || requestUpdateInFlight.current) return;
+    const key = `${lessonRequest.id}:${requestDeadline}`;
+    if (refreshedDeadline.current === key) return;
+    refreshedDeadline.current = key;
+    void updateLessonRequest();
+  }, [requestDeadline, requestDeadlineReached, lessonRequest, loading, updateLessonRequest]);
 
   const refreshStatus = () => updateLessonRequest();
 
-  const restartExpiredRequest = async () => {
-    if (lessonRequest?.status !== "expired" || requestUpdateInFlight.current) return;
+  const findAnotherTime = async () => {
+    if (!envelope || !lessonRequest || requestUpdateInFlight.current) return;
     requestUpdateInFlight.current = true;
     setLoading(true);
     setErrorMessage(null);
@@ -341,6 +327,7 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
       window.history.replaceState({ ...window.history.state, clientInviteRestartId: crypto.randomUUID() }, "");
       setEnvelope(latestInvite);
       setIntake(latestInvite.intake);
+      setSlotResponse(null);
       setLessonRequest(null);
       rejectedAlternatives.current.clear();
       setFlow((current) => ({
@@ -352,17 +339,27 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
           : latestInvite.preferred_duration_mins,
       }));
     } catch (error) {
-      if (getInactiveInviteStatus(error)) {
-        showUnavailableRequest("This invitation is no longer active. Ask your provider for a new link.");
-      } else {
-        setErrorMessage("We couldn’t check your invitation. Try again.");
-      }
+      handleInviteActionError(error, "We couldn’t check your invitation. Try again.");
     } finally {
       requestUpdateInFlight.current = false;
       setLoading(false);
     }
   };
 
+  const screenStatus = bootstrapStatus === "ready" && inviteExpired && !lessonRequest
+    ? "invite-expired"
+    : bootstrapStatus;
+  if (screenStatus !== "ready" || !envelope || !intake) {
+    return (
+      <BootstrapScreen
+        status={screenStatus}
+        error={bootstrapError}
+        onRetry={() => setBootstrapAttempt((attempt) => attempt + 1)}
+      />
+    );
+  }
+
+  const heroContent = getHeroContent(flow.step, envelope.instructor_name, lessonRequest);
   return (
     <main className="client-page">
       {showMockBadge ? <div className="mock-data-badge">Mock data</div> : null}
@@ -371,6 +368,7 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
         title={heroContent.title}
         copy={heroContent.copy}
         businessName={envelope.business_name}
+        showAvailabilityProof={flow.step !== "request" && flow.step !== "calendar"}
         titleRef={stepTitleRef}
       />
       <FlowProgress currentStep={flow.step} />
@@ -420,14 +418,25 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
         />
       ) : null}
 
-      {flow.step === "request" && lessonRequest ? (
+      {flow.step === "request" && lessonRequest && requestDeadlineReached ? (
+        <div className="screen-stack">
+          <p className="booking-note" role="status">
+            {loading ? "Checking your request status…" : "Refresh to see the current status of your request."}
+          </p>
+          <button className="primary-button" type="button" onClick={refreshStatus} disabled={loading}>
+            Refresh status
+          </button>
+        </div>
+      ) : null}
+
+      {flow.step === "request" && lessonRequest && !requestDeadlineReached ? (
         <LessonRequestStatusScreen
           lessonRequest={lessonRequest}
           instructorName={envelope.instructor_name}
           onRefreshStatus={refreshStatus}
           onSelectAlternative={updateLessonRequest}
-          onFindNewTimes={restartExpiredRequest}
-          onCalendar={() => goToStep("calendar")}
+          onFindNewTimes={findAnotherTime}
+          onCalendar={() => void updateLessonRequest(undefined, true)}
           checkingStatus={loading}
         />
       ) : null}
@@ -435,6 +444,7 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
       {flow.step === "calendar" && lessonRequest ? (
         <CalendarHandoffScreen
           lessonRequest={lessonRequest}
+          requestToken={dataMode === "http" ? lessonRequest.id : undefined}
           onRefreshStatus={refreshStatus}
           checkingStatus={loading}
         />
@@ -471,7 +481,7 @@ function BootstrapScreen({
         <section className="bootstrap-card" role="status">
           <p className="eyebrow">Client invitation</p>
           <h1>Request unavailable</h1>
-          <p>{error}</p>
+          <p>This request is no longer available. Ask your service provider for a new scheduling link.</p>
         </section>
       </main>
     );
@@ -512,6 +522,38 @@ function BootstrapScreen({
       </section>
     </main>
   );
+}
+
+function useDeadline(deadline: string | number | null | undefined): boolean {
+  const [reachedAt, setReachedAt] = useState<string | number | null>(null);
+  useEffect(() => {
+    if (deadline == null) return;
+    const serverRelative = typeof deadline === "number";
+    // Request deadlines use the monotonic clock. Older invite deadlines are absolute UTC timestamps.
+    const expiresAt = serverRelative
+      ? deadline
+      : parseUtcTimestamp(deadline);
+    if (!Number.isFinite(expiresAt)) return;
+
+    let timer: number | undefined;
+    const checkExpiry = () => {
+      window.clearTimeout(timer);
+      const remaining = expiresAt - (serverRelative ? performance.now() : Date.now());
+      if (remaining <= 0) {
+        setReachedAt(deadline);
+      } else {
+        timer = window.setTimeout(checkExpiry, Math.min(remaining, 2_147_483_647));
+      }
+    };
+    checkExpiry();
+    document.addEventListener("visibilitychange", checkExpiry);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", checkExpiry);
+    };
+  }, [deadline]);
+
+  return deadline != null && (reachedAt === deadline || (typeof deadline === "number" && deadline <= performance.now()));
 }
 
 function createFlow(envelope: ClientInviteEnvelope | null): InviteFlowState {

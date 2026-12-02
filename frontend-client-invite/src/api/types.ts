@@ -1,11 +1,11 @@
 export type LessonLocationType = "home" | "facility";
 export type RequestStatus =
-  | "draft"
-  | "searching"
-  | "slots_ready"
   | "requested"
   | "confirmed"
   | "needs_new_times"
+  | "awaiting_alternatives"
+  | "declined"
+  | "cancelled"
   | "expired";
 export type CalendarProvider = "google" | "apple" | "ics";
 
@@ -77,6 +77,7 @@ export type LessonRequest = {
   slot: AvailabilitySlot;
   status: RequestStatus;
   requested_at_iso: string;
+  refreshAt?: number;
   alternative_slots: AvailabilitySlot[];
   confirmation: LessonConfirmation | null;
 };
@@ -103,6 +104,7 @@ export type ClientInviteEnvelope = {
   service_name: string | null;
   service_location: { address: string } | null;
   expires_at_iso: string;
+  expiresAt?: number;
   intake: ClientIntake;
   completed_preferences: { duration_mins: number; windows: AvailabilityWindowInput[] } | null;
   preferred_duration_mins: number;

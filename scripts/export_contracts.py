@@ -170,7 +170,7 @@ def build_contract_artifacts() -> dict[str, Any]:
             "requested_at_iso": "2026-08-28T16:30:00",
             "confirmation": {
                 "appointment_id": "req_contract_confirmed",
-                "message": "Your swim lesson is confirmed for Sat, Aug 29 at 12:30 PM.",
+                "message": "Your appointment is confirmed for Sat, Aug 29 at 12:30 PM.",
                 "confirmed_at_iso": "2026-08-28T16:35:00",
                 "calendar_links": calendar_links,
             },

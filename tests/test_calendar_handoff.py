@@ -1,12 +1,12 @@
 from datetime import datetime, timedelta, timezone
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 from icalendar import Calendar
 import pytest
 
-from app import db
+from app import client_invites, db
 from app.api_errors import CalendarLinksUnavailable
 from app.calendar_handoff import calendar_ics, calendar_links
 from app.models import AppointmentDB, InstructorDB, InviteTokenDB, LessonRequestDB, NotificationEventDB
@@ -226,6 +226,89 @@ def test_postgres_filtering_cancellation_and_timezone_changes(api_client, booked
         assert response.status_code == 409
         assert response.json()["error"]["code"] == "CALENDAR_LINKS_UNAVAILABLE"
     assert api_client.get(f"/api/public/lesson-requests/{token}").json()["confirmation"] is None
+
+
+def test_google_handoff_rechecks_the_exact_occurrence(api_client, booked):
+    token, request_id, _, ids = booked
+    path = f"/api/public/lesson-requests/{token}/calendar"
+    with db.SessionLocal() as session:
+        historical = session.get(AppointmentDB, ids[0])
+        historical.start_time = datetime(2020, 2, 29, 23, 45)
+        historical.end_time = historical.start_time + timedelta(minutes=45)
+        session.commit()
+
+    calendar_events = api_client.get(f"{path}-links").json()["google_events"]
+    historical, next_event = calendar_events[:2]
+
+    def open_google(event, request_path=path):
+        dates = parse_qs(urlsplit(event["url"]).query)["dates"][0]
+        return api_client.get(
+            f"{request_path}/google?{urlencode({'dates': dates})}", follow_redirects=False,
+        )
+
+    def assert_private(response):
+        assert response.headers["cache-control"] == "private, no-store"
+        assert response.headers["referrer-policy"] == "no-referrer"
+
+    redirect = open_google(historical)
+    assert redirect.status_code == 303
+    assert redirect.headers["location"] == historical["url"]
+    assert token not in redirect.headers["location"]
+    assert_private(redirect)
+
+    with db.SessionLocal() as session:
+        session.get(AppointmentDB, ids[0]).cancelled_at = datetime(2020, 2, 28)
+        session.commit()
+
+    removed = open_google(historical)
+    assert removed.status_code == 409
+    assert removed.json()["error"]["code"] == "CALENDAR_LINKS_UNAVAILABLE"
+    assert "location" not in removed.headers
+    assert_private(removed)
+
+    remaining = open_google(next_event)
+    assert remaining.status_code == 303
+    assert remaining.headers["location"] == next_event["url"]
+    assert_private(remaining)
+
+    with db.SessionLocal() as session:
+        session.get(LessonRequestDB, request_id).status = "cancelled"
+        session.commit()
+    cancelled = open_google(next_event)
+    assert cancelled.status_code == 409
+    assert "location" not in cancelled.headers
+    assert_private(cancelled)
+
+    unknown = open_google(next_event, "/api/public/lesson-requests/unknown/calendar")
+    assert unknown.status_code == 404
+    assert "location" not in unknown.headers
+    assert_private(unknown)
+
+
+def test_calendar_handoff_reads_request_and_occurrences_from_one_snapshot(api_client, booked, monkeypatch):
+    token, request_id, _, ids = booked
+    path = f"/api/public/lesson-requests/{token}"
+    event = api_client.get(f"{path}/calendar-links").json()["google_events"][0]
+    dates = parse_qs(urlsplit(event["url"]).query)["dates"][0]
+    handoff = f"{path}/calendar/google?{urlencode({'dates': dates})}"
+    read_request = client_invites.require_public_lesson_request
+
+    def read_then_cancel(*args, **kwargs):
+        request = read_request(*args, **kwargs)
+        if request.status == "confirmed":
+            with db.SessionLocal.begin() as session:
+                session.get(LessonRequestDB, request_id).status = "cancelled"
+                session.get(AppointmentDB, ids[0]).location_address = "Updated appointment location"
+        return request
+
+    monkeypatch.setattr(client_invites, "require_public_lesson_request", read_then_cancel)
+    redirect = api_client.get(handoff, follow_redirects=False)
+    assert redirect.status_code == 303, redirect.text
+    assert redirect.headers["location"] == event["url"]
+
+    after_cancellation = api_client.get(handoff, follow_redirects=False)
+    assert after_cancellation.status_code == 409
+    assert "location" not in after_cancellation.headers
 
 
 @pytest.mark.parametrize("status", ["pending", "alternatives_sent", "declined", "cancelled"])

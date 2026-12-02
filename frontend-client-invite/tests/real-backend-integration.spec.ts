@@ -106,18 +106,33 @@ test.describe("live backend calendar and notification handoff", () => {
     const events = confirmed.confirmation!.calendar_links.google_events;
     expect(events).toHaveLength(1);
     const googleLink = page.getByRole("link", { name: "Google Calendar", exact: true });
-    await expect(googleLink).toHaveAttribute("href", events[0].url);
-    const params = new URL(events[0].url).searchParams;
     const compact = (value: string) => new Date(value).toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
-    expect(params.get("dates")).toBe(`${compact(events[0].start_iso)}/${compact(events[0].end_iso)}`);
-    await context.route("https://calendar.google.com/**", async (route) => {
-      expect(route.request().headers().referer).toBeUndefined();
-      await route.fulfill({ contentType: "text/html", body: "Google Calendar handoff" });
+    const dates = `${compact(events[0].start_iso)}/${compact(events[0].end_iso)}`;
+    expect(new URL(events[0].url).searchParams.get("dates")).toBe(dates);
+    const handoff = new URL(`/api/public/lesson-requests/${encodeURIComponent(created.id)}/calendar/google`, backend);
+    handoff.searchParams.set("dates", dates);
+    await expect(googleLink).toHaveAttribute("href", handoff.href);
+
+    const fakeGoogle = new URL("/assets/dayweave-mark.png", page.url()).href;
+    await context.route(handoff.href, async (route) => {
+      const redirect = await route.fetch({ maxRedirects: 0 });
+      expect(redirect.status()).toBe(303);
+      expect(redirect.headers()).toMatchObject({
+        location: events[0].url,
+        "cache-control": "private, no-store",
+        "referrer-policy": "no-referrer",
+      });
+      // Follow the browser redirect with a local destination for this test.
+      await route.fulfill({ response: redirect, headers: { ...redirect.headers(), location: fakeGoogle } });
     });
+    const handoffRequest = context.waitForEvent("request", (r) => r.url() === handoff.href);
+    const redirectedRequest = context.waitForEvent("request", (r) => r.url() === fakeGoogle && r.isNavigationRequest());
     const popupPromise = page.waitForEvent("popup");
     await googleLink.click();
-    const popup = await popupPromise;
-    await popup.waitForLoadState();
+    const [popup, initial, redirected] = await Promise.all([popupPromise, handoffRequest, redirectedRequest]);
+    await expect(popup).toHaveURL(fakeGoogle);
+    expect(initial.headers().referer).toBeUndefined();
+    expect(redirected.headers().referer).toBeUndefined();
     expect(await popup.evaluate(() => window.opener)).toBeNull();
     await popup.close();
     for (const name of ["Download .ics", "Apple Calendar"]) {

@@ -1,14 +1,14 @@
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 import pytest
 from sqlalchemy import event, text
 
-from app import db
+from app import db, timezones
 from app.api_schemas import CoachSchedulingPolicyResponse
-from app.models import InstructorDB, InviteSlotOfferDB, LessonRequestDB, SchedulerSettingsDB
+from app.models import AppointmentDB, InstructorDB, InviteSlotOfferDB, LessonRequestDB, SchedulerSettingsDB
 from app.scheduler_settings import default_scheduling_policy, load_scheduling_policy
 
 
@@ -546,7 +546,17 @@ def test_policy_change_blocks_stale_alternative_promotion(
 def test_policy_change_blocks_stale_client_alternative_selection(
     authenticated_api_client: TestClient,
 ):
-    slots = _canonical_slots(authenticated_api_client)
+    today = datetime.now(timezone.utc).date()
+    thursday = today + timedelta(days=(3 - today.weekday()) % 7 or 7)
+    anchor_start = timezones.to_utc_storage(timezones.parse_local_date_time(thursday, "10:00", "America/Chicago"))
+    with db.SessionLocal.begin() as session:
+        session.add(AppointmentDB(
+            id="issue47-buffer-anchor", instructor_id="inst_001", client_id="client_sofia",
+            title="Existing appointment", status="scheduled", event_type="lesson", is_break=False,
+            start_time=anchor_start, end_time=anchor_start + timedelta(minutes=45),
+            location_address="820 Lakeview Dr, Austin, TX", lat=30.289, lng=-97.739,
+        ))
+    slots = _canonical_slots(authenticated_api_client, requested_date=thursday.isoformat())
     primary = slots[0]
     source_alternative = next(
         item for item in slots
@@ -638,7 +648,7 @@ def _utc_instants(slots: list[dict]) -> set[tuple[datetime, datetime]]:
     }
 
 
-def _canonical_slots(client: TestClient) -> list[dict]:
+def _canonical_slots(client: TestClient, *, requested_date: str = "2026-08-20") -> list[dict]:
     response = client.post(
         "/api/public/client-invites/invite_sofia_0826/slots",
         json={
@@ -649,7 +659,7 @@ def _canonical_slots(client: TestClient) -> list[dict]:
                 "lng": -97.72,
                 "is_instructor_facility": False,
             },
-            "requested_date": "2026-08-20",
+            "requested_date": requested_date,
             "duration_mins": 45,
             "recurrence": "single",
             "windows": [

@@ -189,6 +189,11 @@ label {
   gap: 8px;
 }
 
+.delivery-row > .eyebrow {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+
 .confirmed-message span,
 .confirmed-message strong,
 .confirmed-message small {

@@ -29,7 +29,7 @@ def test_committed_replay_survives_expired_offer(api_client, key_fields):
 
     replay = api_client.post(CREATE_PATH, json=payload)
     assert replay.status_code == 200, replay.text
-    assert replay.json() == created.json()
+    _assert_same_pending_request(replay.json(), created.json())
     fresh = api_client.post(CREATE_PATH, json={"slot_id": slot_id, "idempotency_key": "uncommitted-creation"})
     assert fresh.status_code == 404, fresh.text
     assert fresh.json()["error"]["code"] == "SLOT_OFFER_NOT_FOUND"
@@ -150,7 +150,7 @@ def test_concurrent_same_payload_returns_one_request(api_client, monkeypatch):
         responses = list(pool.map(lambda _: api_client.post(CREATE_PATH, json=payload), range(2)))
 
     assert [response.status_code for response in responses] == [200, 200]
-    assert responses[0].json() == responses[1].json()
+    _assert_same_pending_request(responses[0].json(), responses[1].json())
     with db.SessionLocal() as session:
         saved = session.query(LessonRequestDB).filter_by(idempotency_key=KEY).one()
         assert saved.request_token == responses[0].json()["id"]
@@ -242,7 +242,7 @@ def test_migration_backfills_only_identifiable_submissions(authenticated_api_cli
     assert selected.json()["slot"]["id"] == replacement_id
     replay = client.post(CREATE_PATH, json=unknown_payload)
     assert replay.status_code == 200, replay.text
-    assert replay.json() == selected.json()
+    _assert_same_pending_request(replay.json(), selected.json())
 
     with db.SessionLocal.begin() as session:
         session.get(InviteSlotOfferDB, known["id"]).expires_at = datetime.utcnow() - timedelta(minutes=1)
@@ -259,11 +259,17 @@ def test_migration_backfills_only_identifiable_submissions(authenticated_api_cli
 
     replay = client.post(CREATE_PATH, json=known_payload)
     assert replay.status_code == 200, replay.text
-    assert replay.json() == known_request.json()
+    _assert_same_pending_request(replay.json(), known_request.json())
     for slot_id in (original["id"], replacement_id):
         ambiguous = client.post(CREATE_PATH, json={**unknown_payload, "slot_id": slot_id})
         assert ambiguous.status_code == 409, ambiguous.text
         assert ambiguous.json()["error"]["code"] == "IDEMPOTENCY_KEY_CONFLICT"
+
+
+def _assert_same_pending_request(first, second):
+    assert first["refresh_in_ms"] > 0
+    assert second["refresh_in_ms"] > 0
+    assert {**first, "refresh_in_ms": None} == {**second, "refresh_in_ms": None}
 
 
 def _search_future_slots(client, token=INVITE):

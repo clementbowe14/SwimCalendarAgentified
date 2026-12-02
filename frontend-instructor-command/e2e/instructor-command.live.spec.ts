@@ -775,6 +775,40 @@ test.describe("instructor command real-backend integration", () => {
     ]);
   });
 
+  test("shows a declined request and lets the client request the same opening again", async ({ browser, page }) => {
+    await signIn(page);
+    const coach = page.context().request;
+    const client = await browser.newPage({ viewport: { width: 393, height: 851 } });
+    try {
+      const token = await requestAppointmentFromInvite(client, coach, `Live decline ${Date.now().toString(36)}`);
+      const first = await getPublicLessonRequest(client.request, token);
+      await expect(client.getByText(/Someone else may book this time/)).toBeVisible();
+      const decline = await coach.post(`${liveApiBase}/coach/lesson-requests/${encodeURIComponent(token)}/decline`, {
+        headers: { "X-CSRF-Protection": "1" },
+      });
+      expect(decline.ok(), await decline.text()).toBeTruthy();
+      await client.getByRole("button", { name: "Check confirmation" }).click();
+      await expect(client.getByRole("heading", { name: "Request declined", exact: true }).first()).toBeVisible();
+      await expect(client.getByRole("button", { name: "Add to calendar" })).toHaveCount(0);
+      await expect(client.getByRole("group", { name: "Alternative appointment times" })).toHaveCount(0);
+
+      await client.getByRole("button", { name: "Request a different time" }).click();
+      await client.getByRole("button", { name: "Show available times" }).click();
+      const submission = client.waitForResponse((response) =>
+        response.request().method() === "POST" && response.url().endsWith("/lesson-requests"),
+      );
+      await client.getByRole("button", { name: "Request this time" }).click();
+      const second = await jsonResponse<LiveLessonRequest>(await submission, "replacement request");
+      expect(second.status).toBe("requested");
+      expect(second.slot.id).toBe(first.slot.id);
+      expect(second.id).not.toBe(token);
+      await expect(client.getByRole("button", { name: "Check confirmation" })).toBeEnabled();
+      expect((await getPublicLessonRequest(client.request, token)).status).toBe("declined");
+    } finally {
+      await client.close();
+    }
+  });
+
   test("persists invite intake before booking and updates the same client from a linked invite", async ({ browser, page }) => {
     await signIn(page);
     const coach = page.context().request;

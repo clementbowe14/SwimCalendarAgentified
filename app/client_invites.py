@@ -2,14 +2,16 @@ import asyncio
 import datetime
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from math import ceil
 from threading import BoundedSemaphore
 from typing import Optional
 from uuid import uuid4
 
 from pydantic import ValidationError
+from sqlalchemy import and_, or_
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Query, Session
 
 from app import db, timezones, tools
 from app.calendar_handoff import calendar_ics, calendar_links
@@ -57,6 +59,7 @@ from app.api_schemas import (
     ClientInviteAlternativeSelectionRequest,
     ClientInviteLessonRequestCreate,
     ClientInviteLessonRequestResponse,
+    ClientInviteRequestStatus,
     ClientInviteLocation,
     ClientInviteSlot,
     ClientInviteUnavailableWindow,
@@ -778,13 +781,20 @@ def get_client_lesson_request_status(request_token: str) -> ClientInviteLessonRe
 
 def get_legacy_request_status(request_token: str) -> PublicRequestStatusResponse:
     with db.SessionLocal() as session:
+        session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+        now = datetime.datetime.utcnow()
         request = require_public_lesson_request(session, request_token)
-        status = _public_request_status(request)
+        offers = _current_alternative_offers(session, request, now)
+        occurrences = _request_occurrences(session, request)
+        status = _public_request_status(request, occurrences, has_alternatives=bool(offers), now=now)
         messages = {
-            "requested": "Your lesson request is waiting for instructor confirmation.",
-            "confirmed": "Your lesson request was confirmed by the instructor.",
-            "needs_new_times": "The instructor needs you to choose new lesson times.",
-            "expired": "This lesson request has expired. Please choose a new time.",
+            "requested": "Your request is pending confirmation. Someone else may book this time.",
+            "confirmed": "Your provider confirmed the appointment.",
+            "needs_new_times": "Your provider offered different appointment times.",
+            "awaiting_alternatives": "Your request is waiting for new appointment times.",
+            "declined": "Your provider declined this request. You can request a different time.",
+            "cancelled": "Your provider cancelled this appointment. You can request a new appointment.",
+            "expired": "This request expired before confirmation. You can request another time.",
         }
         return PublicRequestStatusResponse(
             request_token=request.request_token,
@@ -831,7 +841,7 @@ def _select_lesson_request_alternative(request_token: str, slot_id: str) -> None
         now = datetime.datetime.utcnow()
         if lesson_request.expires_at <= now:
             raise LessonRequestExpired()
-        if offer.expires_at <= now:
+        if min(offer.expires_at, offer.slot_start) <= now:
             raise AlternativeSelectionConflict()
         retire_alternative_offers(session, lesson_request, now)
         lesson_request.slot_start = offer.slot_start
@@ -894,7 +904,7 @@ def _load_alternative_selection(
         lesson_request.status != "alternatives_sent"
         or offer.notified_at is None
         or offer.notified_at != lesson_request.alternatives_sent_at
-        or offer.expires_at <= datetime.datetime.utcnow()
+        or min(offer.expires_at, offer.slot_start) <= datetime.datetime.utcnow()
         or session.query(AppointmentDB.id).filter_by(
             request_id=lesson_request.id, instructor_id=lesson_request.instructor_id,
         ).first() is not None
@@ -966,30 +976,13 @@ def _validate_offer_occurrences(
     buffer_policy: BufferPolicy,
     provider: ProviderConfiguration,
 ) -> LocationInfo:
-    timezone_name = provider.timezone
-    base_local = timezones.storage_to_local(offer.slot_start, timezone_name)
-    count = offer.recurrence_count if offer.recurrence == "weekly" else 1
-    if base_local.date() != offer.requested_date:
-        raise InvalidSchedulingRequest("The selected lesson time is no longer available.")
     at_facility = offer.location_type == "facility"
     location = None
     if at_facility or is_range_slot_offer(offer.id):
         location = LocationInfo(
             address=offer.location_address, lat=offer.lat, lng=offer.lng, is_instructor_facility=at_facility,
         )
-    for index in range(count):
-        occurrence = base_local
-        if offer.recurrence == "weekly":
-            local_label = base_local.replace(tzinfo=None) + datetime.timedelta(days=7 * index)
-            try:
-                occurrence = timezones.validate_local_datetime(local_label, timezone_name)
-            except (
-                timezones.AmbiguousLocalTimeError,
-                timezones.NonexistentLocalTimeError,
-            ) as exc:
-                raise InvalidSchedulingRequest(
-                    "The selected lesson time is no longer available."
-                ) from exc
+    for occurrence in _offer_occurrence_starts(offer, provider.timezone):
         location, slot = _revalidate_requested_start(
             provider, occurrence, offer.duration_mins, buffer_policy,
             address=offer.location_address, at_facility=at_facility, location=location,
@@ -998,6 +991,24 @@ def _validate_offer_occurrences(
             raise InvalidSchedulingRequest("The selected lesson time is no longer available.")
     assert location is not None
     return location
+
+
+def _offer_occurrence_starts(
+    offer: InviteSlotOfferDB, timezone_name: str,
+) -> Iterator[datetime.datetime]:
+    base_local = timezones.storage_to_local(offer.slot_start, timezone_name)
+    if base_local.date() != offer.requested_date:
+        raise InvalidSchedulingRequest("The selected lesson time is no longer available.")
+    if offer.recurrence != "weekly":
+        yield base_local
+        return
+
+    for index in range(offer.recurrence_count):
+        local_label = base_local.replace(tzinfo=None) + datetime.timedelta(weeks=index)
+        try:
+            yield timezones.validate_local_datetime(local_label, timezone_name)
+        except (timezones.AmbiguousLocalTimeError, timezones.NonexistentLocalTimeError) as exc:
+            raise InvalidSchedulingRequest("The selected lesson time is no longer available.") from exc
 
 
 def _validate_current_facility_offer(
@@ -1228,9 +1239,19 @@ def _lesson_request_response(
         request = require_public_lesson_request(session, request_token)
         if invite is not None and (request.invite_token, request.instructor_id) != (invite.token, invite.instructor_id):
             raise InviteNotFound()
-        appointments = _request_appointments(session, request)
         offers = _current_alternative_offers(session, request, now)
+        occurrences = _request_occurrences(session, request)
+        status = _public_request_status(request, occurrences, has_alternatives=bool(offers), now=now)
+        refresh_in_ms = None
+        if status in {"requested", "needs_new_times", "awaiting_alternatives"}:
+            deadline = min(
+                request.expires_at,
+                request.invite.expires_at,
+                *(min(offer.expires_at, offer.slot_start) for offer in offers),
+            )
+            refresh_in_ms = ceil((deadline - now).total_seconds() * 1000)
         notifications = public_notifications(session, request.id)
+    appointments = _active_request_occurrences(occurrences)
     timezone_name, uses_authoritative_timezone = _instructor_response_timezone(
         request.instructor_id
     )
@@ -1252,8 +1273,9 @@ def _lesson_request_response(
         id=request.request_token,
         invite_token=request.invite_token,
         slot=slot,
-        status=_public_request_status(request, now=now),
+        status=status,
         requested_at_iso=request.created_at,
+        refresh_in_ms=refresh_in_ms,
         alternative_slots=[
             _offer_slot_response(
                 offer, timezone_name, timezone_label=None if uses_authoritative_timezone else "UTC",
@@ -1267,21 +1289,25 @@ def _lesson_request_response(
 
 def _load_request_and_appointments(request_token: str) -> tuple[LessonRequestDB, list[AppointmentDB]]:
     with db.SessionLocal() as session:
+        session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
         request = require_public_lesson_request(session, request_token)
-        return request, _request_appointments(session, request)
+        return request, _active_request_occurrences(_request_occurrences(session, request))
 
 
-def _request_appointments(session: Session, request: LessonRequestDB) -> list[AppointmentDB]:
+def _request_occurrences(session: Session, request: LessonRequestDB) -> list[AppointmentDB]:
     if request.status != "confirmed":
         return []
     return (
         session.query(AppointmentDB)
         .filter_by(request_id=request.id, instructor_id=request.instructor_id,
-                   event_type="lesson", status="scheduled", is_break=False)
-        .filter(AppointmentDB.cancelled_at.is_(None))
+                   event_type="lesson", is_break=False)
         .order_by(AppointmentDB.start_time.asc(), AppointmentDB.calendar_uid.asc())
         .all()
     )
+
+
+def _active_request_occurrences(appointments: list[AppointmentDB]) -> list[AppointmentDB]:
+    return [a for a in appointments if a.status == "scheduled" and a.cancelled_at is None]
 
 
 def _confirmation_response(
@@ -1302,7 +1328,7 @@ def _confirmation_response(
             for index, _ in enumerate(appointments)
         ],
         message=(
-            "Your swim lesson is confirmed for "
+            "Your appointment is confirmed for "
             f"{_display_slot(local_start, timezone_label=timezone_label)}."
         ),
         confirmed_at_iso=first.created_at,
@@ -1415,13 +1441,24 @@ def _instructor_response_timezone(instructor_id: str) -> tuple[str, bool]:
         return "UTC", False
 
 
-def _public_request_status(request: LessonRequestDB, *, now: datetime.datetime | None = None) -> str:
-    if _is_expired(request, now=now):
-        return "expired"
-    if request.status in {"accepted", "confirmed"}:
+def _public_request_status(
+    request: LessonRequestDB, occurrences: list[AppointmentDB], *, has_alternatives: bool,
+    now: datetime.datetime,
+) -> ClientInviteRequestStatus:
+    if request.status == "declined":
+        return "declined"
+    if request.status == "cancelled":
+        return "cancelled"
+    if request.status == "confirmed":
+        if occurrences and all(a.status == "cancelled" or a.cancelled_at is not None for a in occurrences):
+            return "cancelled"
         return "confirmed"
-    if request.status in {"alternatives_sent", "declined", "cancelled"}:
-        return "needs_new_times"
+    if _is_expired(request, now=now) or request.invite.expires_at <= now:
+        return "expired"
+    if request.status == "accepted":
+        return "confirmed"
+    if request.status == "alternatives_sent":
+        return "needs_new_times" if has_alternatives else "awaiting_alternatives"
     return "requested"
 
 
@@ -1435,7 +1472,16 @@ def _current_alternative_offers(
         or request.invite.expires_at <= now
     ):
         return []
-    return (
+    active_appointments = session.query(AppointmentDB.id).filter(
+        AppointmentDB.instructor_id == request.instructor_id,
+        AppointmentDB.status.in_(db.ACTIVE_APPOINTMENT_STATUSES),
+        AppointmentDB.cancelled_at.is_(None),
+    )
+    overlapping_appointment = active_appointments.filter(
+        AppointmentDB.start_time < InviteSlotOfferDB.slot_end,
+        AppointmentDB.end_time > InviteSlotOfferDB.slot_start,
+    ).exists()
+    offers = (
         session.query(InviteSlotOfferDB)
         .filter_by(
             lesson_request_id=request.id,
@@ -1445,11 +1491,37 @@ def _current_alternative_offers(
         )
         .filter(
             InviteSlotOfferDB.expires_at > now,
+            InviteSlotOfferDB.slot_start > now,
             InviteSlotOfferDB.notified_at == request.alternatives_sent_at,
+            ~overlapping_appointment,
         )
         .order_by(InviteSlotOfferDB.slot_start.asc())
         .all()
     )
+    if not any(offer.recurrence == "weekly" for offer in offers):
+        return offers
+
+    timezone_name = request.invite.instructor.timezone
+    return [
+        offer for offer in offers
+        if offer.recurrence != "weekly" or _weekly_offer_has_open_occurrences(offer, timezone_name, active_appointments)
+    ]
+
+
+def _weekly_offer_has_open_occurrences(
+    offer: InviteSlotOfferDB, timezone_name: str | None, active_appointments: Query,
+) -> bool:
+    if not timezone_name:
+        return False
+    try:
+        starts = [timezones.to_utc_storage(start) for start in _offer_occurrence_starts(offer, timezone_name)]
+    except (InvalidSchedulingRequest, timezones.InvalidTimezoneError):
+        return False
+
+    duration = datetime.timedelta(minutes=offer.duration_mins)
+    return bool(starts) and active_appointments.filter(
+        or_(*(and_(AppointmentDB.start_time < start + duration, AppointmentDB.end_time > start) for start in starts))
+    ).first() is None
 
 
 def _offer_slot_response(
