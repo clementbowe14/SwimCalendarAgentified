@@ -1,6 +1,6 @@
 import { expect, test, type Page, type Request, type Route } from "@playwright/test";
 import { providerConfiguration, snapshot } from "../src/api/mockData";
-import type { BlockerScheduleItem, CoachAgenda, LessonScheduleItem, ProviderBlocker, ScheduleItem } from "../src/api/types";
+import type { BlockerScheduleItem, CalendarLinks, CoachAgenda, LessonScheduleItem, ProviderBlocker, ScheduleItem } from "../src/api/types";
 import { agendaResponse } from "./agenda-fixture";
 import { finderClientList, finderSearchResult } from "./finder-fixture";
 
@@ -10,6 +10,13 @@ const timeZone = "America/Chicago";
 const cookie = "swim_session=agenda-session";
 const address = "100 Main St, Austin, TX";
 const lessonLocation = { address, lat: 30, lng: -97, is_instructor_facility: true };
+const finderClient = finderClientList.clients[0];
+const finderAppointment = {
+  ...appointment("cancel-lesson", finderClient.name, "18:00", "18:45"),
+  client_id: finderClient.id,
+  location: { ...finderClient.effective_location, is_instructor_facility: false },
+  revision: 1,
+};
 
 test.use({ timezoneId: "Asia/Tokyo" });
 
@@ -250,35 +257,26 @@ test("keeps appointment cancellation safe through a stale revision and failed re
   const legacy = appointment("legacy", "Lesson without a revision", "17:00", "17:45");
   let revision = 2;
   let cancelled = false;
+  let readsUnavailable = false;
   let finishCancellation!: () => void;
   const pending = new Promise<void>((resolve) => { finishCancellation = resolve; });
   const items = () => [{ ...lesson, revision }, legacy];
-  const api = await mockApi(page, (date) => cancelled
+  const api = await mockApi(page, (date) => cancelled || readsUnavailable
     ? { status: 503, json: error("Agenda unavailable") }
     : { json: agenda(date, { items: items() }) }, {
     snapshotItems: items,
-    failSnapshot: () => cancelled,
+    failSnapshot: () => cancelled || readsUnavailable,
+    finderSlotAvailable: () => true,
     mutateAppointment: async (route) => {
       expect(route.request().method()).toBe("POST");
       expect(route.request().postDataJSON()).toEqual({ expected_revision: revision });
-      if (revision === 2) {
-        revision = 3;
+      if (revision < 4) {
         return route.fulfill({ status: 409, json: error("Appointment changed", "APPOINTMENT_STALE") });
       }
       await pending;
       cancelled = true;
       return route.fulfill({ status: 204 });
     },
-  });
-  await page.route("**/api/coach/availability/search", (route) => {
-    const result = finderSearchResult(route.request());
-    return route.fulfill({ json: {
-      ...result,
-      available_slots: [{
-        start_iso: `${day}T18:00:00Z`, end_iso: `${day}T18:45:00Z`,
-        display: "1:00 PM", travel_time_mins: 0, buffer_mins: 0, distance_miles: 0,
-      }],
-    } });
   });
   await page.setViewportSize({ width: 320, height: 680 });
   await page.clock.setFixedTime(new Date(`${day}T13:00:00Z`));
@@ -288,6 +286,7 @@ test("keeps appointment cancellation safe through a stale revision and failed re
   await page.getByRole("button", { name: "Schedule", exact: true }).click();
 
   const pencil = page.getByRole("button", { name: "Edit Lesson to cancel" });
+  const lessonRow = page.locator('[data-agenda-row="cancel-lesson"]');
   const legacyRow = page.locator('[data-agenda-row="legacy"]');
   await expect(legacyRow).toBeVisible();
   await expect(legacyRow.getByRole("button")).toHaveCount(0);
@@ -295,14 +294,10 @@ test("keeps appointment cancellation safe through a stale revision and failed re
   expect(hitTarget?.width).toBeGreaterThanOrEqual(44);
   expect(hitTarget?.height).toBeGreaterThanOrEqual(44);
 
-  const editor = page.getByRole("dialog", { name: "Edit appointment" });
   const dialog = page.getByRole("dialog", { name: "Cancel appointment?" });
   const confirm = dialog.getByRole("button", { name: "Cancel appointment" });
   const keep = dialog.getByRole("button", { name: "Keep appointment" });
-  const openConfirmation = async () => {
-    await pencil.click();
-    await editor.getByRole("button", { name: "Cancel appointment" }).click();
-  };
+  const openConfirmation = () => openAppointmentCancellation(page, lesson.title);
   const surface = page.locator("[data-command-surface]");
   await openConfirmation();
   await expect(surface).toHaveAttribute("inert", "");
@@ -321,8 +316,36 @@ test("keeps appointment cancellation safe through a stale revision and failed re
   await confirm.click();
   await expect(dialog.getByRole("alert")).toContainText("This appointment changed");
   await expect(confirm).toHaveCount(0);
-  await dialog.getByRole("button", { name: "Refresh schedule" }).click();
+  await keep.click();
+  await expect(lessonRow).toBeVisible();
+  await expect(pencil).toHaveCount(0);
 
+  const schedule = page.getByRole("button", { name: "Schedule", exact: true });
+  revision = 3;
+  await schedule.click();
+  await openConfirmation();
+  await confirm.click();
+  await expect(dialog.getByRole("alert")).toContainText("This appointment changed");
+
+  readsUnavailable = true;
+  const failedReads = ["/api/coach/agenda", "/api/coach/command-center/snapshot"].map((path) => (
+    page.waitForResponse((response) => new URL(response.url()).pathname === path && response.status() === 503)
+  ));
+  await dialog.getByRole("button", { name: "Refresh schedule" }).click();
+  await Promise.all(failedReads);
+  const retry = page.getByRole("button", { name: "Retry agenda" });
+  await expect(retry).toBeVisible();
+  await expect(lessonRow).toBeVisible();
+  await expect(pencil).toHaveCount(0);
+
+  readsUnavailable = false;
+  await retry.click();
+  await expect(retry).toHaveCount(0);
+  await expect(lessonRow).toBeVisible();
+  await expect(pencil).toHaveCount(0);
+
+  revision = 4;
+  await schedule.click();
   await openConfirmation();
   await confirm.click();
   await expect(dialog.getByRole("status")).toContainText("Cancelling appointment");
@@ -338,10 +361,146 @@ test("keeps appointment cancellation safe through a stale revision and failed re
   await expect(pencil).toHaveCount(0);
   await expect(legacyRow).toBeVisible();
   await expect(page.locator('[data-schedule-date][aria-current="date"]')).toBeFocused();
-  expect(api.appointmentRequests).toHaveLength(2);
+  expect(api.appointmentRequests).toHaveLength(3);
   await page.getByRole("button", { name: "Find", exact: true }).click();
   await expect(page.getByRole("button", { name: "Retry safe starts" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Book lesson" })).toHaveCount(0);
+});
+
+test("reuses a lost Finder booking attempt key and rotates it after cancellation", async ({ page }) => {
+  let appointmentId: string | null = null;
+  const items = () => appointmentId ? [{ ...finderAppointment, id: appointmentId }] : [];
+  await mockApi(page, (date) => ({ json: agenda(date, { items: items() }) }), {
+    snapshotItems: items,
+    finderSlotAvailable: () => appointmentId === null,
+    mutateAppointment: (route) => {
+      appointmentId = null;
+      return route.fulfill({ status: 204 });
+    },
+  });
+  const attempts: Request[] = [];
+  await page.route("**/api/coach/bookings", (route) => {
+    attempts.push(route.request());
+    appointmentId ??= attempts.length === 1 ? finderAppointment.id : "rebooked-lesson";
+    if (attempts.length === 1) return route.abort("failed");
+    return route.fulfill({ json: finderBookingResponse(appointmentId, finderCalendarLinks(appointmentId)) });
+  });
+  await page.clock.setFixedTime(new Date(`${day}T13:00:00Z`));
+  await page.goto(`/?date=${day}`);
+
+  const find = page.getByRole("button", { name: "Find", exact: true });
+  const book = page.getByRole("button", { name: "Book lesson", exact: true });
+  const handoff = page.getByRole("dialog", { name: "Ready for your calendar" });
+  await find.click();
+  await book.click();
+  await expect(page.getByRole("alert")).toBeVisible();
+  await book.click();
+  await handoff.getByRole("button", { name: "Done" }).click();
+
+  expect(attempts).toHaveLength(2);
+  const first = attempts[0].postDataJSON();
+  expect(first).toMatchObject({
+    client_id: finderClient.id,
+    start_time: finderAppointment.start_time,
+    idempotency_key: expect.stringMatching(/^command:[0-9a-f-]+$/i),
+  });
+  expect(attempts[1].postDataJSON()).toEqual(first);
+
+  await page.getByRole("button", { name: "Schedule", exact: true }).click();
+  const dialog = await openAppointmentCancellation(page, finderAppointment.title);
+  await dialog.getByRole("button", { name: "Cancel appointment", exact: true }).click();
+  await expect(page.getByText("Appointment cancelled.", { exact: true })).toBeVisible();
+  await find.click();
+  await page.getByRole("button", { name: "Find safe starts", exact: true }).click();
+  await book.click();
+  await expect(handoff).toBeVisible();
+
+  expect(attempts).toHaveLength(3);
+  const rebook = attempts[2].postDataJSON();
+  expect(rebook).toEqual({ ...first, idempotency_key: expect.stringMatching(/^command:[0-9a-f-]+$/i) });
+  expect(rebook.idempotency_key).not.toBe(first.idempotency_key);
+});
+
+for (const cancel of [false, true]) {
+  test(`a late Finder handoff ${cancel ? "is discarded when its appointment is cancelled" : "waits for the cancellation dialog to close"}`, async ({ page }) => {
+    let booked = false;
+    const items = () => booked ? [finderAppointment] : [];
+    await mockApi(page, (date) => ({ json: agenda(date, { items: items() }) }), {
+      snapshotItems: items,
+      finderSlotAvailable: () => !booked,
+      mutateAppointment: (route) => {
+        booked = false;
+        return route.fulfill({ status: 204 });
+      },
+    });
+    await page.route("**/api/coach/bookings", (route) => {
+      booked = true;
+      return route.fulfill({ json: finderBookingResponse(finderAppointment.id) });
+    });
+    let releaseLinks!: () => void;
+    const links = new Promise<void>((resolve) => { releaseLinks = resolve; });
+    const calendarPath = `**/api/coach/appointments/${finderAppointment.id}/calendar-links`;
+    await page.route(calendarPath, async (route) => {
+      await links;
+      return route.fulfill({ json: finderCalendarLinks(finderAppointment.id) });
+    });
+    await page.clock.setFixedTime(new Date(`${day}T13:00:00Z`));
+    await page.goto(`/?date=${day}`);
+    await page.getByRole("button", { name: "Find", exact: true }).click();
+    const linksRequested = page.waitForRequest(calendarPath);
+    await page.getByRole("button", { name: "Book lesson", exact: true }).click();
+    await linksRequested;
+
+    await page.getByRole("button", { name: "Schedule", exact: true }).click();
+    const dialog = await openAppointmentCancellation(page, finderAppointment.title);
+    const keep = dialog.getByRole("button", { name: "Keep appointment" });
+    const finderRefreshed = page.waitForResponse("**/api/coach/availability/search");
+    releaseLinks();
+    await finderRefreshed;
+    await expect(page.getByRole("dialog", { includeHidden: true })).toHaveCount(1);
+    await expect(keep).toBeFocused();
+
+    if (cancel) {
+      await dialog.getByRole("button", { name: "Cancel appointment", exact: true }).click();
+      await expect(page.getByText("Appointment cancelled.", { exact: true })).toBeVisible();
+      await expect(page.getByRole("dialog", { includeHidden: true })).toHaveCount(0);
+      await expect(page.locator("[data-command-surface]")).not.toHaveAttribute("inert");
+    } else {
+      await keep.click();
+      const handoff = page.getByRole("dialog", { name: "Ready for your calendar" });
+      await expect(handoff).toBeFocused();
+      await expect(page.getByRole("dialog")).toHaveCount(1);
+    }
+  });
+}
+
+test("waits for the matching full snapshot before editing a lesson clipped at 1 AM", async ({ page }) => {
+  const transitionDate = "2026-09-06";
+  const timezone = "America/Santiago";
+  const full = { ...appointment("overnight", "Overnight lesson", "03:30", "04:45", address, transitionDate), revision: 2 };
+  const clipped = { ...full, start_time: `${transitionDate}T04:00:00Z` };
+  let snapshotReads = 0;
+  let releaseSnapshot!: () => void;
+  const snapshotReady = new Promise<void>((resolve) => { releaseSnapshot = resolve; });
+  const api = await mockApi(page, (date) => ({ json: agenda(date, { timezone, items: [clipped] }) }), {
+    today: transitionDate,
+    snapshotTimezone: () => timezone,
+    snapshotItems: async () => {
+      if (++snapshotReads === 1) return [{ ...full, revision: 1 }];
+      await snapshotReady;
+      return [full];
+    },
+  });
+  await page.goto(`/?date=${transitionDate}`);
+  await expect(page.locator('[data-agenda-row="overnight"]')).toContainText("1:00 AM-1:45 AM");
+  await page.getByRole("button", { name: "Edit Overnight lesson" }).click();
+  await expect.poll(() => api.snapshotDates).toEqual([transitionDate, transitionDate]);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  releaseSnapshot();
+
+  const editor = page.getByRole("dialog", { name: "Edit appointment" });
+  await expect(editor).toContainText("Sat, Sep 5, 11:30 PM");
+  await expect(editor).toContainText("Sun, Sep 6, 1:45 AM");
 });
 
 test("ignores cancellation success after the instructor session expires", async ({ page }) => {
@@ -830,6 +989,26 @@ function appointment(id: string, title: string, start: string, end: string, at =
   };
 }
 
+async function openAppointmentCancellation(page: Page, title: string) {
+  await page.getByRole("button", { name: `Edit ${title}`, exact: true }).click();
+  await page.getByRole("dialog", { name: "Edit appointment" })
+    .getByRole("button", { name: "Cancel appointment", exact: true }).click();
+  return page.getByRole("dialog", { name: "Cancel appointment?" });
+}
+
+function finderBookingResponse(appointmentId: string, calendarLinks: CalendarLinks | null = null) {
+  return { success: true, appointment_id: appointmentId, message: "Appointment booked.", calendar_links: calendarLinks };
+}
+
+function finderCalendarLinks(appointmentId: string): CalendarLinks {
+  const google = "https://calendar.google.com/calendar/render?action=TEMPLATE&dates=20260827T180000Z%2F20260827T184500Z";
+  const ics = `/api/coach/appointments/${appointmentId}/calendar.ics`;
+  return {
+    google, apple: ics, ics,
+    google_events: [{ url: google, start_iso: finderAppointment.start_time, end_iso: finderAppointment.end_time }],
+  };
+}
+
 function error(message: string, code = "AGENDA_TEST_ERROR") {
   return { error: { code, message } };
 }
@@ -844,10 +1023,11 @@ async function mockApi(
     setupComplete?: boolean;
     missingTimezone?: boolean;
     snapshotOwner?: string;
-    snapshotItems?: (date: string) => ScheduleItem[];
+    snapshotItems?: (date: string) => ScheduleItem[] | Promise<ScheduleItem[]>;
     snapshotTimezone?: () => string;
     snapshotHasPendingRequests?: () => boolean;
     failSnapshot?: () => boolean;
+    finderSlotAvailable?: () => boolean;
     saveProvider?: (route: Route) => Promise<void>;
     blockers?: () => ProviderBlocker[] | Promise<ProviderBlocker[]>;
     mutateBlocker?: (route: Route) => Promise<void>;
@@ -890,7 +1070,7 @@ async function mockApi(
             id: options.snapshotOwner ?? providerId,
             timezone: options.snapshotTimezone?.() ?? provider.timezone,
           },
-          schedule: options.snapshotItems?.(date) ?? [],
+          schedule: (await options.snapshotItems?.(date)) ?? [],
           requests: options.snapshotHasPendingRequests?.() ? snapshot.requests : [],
           email_deliveries: [],
         } });
@@ -899,8 +1079,15 @@ async function mockApi(
         return route.fulfill(await reply(date));
       case "/api/coach/clients":
         return route.fulfill({ json: finderClientList });
-      case "/api/coach/availability/search":
-        return route.fulfill({ json: { ...finderSearchResult(request), available_slots: [], empty_reason: "no_safe_slots" } });
+      case "/api/coach/availability/search": {
+        const available_slots = options.finderSlotAvailable?.() ? [{
+          start_iso: finderAppointment.start_time, end_iso: finderAppointment.end_time,
+          display: "1:00 PM", travel_time_mins: 0, buffer_mins: 0, distance_miles: 0,
+        }] : [];
+        return route.fulfill({ json: {
+          ...finderSearchResult(request), available_slots, empty_reason: available_slots.length ? null : "no_safe_slots",
+        } });
+      }
       case "/api/coach/calendar-connections/google":
         return route.fulfill({ json: { provider: "google", state: "disconnected" } });
       case "/api/coach/appointments/cancel-lesson/cancel":

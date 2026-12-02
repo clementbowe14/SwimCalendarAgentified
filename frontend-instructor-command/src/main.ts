@@ -115,6 +115,7 @@ type FinderSearchContext = {
   clientId: string;
   clientName: string;
   request: AvailabilityRangeRequest;
+  bookingKeys: Map<string, string>;
 };
 
 type AppState = {
@@ -250,6 +251,7 @@ const agendaRequestGate = new MonotonicRequestGate();
 const scheduleSnapshotRequestGate = new MonotonicRequestGate();
 const scheduleEditorRequestGate = new MonotonicRequestGate();
 const cancelledAppointmentIds = new Set<string>();
+const rejectedAppointmentRevisions = new Map<string, number>();
 
 window.addEventListener("pageshow", (event) => {
   if (
@@ -376,7 +378,7 @@ function render(): void {
   const body = renderActiveScreen(state.snapshot, now);
   const focused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const alternativesScroll = app.querySelector<HTMLElement>("[data-alternatives-results]")?.scrollTop ?? 0;
-  const modal = state.calendarHandoff
+  const modal = state.calendarHandoff && !state.appointmentEditor && !state.blockerEditor
     ? renderCalendarHandoffModal(state.calendarHandoff, instructorApiBaseUrl, window.location.href)
     : "";
   const appointmentModal = state.appointmentEditor ? renderAppointmentEditor(state.appointmentEditor) : "";
@@ -1138,7 +1140,7 @@ async function refreshAgenda(
     ) {
       state.agenda = { status: "error", timezone: previousTimeZone };
     } else {
-      state.agenda = { status: "loaded", response: agenda };
+      state.agenda = { status: "loaded", response: { ...agenda, items: currentScheduleItems(agenda.items) } };
       state.agendaToday = { date: agenda.today, observedLocalDate: localDate };
       const snapshotTimeZoneChanged = agenda.timezone !== state.snapshot?.instructor.timezone;
       if (snapshotTimeZoneChanged || (date === null && agenda.date !== state.snapshot?.date)) {
@@ -1200,9 +1202,8 @@ async function openAppointmentEditor(appointmentId: string): Promise<void> {
     : undefined;
   let appointment = matchingSnapshotAppointment();
 
-  // Agenda times at the day boundary can be clipped. Confirm the full saved interval.
-  if (!appointment && agenda?.status === "loaded" && (!providerTimeZone
-    || [selected.start_time, selected.end_time].some((time) => scheduleLocalFields(time, timeZone).time === "00:00"))) {
+  // The agenda can clip an appointment at either edge of the selected day.
+  if (!appointment && agenda?.status === "loaded") {
     try {
       if (await refreshScheduleSnapshot(generation, date)) appointment = matchingSnapshotAppointment();
     } catch (error) {
@@ -1259,6 +1260,7 @@ function closeAppointmentEditor(): void {
   if (!editor || editor.view.status === "pending") return;
   state.appointmentEditor = null;
   render();
+  if (state.calendarHandoff) return;
   const pencil = app.querySelector<HTMLButtonElement>(`[data-edit-appointment="${CSS.escape(editor.appointment.id)}"]`);
   if (pencil) pencil.focus({ preventScroll: true });
   else focusSelectedScheduleDate();
@@ -1278,16 +1280,20 @@ async function cancelAppointment(): Promise<void> {
     await instructorCommandApi.cancelAppointment(appointment.id, appointment.revision, instructorId);
   } catch (error) {
     if (!current() || handleAuthFailure(error, undefined, generation) || handleChangedProvider(error, generation)) return;
-    editor.view = appointmentCancellationError(error);
+    const failure = appointmentCancellationError(error);
+    if (failure.refresh) {
+      rejectedAppointmentRevisions.set(appointment.id, appointment.revision);
+      updateCurrentScheduleItems();
+    }
+    editor.view = failure;
     render();
     return;
   }
   if (!current()) return;
 
   cancelledAppointmentIds.add(appointment.id);
-  if (state.snapshot) {
-    state.snapshot = { ...state.snapshot, schedule: withoutCancelledAppointments(state.snapshot.schedule) };
-  }
+  if (state.calendarHandoff?.appointmentId === appointment.id) state.calendarHandoff = null;
+  updateCurrentScheduleItems();
   clearAvailability("stale");
   state.appointmentEditor = null;
   state.toast = "Appointment cancelled.";
@@ -1309,8 +1315,26 @@ function appointmentCancellationError(error: unknown): Extract<AppointmentEditor
   return { status: "error", refresh: false, message: "We couldn’t confirm the cancellation. Try again." };
 }
 
-function withoutCancelledAppointments(items: ScheduleItem[]): ScheduleItem[] {
-  return items.filter((item) => item.kind !== "lesson" || !cancelledAppointmentIds.has(item.id));
+function currentScheduleItems(items: ScheduleItem[]): ScheduleItem[] {
+  return items
+    .filter((item) => item.kind !== "lesson" || !cancelledAppointmentIds.has(item.id))
+    .map((item) => {
+      const rejectedRevision = rejectedAppointmentRevisions.get(item.id);
+      if (isEditableAppointment(item) && rejectedRevision !== undefined && item.revision <= rejectedRevision) {
+        return { ...item, revision: null };
+      }
+      return item;
+    });
+}
+
+function updateCurrentScheduleItems(): void {
+  if (state.snapshot) {
+    state.snapshot = { ...state.snapshot, schedule: currentScheduleItems(state.snapshot.schedule) };
+  }
+  if (state.agenda.status === "loaded") {
+    const agenda = state.agenda.response;
+    state.agenda = { status: "loaded", response: { ...agenda, items: currentScheduleItems(agenda.items) } };
+  }
 }
 
 async function refreshAfterAppointmentCancellation(generation: number): Promise<void> {
@@ -1325,7 +1349,7 @@ async function refreshAfterAppointmentCancellation(generation: number): Promise<
     },
   );
   render();
-  focusSelectedScheduleDate();
+  if (!state.calendarHandoff) focusSelectedScheduleDate();
 
   const [agendaRefreshed, snapshotFailed] = await Promise.all([agenda, snapshotFailure]);
   if (!isCurrentSignedInGeneration(generation) || state.activeScreen !== "today" || state.scheduleDate !== selection) return;
@@ -1355,7 +1379,7 @@ function openCreateBlockerEditor(): void {
     blockerId: null,
     revision: null,
     crossesMidnight: false,
-    idempotencyKey: newBlockerIdempotencyKey(date),
+    idempotencyKey: newIdempotencyKey(`blocker:${date}`),
     draft: copyBlockerDraft(draft),
     initialDraft: copyBlockerDraft(draft),
     pending: false,
@@ -1752,9 +1776,9 @@ function isBlockerKind(value: string): value is "break" | "personal" | "unavaila
   return value === "break" || value === "personal" || value === "unavailable";
 }
 
-function newBlockerIdempotencyKey(date: string): string {
+function newIdempotencyKey(prefix: string): string {
   const random = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-  return `blocker:${date}:${random}`;
+  return `${prefix}:${random}`;
 }
 
 function wireSchedulingPolicyEvents(): void {
@@ -2674,7 +2698,7 @@ function applySnapshot(snapshot: CommandCenterSnapshot): boolean {
   state.emailDeliveries = mergedDeliveries;
   state.snapshot = {
     ...snapshot,
-    schedule: withoutCancelledAppointments(snapshot.schedule),
+    schedule: currentScheduleItems(snapshot.schedule),
     scheduling_policy: state.schedulingPolicy ?? incomingPolicy,
     instructor: state.provider
       ? {
@@ -2878,6 +2902,7 @@ async function refreshAvailabilityContext(
         clientId: client.id,
         clientName: client.name,
         request: buildAvailabilityRangeRequest(client, range),
+        bookingKeys: new Map(),
       };
       state.availabilityContext = context;
     }
@@ -2915,6 +2940,11 @@ async function bookSlot(slotId: string, returnFocusKey: string): Promise<void> {
       return;
     }
 
+    const intent = JSON.stringify([
+      slot.start_time, slot.target_location.address, slot.target_location.is_instructor_facility,
+    ]);
+    const key = context.bookingKeys.get(intent) ?? newIdempotencyKey("command");
+    context.bookingKeys.set(intent, key);
     const booking = await instructorCommandApi.bookLesson({
       instructor_id: context.instructorId,
       client_id: context.clientId,
@@ -2923,8 +2953,9 @@ async function bookSlot(slotId: string, returnFocusKey: string): Promise<void> {
       duration_mins: context.request.duration_mins,
       location_address: slot.target_location.address,
       is_instructor_facility: slot.target_location.is_instructor_facility,
-      idempotency_key: `command:${context.clientId}:${slot.start_time}`,
+      idempotency_key: key,
     });
+    if (context.bookingKeys.get(intent) === key) context.bookingKeys.delete(intent);
     if (!isCurrentSignedInGeneration(generation)) return;
     await completePersistedAction(
       booking.appointment_id,
@@ -2943,23 +2974,23 @@ async function completePersistedAction(
   returnFocusFallback: "finder" | "requests",
   generation: number,
 ): Promise<void> {
-  if (!isCurrentSignedInGeneration(generation)) return;
-  state.toast = "";
+  const current = () => (
+    isCurrentSignedInGeneration(generation)
+    && (appointmentId === null || !cancelledAppointmentIds.has(appointmentId))
+  );
+  if (!current()) return;
   let links = mutationLinks;
 
   if (!links && appointmentId) {
     try {
       links = await instructorCommandApi.getAppointmentCalendarLinks(appointmentId);
-      if (!isCurrentSignedInGeneration(generation)) return;
     } catch (error) {
-      if (!isCurrentGeneration(generation)) return;
-      if (handleAuthFailure(error, persistedAuthMessage(), generation)) return;
-      state.calendarHandoff = unavailableHandoff(appointmentId, returnFocusKey, returnFocusFallback);
-      await refreshAfterPersistence(generation);
-      return;
+      if (!current() || handleAuthFailure(error, persistedAuthMessage(), generation)) return;
     }
   }
 
+  if (!current()) return;
+  state.toast = "";
   state.calendarHandoff = links
     ? {
         status: "ready",
@@ -3109,6 +3140,7 @@ function clearProtectedState(): void {
   scheduleSnapshotRequestGate.invalidate();
   scheduleEditorRequestGate.invalidate();
   cancelledAppointmentIds.clear();
+  rejectedAppointmentRevisions.clear();
   state.authSession = null;
   state.clientInvites = emptyClientInvites();
   clientInviteWrite = null;

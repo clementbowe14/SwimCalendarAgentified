@@ -30,6 +30,28 @@ export function trustedGoogleCalendarUrl(value: string): string {
   return url.href;
 }
 
+export function instructorGoogleCalendarHandoffUrl(
+  value: string,
+  appointmentId: string | null,
+  apiBase: string,
+  documentUrl: string,
+): string {
+  const google = new URL(trustedGoogleCalendarUrl(value));
+  if (!apiBase) return google.href;
+  const dates = google.searchParams.get("dates");
+  if (!appointmentId || !dates || !/^\d{8}T\d{6}Z\/\d{8}T\d{6}Z$/.test(dates)) {
+    throw new Error("Google Calendar link is unavailable.");
+  }
+  const base = apiBase.replace(/\/+$/, "");
+  const path = `${base}/coach/appointments/${encodeURIComponent(appointmentId)}/calendar/google`;
+  const guard = new URL(path, documentUrl);
+  if (!["https:", "http:"].includes(guard.protocol) || guard.username || guard.password) {
+    throw new Error("Google Calendar link is unavailable.");
+  }
+  guard.searchParams.set("dates", dates);
+  return guard.href;
+}
+
 export function trustedInstructorCalendarUrl(
   value: string,
   apiBase: string,

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  instructorGoogleCalendarHandoffUrl,
   trustedGoogleCalendarAuthorizationUrl,
   trustedGoogleCalendarUrl,
   trustedInstructorCalendarUrl,
@@ -67,6 +68,18 @@ test("calendar URL validation accepts only Google and the configured coach ICS o
   }
 });
 
+test("live Google actions use the configured API prefix and only send the appointment and selected dates", () => {
+  const dates = "20260829T173000Z/20260829T181500Z";
+  const google = `https://calendar.google.com/calendar/render?action=TEMPLATE&dates=${encodeURIComponent(dates)}&location=Secret`;
+  for (const base of ["/preview/api", "https://api.example/preview/api/"]) {
+    const url = new URL(instructorGoogleCalendarHandoffUrl(google, "an/id", base, documentUrl));
+    assert.equal(url.origin, new URL(base, documentUrl).origin);
+    assert.equal(url.pathname, "/preview/api/coach/appointments/an%2Fid/calendar/google");
+    assert.deepEqual([...url.searchParams], [["dates", dates]]);
+  }
+  assert.throws(() => instructorGoogleCalendarHandoffUrl("https://calendar.google.com/calendar/render", "app", apiBase, documentUrl));
+});
+
 test("ready modal renders recurring persisted occurrences with truthful accessible handoffs", () => {
   const html = renderCalendarHandoffModal(readyModel(calendarLinks()), apiBase, documentUrl);
 
@@ -115,8 +128,8 @@ function calendarLinks(): CalendarLinks {
   return {
     google,
     google_events: [
-      { start_iso: "2026-08-29T17:30:00Z", end_iso: "2026-08-29T18:15:00Z", url: `${google}&dates=one` },
-      { start_iso: "2026-09-05T17:30:00Z", end_iso: "2026-09-05T18:15:00Z", url: `${google}&dates=two` },
+      { start_iso: "2026-08-29T17:30:00Z", end_iso: "2026-08-29T18:15:00Z", url: `${google}&dates=20260829T173000Z%2F20260829T181500Z` },
+      { start_iso: "2026-09-05T17:30:00Z", end_iso: "2026-09-05T18:15:00Z", url: `${google}&dates=20260905T173000Z%2F20260905T181500Z` },
     ],
     apple: "/api/coach/appointments/app_123/calendar.ics",
     ics: "/api/coach/appointments/app_123/calendar.ics",

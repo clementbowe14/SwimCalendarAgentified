@@ -3,7 +3,7 @@ from functools import partial
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from starlette.concurrency import run_in_threadpool
-from starlette.responses import PlainTextResponse
+from starlette.responses import PlainTextResponse, RedirectResponse
 
 from app.api_errors import (
     ApiException,
@@ -15,6 +15,7 @@ from app.calendar_connection_access import (
     get_expected_instructor_coach,
     require_expected_instructor,
 )
+from app.calendar_handoff import current_google_calendar_url
 from app.coach_agenda import get_coach_agenda
 from app.coach_appointments import cancel_coach_appointment
 from app.coach_invites import create_coach_invite, list_coach_invites, revoke_coach_invite
@@ -571,6 +572,16 @@ def read_appointment_calendar_links(
     response.headers["Cache-Control"] = "private, no-store"
     response.headers["Referrer-Policy"] = "no-referrer"
     return get_coach_calendar_links(coach.instructor_id, appointment_id)
+
+
+@router.get("/appointments/{appointment_id}/calendar/google", include_in_schema=False)
+def open_appointment_google_calendar(
+    appointment_id: str,
+    dates: str,
+    coach: CoachContext = Depends(get_current_coach),
+) -> RedirectResponse:
+    links = get_coach_calendar_links(coach.instructor_id, appointment_id)
+    return RedirectResponse(current_google_calendar_url(links, dates), status_code=303)
 
 
 @router.get(

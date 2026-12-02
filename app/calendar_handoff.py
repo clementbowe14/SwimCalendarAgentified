@@ -63,6 +63,15 @@ def calendar_links(
     )
 
 
+def current_google_calendar_url(links: ClientInviteCalendarLinks, dates: str) -> str:
+    for event in links.google_events:
+        start = timezones.calendar_utc_timestamp(event.start_iso)
+        end = timezones.calendar_utc_timestamp(event.end_iso)
+        if dates == f"{start}/{end}":
+            return event.url
+    raise CalendarLinksUnavailable()
+
+
 def calendar_ics(
     appointments: list[AppointmentDB],
     *,

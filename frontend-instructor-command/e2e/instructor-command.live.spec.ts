@@ -506,13 +506,14 @@ test.describe("instructor command real-backend integration", () => {
     const bookingBody = await bookingResponse.text();
     expect(bookingResponse.ok(), bookingBody).toBeTruthy();
     const booking = JSON.parse(bookingBody) as { appointment_id: string };
-    const bookingRequest = bookingResponse.request().postDataJSON() as { start_time: string };
+    const bookingRequest = bookingResponse.request().postDataJSON() as { start_time: string; duration_mins: number };
+    const endTime = new Date(Date.parse(bookingRequest.start_time) + bookingRequest.duration_mins * 60_000).toISOString();
 
     const dialog = page.getByRole("dialog", { name: "Ready for your calendar" });
     await expect(dialog).toBeVisible();
     await expect(dialog.getByRole("link", { name: /Google Calendar/ })).toHaveAttribute(
       "href",
-      /^https:\/\/calendar\.google\.com\/calendar\/render/,
+      googleCalendarGuardUrl(booking.appointment_id, bookingRequest.start_time, endTime),
     );
 
     const scheduleResponse = await page.context().request.get(
@@ -554,6 +555,8 @@ test.describe("instructor command real-backend integration", () => {
     expect(booking.appointment_id).toBeTruthy();
     expect(booking.appointment_ids).toEqual([booking.appointment_id]);
     const appointmentId = booking.appointment_id!;
+    const calendarGuard = googleCalendarGuardUrl(appointmentId, submitted.slot.start_iso, submitted.slot.end_iso);
+    expect((await coach.get(calendarGuard, { maxRedirects: 0 })).status()).toBe(303);
     const date = submitted.slot.start_iso.slice(0, 10);
     const agendaPath = "/api/coach/agenda";
     const snapshotPath = "/api/coach/command-center/snapshot";
@@ -592,6 +595,9 @@ test.describe("instructor command real-backend integration", () => {
     expect(refreshedAgenda.items.some((item) => item.id === appointmentId)).toBeFalsy();
     expect(refreshedSnapshot.schedule.some((item) => item.id === appointmentId)).toBeFalsy();
     await expect(row).toHaveCount(0);
+    const staleCalendar = await coach.get(calendarGuard, { maxRedirects: 0 });
+    expect(staleCalendar.status()).toBe(409);
+    expect(await staleCalendar.json()).toMatchObject({ error: { code: "CALENDAR_LINKS_UNAVAILABLE" } });
 
     const clientStatus = await browser.newPage();
     try {
@@ -811,7 +817,7 @@ test.describe("instructor command real-backend integration", () => {
     await expect(dialog).toBeVisible();
     await expect(dialog.getByRole("link", { name: /Google Calendar/ })).toHaveAttribute(
       "href",
-      /^https:\/\/calendar\.google\.com\/calendar\/render/,
+      googleCalendarGuardUrl(confirmation.appointment_id!, selectedSlot.start_iso, selectedSlot.end_iso),
     );
     await expect(dialog).toContainText("does not add the appointment automatically");
 
@@ -1094,6 +1100,13 @@ function canonicalInstant(value: string): string {
   const parsed = new Date(value);
   expect(Number.isNaN(parsed.getTime()), `invalid ISO timestamp: ${value}`).toBeFalsy();
   return parsed.toISOString();
+}
+
+function googleCalendarGuardUrl(appointmentId: string, start: string, end: string): string {
+  const calendarTime = (value: string) => canonicalInstant(value).replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
+  const guard = new URL(`${liveApiBase}/coach/appointments/${encodeURIComponent(appointmentId)}/calendar/google`);
+  guard.searchParams.set("dates", `${calendarTime(start)}/${calendarTime(end)}`);
+  return guard.href;
 }
 
 function nextEnabledWorkingDate(
