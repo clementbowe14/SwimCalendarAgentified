@@ -192,7 +192,8 @@ def test_cancel_rolls_back_the_appointment_when_the_request_cannot_commit(authen
         assert session.get(LessonRequestDB, request_id).status == "confirmed"
 
 
-def test_cancels_and_rebooks_a_manually_booked_appointment(authenticated_api_client):
+@pytest.mark.parametrize("lookup_misses", [0, 1, 2], ids=["api", "scheduler", "persistence"])
+def test_cancels_and_rebooks_a_manually_booked_appointment(authenticated_api_client, monkeypatch, lookup_misses):
     client = authenticated_api_client
     client_details = {
         "client_name": "Manual appointment",
@@ -219,7 +220,20 @@ def test_cancels_and_rebooks_a_manually_booked_appointment(authenticated_api_cli
     assert db.has_active_schedule_conflict(INSTRUCTOR_ID, *interval)
     assert _cancel(client, appointment_id).status_code == 204
     assert not db.has_active_schedule_conflict(INSTRUCTOR_ID, *interval)
-    replay = client.post("/api/coach/bookings", json=payload)
+    get_by_key = db.get_appointment_by_idempotency_key
+    remaining_misses = lookup_misses
+
+    def replay_seen_later(instructor_id, key):
+        nonlocal remaining_misses
+        if remaining_misses and instructor_id == INSTRUCTOR_ID and key == payload["idempotency_key"]:
+            remaining_misses -= 1
+            return None
+        return get_by_key(instructor_id, key)
+
+    with monkeypatch.context() as replay_context:
+        replay_context.setattr(db, "get_appointment_by_idempotency_key", replay_seen_later)
+        replay = client.post("/api/coach/bookings", json=payload)
+    assert remaining_misses == 0
     assert replay.status_code == 200
     assert replay.json()["appointment_id"] == appointment_id
     assert replay.json()["appointment_cancelled"] is True

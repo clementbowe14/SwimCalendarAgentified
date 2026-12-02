@@ -1293,10 +1293,7 @@ def book_coach_lesson(
         del build_calendar_source
     if result is None:
         _raise_calendar_availability_unavailable()
-    return BookLessonResponse(
-        **result,
-        calendar_links=_optional_coach_calendar_links(instructor_id, [result["appointment_id"]]),
-    )
+    return _coach_booking_response(instructor_id, result["appointment_id"], result["message"])
 
 
 def _validate_coach_booking_replay(
@@ -1326,13 +1323,6 @@ def _coach_booking_replay_response(
     request: CoachBookLessonRequest,
     timezone_name: str,
 ) -> BookLessonResponse:
-    if existing["status"] == "cancelled":
-        return BookLessonResponse(
-            success=True,
-            appointment_id=existing["id"],
-            message="This appointment has been cancelled.",
-            appointment_cancelled=True,
-        )
     readable_start, used_authoritative_timezone = _stored_time_for_response(
         existing["start_time"],
         timezone_name,
@@ -1343,18 +1333,29 @@ def _coach_booking_replay_response(
         if request.client_id is not None
         else request.client_name
     )
-    return BookLessonResponse(
-        success=True,
-        appointment_id=existing["id"],
-        message=(
+    return _coach_booking_response(
+        existing["instructor_id"],
+        existing["id"],
+        (
             f"Successfully booked swim lesson for {client_name} on "
             f"{readable_start.strftime('%b %d, %Y at %I:%M %p')}"
             f"{timezone_suffix}!"
         ),
-        calendar_links=_optional_coach_calendar_links(
-            existing["instructor_id"],
-            [existing["id"]],
-        ),
+    )
+
+
+def _coach_booking_response(instructor_id: str, appointment_id: str, message: str) -> BookLessonResponse:
+    links = _optional_coach_calendar_links(instructor_id, [appointment_id])
+    with db.SessionLocal() as session:
+        cancelled = session.query(AppointmentDB.id).filter_by(
+            id=appointment_id, instructor_id=instructor_id, status="cancelled",
+        ).first() is not None
+    return BookLessonResponse(
+        success=True,
+        appointment_id=appointment_id,
+        message="This appointment has been cancelled." if cancelled else message,
+        calendar_links=None if cancelled else links,
+        appointment_cancelled=cancelled,
     )
 
 

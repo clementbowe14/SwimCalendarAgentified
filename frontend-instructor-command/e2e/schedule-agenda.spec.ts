@@ -367,8 +367,13 @@ test("keeps appointment cancellation safe through a stale revision and failed re
   await expect(page.getByRole("button", { name: "Book lesson" })).toHaveCount(0);
 });
 
-for (const scenario of ["a lost booking response", "an acknowledged booking response", "cancellation in another tab"]) {
-  test(`rebooks the same time after ${scenario}`, async ({ page }) => {
+for (const { label, acknowledge = false, remote = false, delay = false } of [
+  { label: "a lost booking response" },
+  { label: "an acknowledged booking response", acknowledge: true },
+  { label: "cancellation in another tab", remote: true },
+  { label: "a delayed success from before cross-tab cancellation", remote: true, delay: true },
+]) {
+  test(`rebooks the same time after ${label}`, async ({ page }) => {
     let appointmentId: string | null = null;
     const items = () => appointmentId ? [{ ...finderAppointment, id: appointmentId }] : [];
     await mockApi(page, (date) => ({ json: agenda(date, { items: items() }) }), {
@@ -382,7 +387,9 @@ for (const scenario of ["a lost booking response", "an acknowledged booking resp
     const bookingUrl = "**/api/coach/bookings";
     const attempts: Request[] = [];
     const committed = new Map<string, string>();
-    await page.route(bookingUrl, (route) => {
+    let releaseFirstResponse!: () => void;
+    const firstResponseHeld = new Promise<void>((resolve) => { releaseFirstResponse = resolve; });
+    await page.route(bookingUrl, async (route) => {
       const request = route.request();
       attempts.push(request);
       const key: string = request.postDataJSON().idempotency_key;
@@ -392,7 +399,12 @@ for (const scenario of ["a lost booking response", "an acknowledged booking resp
         committed.set(key, saved);
         appointmentId = saved;
       }
-      if (attempts.length === 1) return route.abort("failed");
+      if (attempts.length === 1) {
+        if (!delay) return route.abort("failed");
+        const originalResponse = finderBookingResponse(saved, finderCalendarLinks(saved));
+        await firstResponseHeld;
+        return route.fulfill({ json: originalResponse });
+      }
       if (saved !== appointmentId) {
         return route.fulfill({
           json: {
@@ -411,27 +423,38 @@ for (const scenario of ["a lost booking response", "an acknowledged booking resp
     const book = page.getByRole("button", { name: "Book lesson", exact: true });
     const handoff = page.getByRole("dialog", { name: "Ready for your calendar" });
     await find.click();
+    const firstRequest = page.waitForRequest(bookingUrl);
     await book.click();
-    await expect(page.getByRole("alert")).toBeVisible();
-    const first = attempts[0].postDataJSON();
+    const originalRequest = await firstRequest;
+    if (!delay) await expect(page.getByRole("alert")).toBeVisible();
+    const first = originalRequest.postDataJSON();
     expect(first).toMatchObject({
       client_id: finderClient.id,
       start_time: finderAppointment.start_time,
       idempotency_key: expect.stringMatching(/^command:[0-9a-f-]+$/i),
     });
 
-    if (scenario === "an acknowledged booking response") {
+    if (acknowledge) {
       await book.click();
       await handoff.getByRole("button", { name: "Done" }).click();
       expect(attempts[1].postDataJSON()).toEqual(first);
     }
 
-    if (scenario === "cancellation in another tab") {
+    if (remote) {
       appointmentId = null;
       await book.click();
       await expect(page.getByRole("alert")).toContainText("The previous booking was cancelled.");
       await expect(page.getByRole("dialog")).toHaveCount(0);
       expect(attempts[1].postDataJSON()).toEqual(first);
+      if (delay) {
+        const response = page.waitForResponse((result) => result.request() === originalRequest);
+        releaseFirstResponse();
+        await (await response).finished();
+        await page.evaluate(() => new Promise<void>((resolve) => {
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+        }));
+        await expect(page.getByRole("dialog")).toHaveCount(0);
+      }
     } else {
       await page.getByRole("button", { name: "Schedule", exact: true }).click();
       const dialog = await openAppointmentCancellation(page, finderAppointment.title);

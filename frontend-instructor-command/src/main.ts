@@ -1291,13 +1291,11 @@ async function cancelAppointment(): Promise<void> {
   }
   if (!current()) return;
 
-  cancelledAppointmentIds.add(appointment.id);
+  recordAppointmentCancellation(appointment.id);
   const context = state.availabilityContext;
   if (context?.instructorId === instructorId && context.clientId === appointment.client_id) {
     context.bookingAttempts.delete(Date.parse(appointment.start_time));
   }
-  if (state.calendarHandoff?.appointmentId === appointment.id) state.calendarHandoff = null;
-  updateCurrentScheduleItems();
   clearAvailability("stale");
   state.appointmentEditor = null;
   state.toast = "Appointment cancelled.";
@@ -1339,6 +1337,12 @@ function updateCurrentScheduleItems(): void {
     const agenda = state.agenda.response;
     state.agenda = { status: "loaded", response: { ...agenda, items: currentScheduleItems(agenda.items) } };
   }
+}
+
+function recordAppointmentCancellation(appointmentId: string): void {
+  cancelledAppointmentIds.add(appointmentId);
+  if (state.calendarHandoff?.appointmentId === appointmentId) state.calendarHandoff = null;
+  updateCurrentScheduleItems();
 }
 
 async function refreshAfterAppointmentCancellation(generation: number): Promise<void> {
@@ -2965,6 +2969,7 @@ async function bookSlot(slotId: string, returnFocusKey: string): Promise<void> {
     if (ownsAttempt) context.bookingAttempts.delete(start);
     if (!isCurrentSignedInGeneration(generation)) return;
     if (booking.appointment_cancelled) {
+      recordAppointmentCancellation(booking.appointment_id);
       if (ownsAttempt && state.availabilityContext === context) {
         clearAvailability("stale", "The previous booking was cancelled. Refresh safe starts to book it again.");
       }
