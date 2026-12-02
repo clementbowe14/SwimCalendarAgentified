@@ -2,6 +2,7 @@ from datetime import date
 from functools import partial
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
+from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import PlainTextResponse, RedirectResponse
 
@@ -613,7 +614,12 @@ async def approve_lesson_request(
     request: Request,
     coach: CoachContext = Depends(get_current_coach),
 ) -> CoachLessonRequestActionResponse:
-    if await request.body():
+    if body := await request.body():
+        # Keep the alias bodyless and give explicit series the common error.
+        try:
+            OneTimeBookingRequest.model_validate_json(body)
+        except ValidationError:
+            pass
         raise ApiException("VALIDATION_ERROR", "This endpoint does not accept a request body.", 422)
     try:
         return await run_in_threadpool(

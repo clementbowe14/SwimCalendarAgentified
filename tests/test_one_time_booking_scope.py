@@ -30,6 +30,7 @@ def test_booking_contracts_reject_series_with_one_error(authenticated_api_client
         "/api/coach/availability",
         "/api/coach/bookings",
         f"{coach_request}/confirm",
+        f"{coach_request}/approve",
         f"{coach_request}/alternatives",
         f"{coach_request}/alternatives/search",
     ):
