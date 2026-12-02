@@ -1425,6 +1425,8 @@ def confirm_coach_lesson_request(
             except SchedulingConflict:
                 _lock_confirmation_calendar(session, calendar)
                 raise
+            # Availability writes already lock the invite before the calendar account.
+            invite = require_active_lesson_request_invite(session, lesson_request, lock=True)
             _lock_confirmation_calendar(session, calendar)
             if (
                 confirmed_alternative is not None
@@ -1471,9 +1473,15 @@ def confirm_coach_lesson_request(
             instructor_id,
             lesson_request.id,
         )
-        invite = require_active_lesson_request_invite(session, lesson_request, lock=True)
-        if min(lesson_request.expires_at, invite.expires_at) <= datetime.utcnow():
+        commit_time = datetime.utcnow()
+        if min(lesson_request.expires_at, invite.expires_at) <= commit_time:
             raise LessonRequestExpired()
+        if (
+            confirmed_alternative is not None
+            and not lesson_request.alternative_selected_by_client
+            and min(confirmed_alternative.expires_at, confirmed_alternative.slot_start) <= commit_time
+        ):
+            raise InvalidSchedulingRequest("The selected confirmation slot is not valid for this request.")
         session.commit()
         appointment_ids = [appointment.id for appointment in appointments]
         return _lesson_request_confirmation_response(

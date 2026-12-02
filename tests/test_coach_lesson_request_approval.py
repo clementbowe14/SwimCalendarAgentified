@@ -1238,17 +1238,29 @@ def test_public_cancelled_request_disables_calendar_after_confirmation(
     assert "cancelled" in legacy.json()["message"]
 
 
-@pytest.mark.parametrize("expire_invite", [False, True])
-def test_confirmation_cannot_commit_after_its_deadline(authenticated_api_client, monkeypatch, expire_invite):
-    token = SEEDED_REQUEST_TOKEN
+@pytest.mark.parametrize("deadline_source", ["request", "invite", "unselected_offer", "start"])
+def test_confirmation_cannot_commit_after_its_deadline(authenticated_api_client, monkeypatch, deadline_source):
+    client = authenticated_api_client
+    token, slot_id = SEEDED_REQUEST_TOKEN, None
+    if deadline_source in {"unselected_offer", "start"}:
+        token, _, alternatives = _create_request_with_alternatives(client, alternative_count=1)
+        slot_id = alternatives[0]["id"]
+
     deadline = dt.datetime.utcnow() + dt.timedelta(minutes=10)
     with db.SessionLocal.begin() as session:
         request = session.query(LessonRequestDB).filter_by(request_token=token).one()
-        if expire_invite:
+        if deadline_source == "request":
+            request.expires_at = deadline
+        elif deadline_source == "invite":
             request.invite.expires_at = deadline
         else:
-            request.expires_at = deadline
-        request_id = request.id
+            offer = session.get(InviteSlotOfferDB, slot_id)
+            if deadline_source == "start":
+                deadline = offer.slot_start
+                request.expires_at = request.invite.expires_at = offer.expires_at = deadline + dt.timedelta(hours=1)
+            else:
+                offer.expires_at = deadline
+        request_id, prior_status = request.id, request.status
 
     validated = False
     validate_occurrences = api_services._validate_occurrences
@@ -1266,15 +1278,43 @@ def test_confirmation_cannot_commit_after_its_deadline(authenticated_api_client,
 
     monkeypatch.setattr(api_services, "datetime", ConfirmationClock)
     monkeypatch.setattr(api_services, "_validate_occurrences", validate_and_advance)
-    response = authenticated_api_client.post(f"/api/coach/lesson-requests/{token}/confirm", json={})
+    payload = {"slot_id": slot_id} if slot_id else {}
+    response = client.post(f"/api/coach/lesson-requests/{token}/confirm", json=payload)
 
     assert validated
-    assert response.status_code == 409, response.text
-    assert response.json()["error"]["code"] == "LESSON_REQUEST_EXPIRED"
+    if slot_id:
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["code"] == "INVALID_SCHEDULING_REQUEST"
+    else:
+        assert response.status_code == 409, response.text
+        assert response.json()["error"]["code"] == "LESSON_REQUEST_EXPIRED"
     with db.SessionLocal() as session:
-        assert session.get(LessonRequestDB, request_id).status == "pending"
+        assert session.get(LessonRequestDB, request_id).status == prior_status
         assert not session.query(AppointmentDB).filter_by(request_id=request_id).count()
         assert not session.query(NotificationEventDB).filter_by(request_id=request_id).count()
+
+
+def test_confirmation_locks_invite_before_calendar_account(authenticated_api_client, monkeypatch):
+    order = []
+    lock_invite = api_services.require_active_lesson_request_invite
+    lock_calendar = api_services._lock_confirmation_calendar
+
+    def record_invite_lock(session, request, *, lock=False):
+        assert lock
+        invite = lock_invite(session, request, lock=lock)
+        order.append("invite")
+        return invite
+
+    def record_calendar_lock(session, calendar):
+        order.append("calendar")
+        return lock_calendar(session, calendar)
+
+    monkeypatch.setattr(api_services, "require_active_lesson_request_invite", record_invite_lock)
+    monkeypatch.setattr(api_services, "_lock_confirmation_calendar", record_calendar_lock)
+    path = f"/api/coach/lesson-requests/{SEEDED_REQUEST_TOKEN}/confirm"
+    response = authenticated_api_client.post(path, json={})
+    assert response.status_code == 200, response.text
+    assert order == ["invite", "calendar"]
 
 
 @pytest.mark.parametrize("expire_invite", [False, True])
