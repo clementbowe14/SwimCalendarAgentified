@@ -24,6 +24,19 @@ test("navigates the instructor command screens with the local adapter", async ({
   await expect(page.getByRole("heading", { name: "Settings" })).toBeVisible();
 });
 
+test("cancels a sample appointment in mock preview", async ({ page }) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Edit Maya Chen" }).click();
+  await page.getByRole("dialog", { name: "Edit appointment" })
+    .getByRole("button", { name: "Cancel appointment" }).click();
+  await page.getByRole("dialog", { name: "Cancel appointment?" })
+    .getByRole("button", { name: "Cancel appointment" }).click();
+
+  await expect(page.getByText("Appointment cancelled.", { exact: true })).toBeVisible();
+  await expect(page.locator('[data-agenda-row="appt_maya_0827"]')).toHaveCount(0);
+  await expect(page.locator('[data-agenda-row="appt_noah_0827"]')).toBeVisible();
+});
+
 test("offers up to five alternative times for a pending or awaiting-choice request", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 568 });
   await page.goto("/");

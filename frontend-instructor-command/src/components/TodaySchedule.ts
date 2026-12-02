@@ -1,5 +1,5 @@
 import type { AgendaNextUp, CoachAgenda, CommandCenterSnapshot, LessonScheduleItem, ScheduleItem } from "../api/types.js";
-import { buildAgendaRows, isScheduleBlocker, requestDateLabel } from "../domain/screenModels.js";
+import { buildAgendaRows, isEditableAppointment, isScheduleBlocker, requestDateLabel } from "../domain/screenModels.js";
 import { dateKeyInTimeZone, formatTime, formatTimeRange, scheduleTimeZone, shiftDateKey, supportedScheduleTimeZone } from "../lib/format.js";
 import { escapeHtml } from "../lib/html.js";
 
@@ -114,8 +114,10 @@ export function renderTodaySchedule(
                         ${(starts || location) && supportingDetail ? `<small>${escapeHtml(supportingDetail)}</small>` : ""}
                         ${row.kind !== "calendar_busy" && row.status && row.status !== "scheduled" ? `<small class="route-status">${escapeHtml(row.status.replaceAll("_", " "))}</small>` : ""}
                       </div>
-                      ${isScheduleBlocker(item)
-                        ? `<button class="agenda-edit-button icon-button" type="button" data-edit-blocker="${escapeHtml(row.id)}" aria-label="Edit ${escapeHtml(row.title)}"><i class="ph ph-pencil-simple" aria-hidden="true"></i></button>`
+                      ${isScheduleBlocker(item) || isEditableAppointment(item)
+                        ? `<button class="agenda-edit-button icon-button" type="button"
+                            ${isScheduleBlocker(item) ? "data-edit-blocker" : "data-edit-appointment"}="${escapeHtml(row.id)}"
+                            aria-haspopup="dialog" aria-label="Edit ${escapeHtml(row.title)}"><i class="ph ph-pencil-simple" aria-hidden="true"></i></button>`
                         : ""}
                     </article>
                   </li>

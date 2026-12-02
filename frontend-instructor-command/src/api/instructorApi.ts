@@ -237,7 +237,8 @@ export class MockInstructorCommandApi implements InstructorCommandApi {
       ...fullSnapshot,
       date,
       schedule: projectedSchedule.filter((item) => (
-        mockScheduleOverlapsLocalDate(item, date, this.currentProvider.timezone)
+        !(item.kind === "lesson" && item.status === "canceled")
+        && mockScheduleOverlapsLocalDate(item, date, this.currentProvider.timezone)
       )),
       instructor:
         fullSnapshot.instructor.id === instructor_id
@@ -442,6 +443,30 @@ export class MockInstructorCommandApi implements InstructorCommandApi {
       message: `Successfully booked swim lesson for ${payload.client_name}.`,
       calendar_links,
     };
+  }
+
+  async cancelAppointment(appointmentId: Id, expectedRevision: number, expectedInstructorId: Id): Promise<void> {
+    if (expectedInstructorId !== this.currentProvider.id) {
+      throw new InstructorCommandApiError(409, "CALENDAR_CONNECTION_OWNER_CHANGED", "Your signed-in provider changed.");
+    }
+    const appointment = this.currentSnapshot.schedule.find((item) => item.id === appointmentId);
+    if (!appointment) {
+      throw new InstructorCommandApiError(404, "RESOURCE_NOT_FOUND", "The appointment could not be found.");
+    }
+    if (appointment.kind === "lesson" && appointment.status === "canceled") return;
+    if (appointment.kind !== "lesson" || appointment.status !== "scheduled") {
+      throw new InstructorCommandApiError(409, "APPOINTMENT_NOT_CANCELLABLE", "The appointment cannot be cancelled.");
+    }
+    if (appointment.revision !== expectedRevision) {
+      throw new InstructorCommandApiError(409, "APPOINTMENT_STALE", "The appointment changed.");
+    }
+    this.currentSnapshot = {
+      ...this.currentSnapshot,
+      schedule: this.currentSnapshot.schedule.map((item) => item === appointment
+        ? { ...appointment, status: "canceled", revision: expectedRevision + 1 }
+        : item),
+    };
+    this.calendarHandoffs.delete(appointmentId);
   }
 
   async confirmRequest(requestId: Id, slotId?: Id, expectedRequestedSlotId?: Id): Promise<CoachLessonRequestConfirmResponse> {
@@ -763,7 +788,7 @@ export class MockInstructorCommandApi implements InstructorCommandApi {
     const blockerEnd = mockScheduleInstant(blocker.end_time, this.currentProvider.timezone);
     const overlaps = this.currentSnapshot.schedule.some((item) => (
       item.id !== excludeId
-      && (item.kind === "lesson" || isBlockerKind(item.kind))
+      && isMockBlockingScheduleItem(item)
       && mockScheduleInstant(item.start_time, this.currentProvider.timezone) < blockerEnd
       && mockScheduleInstant(item.end_time, this.currentProvider.timezone) > blockerStart
     ));
@@ -780,7 +805,7 @@ export class MockInstructorCommandApi implements InstructorCommandApi {
     const start = mockScheduleInstant(startTime, this.currentProvider.timezone);
     const end = mockScheduleInstant(endTime, this.currentProvider.timezone);
     return this.currentSnapshot.schedule.some((item) => (
-      (item.kind === "lesson" || isBlockerKind(item.kind))
+      isMockBlockingScheduleItem(item)
       && mockScheduleInstant(item.start_time, this.currentProvider.timezone) < end
       && mockScheduleInstant(item.end_time, this.currentProvider.timezone) > start
     ));
@@ -967,6 +992,14 @@ export class HttpInstructorCommandApi implements InstructorCommandApi {
       is_instructor_facility: payload.is_instructor_facility ?? false,
       ...(payload.idempotency_key ? { idempotency_key: payload.idempotency_key } : {}),
     }, payload.instructor_id);
+  }
+
+  async cancelAppointment(appointmentId: Id, expectedRevision: number, expectedInstructorId: Id): Promise<void> {
+    const response = await fetch(
+      `${this.baseUrl}/coach/appointments/${encodeURIComponent(appointmentId)}/cancel`,
+      withExpectedInstructor(unsafeJsonInit("POST", { expected_revision: expectedRevision }), expectedInstructorId),
+    );
+    if (response.status !== 204) throw await toApiError(response);
   }
 
   confirmRequest(requestId: Id, slotId?: Id, expectedRequestedSlotId?: Id): Promise<CoachLessonRequestConfirmResponse> {
@@ -1168,6 +1201,10 @@ function isBlockerKind(value: string): value is ProviderBlocker["kind"] {
 
 function isBlockerScheduleItem(item: ScheduleItem): item is BlockerScheduleItem {
   return isBlockerKind(item.kind);
+}
+
+function isMockBlockingScheduleItem(item: ScheduleItem): boolean {
+  return isBlockerScheduleItem(item) || (item.kind === "lesson" && item.status !== "canceled");
 }
 
 function canonicalMockSnapshot(

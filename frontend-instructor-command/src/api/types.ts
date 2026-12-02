@@ -479,6 +479,7 @@ export type InstructorCommandApi = {
   revokeClientInvite(inviteId: Id, expectedInstructorId: Id): Promise<ClientInvite>;
   searchAvailability(request: AvailabilityRangeRequest, expectedInstructorId: Id): Promise<AvailabilityRangeResult>;
   bookLesson(payload: BookLessonPayload): Promise<BookLessonResponse>;
+  cancelAppointment(appointmentId: Id, expectedRevision: number, expectedInstructorId: Id): Promise<void>;
   confirmRequest(requestId: Id, slotId?: Id, expectedRequestedSlotId?: Id): Promise<CoachLessonRequestConfirmResponse>;
   getEmailDeliveries(): Promise<CoachEmailDelivery[]>;
   resendEmailDelivery(delivery_id: Id): Promise<CoachEmailDelivery>;

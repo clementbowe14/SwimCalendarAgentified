@@ -364,6 +364,30 @@
   min-width: 0;
 }
 
+.agenda-edit-button[data-edit-appointment] {
+  flex: 0 0 44px;
+  min-width: 44px;
+}
+
+.appointment-editor-sheet {
+  width: min(100%, 500px);
+}
+
+.appointment-editor-details {
+  display: grid;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+
+.appointment-editor-details strong {
+  color: var(--ink);
+}
+
+.appointment-editor-sheet button:disabled {
+  cursor: wait;
+  opacity: 0.65;
+}
+
 .route-label {
   display: block;
   margin-bottom: 2px;

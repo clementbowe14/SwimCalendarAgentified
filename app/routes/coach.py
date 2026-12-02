@@ -16,6 +16,7 @@ from app.calendar_connection_access import (
     require_expected_instructor,
 )
 from app.coach_agenda import get_coach_agenda
+from app.coach_appointments import cancel_coach_appointment
 from app.coach_invites import create_coach_invite, list_coach_invites, revoke_coach_invite
 from app.notifications import (
     correct_coach_email_delivery_contact,
@@ -29,6 +30,7 @@ from app.api_schemas import (
     AvailabilitySearchResponse,
     BookLessonResponse,
     ClientInviteCalendarLinks,
+    CoachAppointmentCancellation,
     CoachAvailabilityRangeRequest,
     CoachAvailabilityRangeResponse,
     CoachBlockerMutation,
@@ -538,6 +540,23 @@ def create_booking(
         )
     finally:
         del request, http_request, coach
+
+
+@router.post(
+    "/appointments/{appointment_id}/cancel",
+    status_code=204,
+    responses={
+        404: {"model": ErrorResponse, "description": "The appointment could not be found."},
+        409: {"model": ErrorResponse, "description": "The appointment changed or cannot be cancelled."},
+    },
+)
+def cancel_appointment(
+    appointment_id: str,
+    request: CoachAppointmentCancellation,
+    coach: CoachContext = Depends(get_expected_instructor_coach),
+) -> Response:
+    cancel_coach_appointment(coach.instructor_id, appointment_id, request.expected_revision)
+    return Response(status_code=204)
 
 
 @router.get(

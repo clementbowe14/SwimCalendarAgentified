@@ -7,6 +7,7 @@ import type {
   CommandCenterSnapshot,
   FinderClient,
   LessonRequest,
+  LessonScheduleItem,
   LocationInfo,
   ScheduleItem,
   TimeSlotDTO,
@@ -87,6 +88,16 @@ export function buildAvailabilityRangeRequest(client: FinderClient, range: Avail
 
 export function isScheduleBlocker(item: ScheduleItem): item is BlockerScheduleItem {
   return item.kind === "break" || item.kind === "personal" || item.kind === "unavailable";
+}
+
+export type EditableAppointment = LessonScheduleItem & { revision: number };
+
+export function isEditableAppointment(item: ScheduleItem): item is EditableAppointment {
+  return item.kind === "lesson"
+    && item.status === "scheduled"
+    && typeof item.revision === "number"
+    && Number.isSafeInteger(item.revision)
+    && item.revision > 0;
 }
 
 export function slotSafetyFacts(slot: TimeSlotDTO): string {

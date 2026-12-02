@@ -181,6 +181,33 @@ class SchedulingPolicyStale(ApiException):
         )
 
 
+class AppointmentStale(ApiException):
+    def __init__(self):
+        super().__init__(
+            "APPOINTMENT_STALE",
+            "This appointment changed. Refresh Schedule before cancelling it.",
+            status_code=409,
+        )
+
+
+class AppointmentNotCancellable(ApiException):
+    def __init__(self):
+        super().__init__(
+            "APPOINTMENT_NOT_CANCELLABLE",
+            "Only scheduled appointments can be cancelled.",
+            status_code=409,
+        )
+
+
+class AppointmentCancelled(ApiException):
+    def __init__(self):
+        super().__init__(
+            "APPOINTMENT_CANCELLED",
+            "This appointment has been cancelled.",
+            status_code=409,
+        )
+
+
 class BlockerStale(ApiException):
     def __init__(self):
         super().__init__(

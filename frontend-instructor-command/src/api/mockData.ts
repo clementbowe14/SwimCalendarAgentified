@@ -181,6 +181,7 @@ export const schedule: ScheduleItem[] = [
     end_time: "2026-08-27T08:45:00",
     location: lakesidePool,
     status: "scheduled",
+    revision: 1,
     note: "Kick endurance",
   },
   {
@@ -202,6 +203,7 @@ export const schedule: ScheduleItem[] = [
     end_time: "2026-08-27T09:45:00",
     location: maplewoodPool,
     status: "scheduled",
+    revision: 1,
     note: "Back float confidence",
   },
   {
@@ -233,6 +235,7 @@ export const schedule: ScheduleItem[] = [
     end_time: "2026-08-27T11:00:00",
     location: instructorFacility,
     status: "scheduled",
+    revision: 1,
     note: "Treading water confidence",
   },
   {

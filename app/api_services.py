@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 from app import db, timezones, tools
 from app.api_errors import (
     AlternativeSlotContextMismatch,
+    AppointmentCancelled,
     ApiException,
     AvailabilitySearchBudgetExceeded,
     BlockerStale,
@@ -912,6 +913,11 @@ def coach_schedule_item(
         )
     if location is None or appointment["client_id"] is None:
         raise RuntimeError("Active lessons require a client and complete location.")
+    can_cancel = (
+        appointment["event_type"] == "lesson"
+        and appointment["status"] == "scheduled"
+        and not appointment["is_break"]
+    )
     return CoachLessonScheduleItemResponse(
         id=appointment["id"],
         kind="lesson",
@@ -921,6 +927,7 @@ def coach_schedule_item(
         end_time=appointment["end_time"],
         location=location,
         status=_lesson_status(appointment["status"]),
+        revision=appointment["revision"] if can_cancel else None,
     )
 
 
@@ -1842,6 +1849,8 @@ def _load_request_for_confirmation(
     lesson_request = (query.with_for_update(of=LessonRequestDB) if lock else query).first()
     if lesson_request is None:
         raise LessonRequestNotFound()
+    if lesson_request.status == "cancelled":
+        raise AppointmentCancelled()
     if _is_request_expired(lesson_request):
         raise LessonRequestExpired()
     return lesson_request

@@ -9,11 +9,14 @@ import {
 import type {
   CalendarLinks,
   ClientInvite,
+  CoachAgenda,
   CoachLessonRequestConfirmResponse,
+  CommandCenterSnapshot,
   ProviderBlocker,
   ProviderConfiguration,
   SchedulingPolicy,
 } from "../src/api/types";
+import { formatTime } from "../src/lib/format";
 
 const liveApiBase = readLiveApiBase();
 const publicApiBase = `${liveApiBase}/public`;
@@ -525,6 +528,80 @@ test.describe("instructor command real-backend integration", () => {
     const download = await downloadPromise;
     expect(download.suggestedFilename()).toBe("appointment.ics");
     await expect(dialog.getByRole("status")).toContainText(/downloaded/i);
+  });
+
+  test("cancels a confirmed appointment in Schedule and shows its cancelled client status", async ({
+    browser, page, request,
+  }) => {
+    await page.setViewportSize({ width: 393, height: 851 });
+    await signIn(page);
+    const coach = page.context().request;
+    const clientName = `Live cancellation ${Date.now().toString(36)}`;
+    const intake = await browser.newPage({ viewport: { width: 393, height: 851 } });
+    let token: string;
+    try {
+      token = await requestAppointmentFromInvite(intake, coach, clientName);
+    } finally {
+      await intake.close();
+    }
+    const submitted = await getPublicLessonRequest(request, token);
+    const booking = await postCoachJson<CoachLessonRequestConfirmResponse>(
+      coach,
+      `${liveApiBase}/coach/lesson-requests/${encodeURIComponent(token)}/confirm`,
+      { expected_requested_slot_id: submitted.slot.id },
+      "confirm the synthetic client's appointment",
+    );
+    expect(booking.appointment_id).toBeTruthy();
+    expect(booking.appointment_ids).toEqual([booking.appointment_id]);
+    const appointmentId = booking.appointment_id!;
+    const date = submitted.slot.start_iso.slice(0, 10);
+    const agendaPath = "/api/coach/agenda";
+    const snapshotPath = "/api/coach/command-center/snapshot";
+    const cancelPath = `/api/coach/appointments/${encodeURIComponent(appointmentId)}/cancel`;
+    const agendaRead = page.waitForResponse((response) => new URL(response.url()).pathname === agendaPath);
+    await page.goto(`/?date=${date}`);
+    const agenda = await jsonResponse<CoachAgenda>(await agendaRead, "agenda before cancellation");
+    const appointment = agenda.items.find((item) => item.id === appointmentId);
+    expect(appointment).toMatchObject({ kind: "lesson", status: "scheduled", revision: expect.any(Number) });
+
+    const row = page.locator(`[data-agenda-row="${appointmentId}"]`);
+    await row.getByRole("button", { name: `Edit ${clientName}` }).click();
+    await page.getByRole("dialog", { name: "Edit appointment" })
+      .getByRole("button", { name: "Cancel appointment" }).click();
+    const dialog = page.getByRole("dialog", { name: "Cancel appointment?" });
+    await expect(dialog).toContainText(clientName);
+    await expect(dialog).toContainText(formatTime(submitted.slot.start_iso, agenda.timezone));
+    await expect(dialog).toContainText(formatTime(submitted.slot.end_iso, agenda.timezone));
+
+    const cancellation = page.waitForResponse((response) => (
+      new URL(response.url()).pathname === cancelPath && response.request().method() === "POST"
+    ));
+    const updatedAgenda = page.waitForResponse((response) => new URL(response.url()).pathname === agendaPath);
+    const updatedSnapshot = page.waitForResponse((response) => new URL(response.url()).pathname === snapshotPath);
+    await dialog.getByRole("button", { name: "Cancel appointment" }).click();
+    const cancelled = await cancellation;
+    expect(cancelled.status()).toBe(204);
+    expect(cancelled.request().postDataJSON()).toEqual({ expected_revision: appointment!.revision });
+    expect(await cancelled.request().headerValue("x-expected-instructor-id")).toBe("inst_001");
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByText("Appointment cancelled.", { exact: true })).toBeVisible();
+    const [refreshedAgenda, refreshedSnapshot] = await Promise.all([
+      jsonResponse<CoachAgenda>(await updatedAgenda, "agenda after cancellation"),
+      jsonResponse<CommandCenterSnapshot>(await updatedSnapshot, "snapshot after cancellation"),
+    ]);
+    expect(refreshedAgenda.items.some((item) => item.id === appointmentId)).toBeFalsy();
+    expect(refreshedSnapshot.schedule.some((item) => item.id === appointmentId)).toBeFalsy();
+    await expect(row).toHaveCount(0);
+
+    const clientStatus = await browser.newPage();
+    try {
+      await clientStatus.goto(`http://127.0.0.1:3001/#request_token=${encodeURIComponent(token)}`);
+      await expect(clientStatus.getByRole("heading", { name: "Appointment cancelled", exact: true })).toBeVisible();
+      await expect(clientStatus.getByRole("button", { name: /add to calendar|download \.ics/i })).toHaveCount(0);
+      await expect(clientStatus.getByRole("link", { name: /Google Calendar|Apple Calendar|Outlook Calendar/i })).toHaveCount(0);
+    } finally {
+      await clientStatus.close();
+    }
   });
 
   test("creates and copies both kinds of invite, then revokes only the selected link", async ({ browser, page }) => {
