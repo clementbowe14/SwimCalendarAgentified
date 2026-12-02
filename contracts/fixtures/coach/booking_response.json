@@ -1,4 +1,5 @@
 {
+  "appointment_cancelled": false,
   "appointment_id": "app_contract_confirmed",
   "calendar_links": {
     "apple": "/api/coach/appointments/app_contract_confirmed/calendar.ics",

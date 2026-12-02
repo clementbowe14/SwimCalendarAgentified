@@ -205,7 +205,7 @@ test.describe("MVP coach auth flow", () => {
     expect(api.protectedCalls().find((call) => call.path.endsWith("/coach/bookings"))?.body).toEqual({
       client_id: "client_sofia", client_name: "Sofia Martinez", client_address: "820 Lakeview Dr, Austin, TX",
       start_time: "2026-08-29T16:00:00-05:00", duration_mins: 60, is_instructor_facility: false,
-      idempotency_key: "command:client_sofia:2026-08-29T16:00:00-05:00",
+      idempotency_key: expect.stringMatching(/^command:[0-9a-f-]+$/i),
     });
   });
 

@@ -270,6 +270,12 @@ class AppointmentResponse(BaseModel):
     revision: int = Field(default=1, ge=1)
 
 
+class CoachAppointmentCancellation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision: int = Field(ge=1, strict=True)
+
+
 CoachBlockerKind = Literal["break", "personal", "unavailable"]
 
 
@@ -1015,6 +1021,7 @@ class BookLessonResponse(BaseModel):
     appointment_id: str
     message: str
     calendar_links: Optional[ClientInviteCalendarLinks] = None
+    appointment_cancelled: bool = False
 
 
 class CoachLessonRequestActionResponse(BaseModel):

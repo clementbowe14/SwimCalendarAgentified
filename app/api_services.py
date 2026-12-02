@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 from app import db, timezones, tools
 from app.api_errors import (
     AlternativeSlotContextMismatch,
+    AppointmentCancelled,
     ApiException,
     AvailabilitySearchBudgetExceeded,
     BlockerStale,
@@ -912,6 +913,11 @@ def coach_schedule_item(
         )
     if location is None or appointment["client_id"] is None:
         raise RuntimeError("Active lessons require a client and complete location.")
+    can_cancel = (
+        appointment["event_type"] == "lesson"
+        and appointment["status"] == "scheduled"
+        and not appointment["is_break"]
+    )
     return CoachLessonScheduleItemResponse(
         id=appointment["id"],
         kind="lesson",
@@ -921,6 +927,7 @@ def coach_schedule_item(
         end_time=appointment["end_time"],
         location=location,
         status=_lesson_status(appointment["status"]),
+        revision=appointment["revision"] if can_cancel else None,
     )
 
 
@@ -1286,10 +1293,7 @@ def book_coach_lesson(
         del build_calendar_source
     if result is None:
         _raise_calendar_availability_unavailable()
-    return BookLessonResponse(
-        **result,
-        calendar_links=_optional_coach_calendar_links(instructor_id, [result["appointment_id"]]),
-    )
+    return _coach_booking_response(instructor_id, result["appointment_id"], result["message"])
 
 
 def _validate_coach_booking_replay(
@@ -1329,18 +1333,29 @@ def _coach_booking_replay_response(
         if request.client_id is not None
         else request.client_name
     )
-    return BookLessonResponse(
-        success=True,
-        appointment_id=existing["id"],
-        message=(
+    return _coach_booking_response(
+        existing["instructor_id"],
+        existing["id"],
+        (
             f"Successfully booked swim lesson for {client_name} on "
             f"{readable_start.strftime('%b %d, %Y at %I:%M %p')}"
             f"{timezone_suffix}!"
         ),
-        calendar_links=_optional_coach_calendar_links(
-            existing["instructor_id"],
-            [existing["id"]],
-        ),
+    )
+
+
+def _coach_booking_response(instructor_id: str, appointment_id: str, message: str) -> BookLessonResponse:
+    links = _optional_coach_calendar_links(instructor_id, [appointment_id])
+    with db.SessionLocal() as session:
+        cancelled = session.query(AppointmentDB.id).filter_by(
+            id=appointment_id, instructor_id=instructor_id, status="cancelled",
+        ).first() is not None
+    return BookLessonResponse(
+        success=True,
+        appointment_id=appointment_id,
+        message="This appointment has been cancelled." if cancelled else message,
+        calendar_links=None if cancelled else links,
+        appointment_cancelled=cancelled,
     )
 
 
@@ -1842,6 +1857,8 @@ def _load_request_for_confirmation(
     lesson_request = (query.with_for_update(of=LessonRequestDB) if lock else query).first()
     if lesson_request is None:
         raise LessonRequestNotFound()
+    if lesson_request.status == "cancelled":
+        raise AppointmentCancelled()
     if _is_request_expired(lesson_request):
         raise LessonRequestExpired()
     return lesson_request

@@ -21,9 +21,11 @@ import type {
   InstructorAuthSession,
   ProviderConfiguration,
   ProviderConfigurationUpdate,
+  ScheduleItem,
   SchedulingPolicy,
 } from "./api/types.js";
 import { resolveInstructorDataMode } from "./config/dataMode.js";
+import { renderAppointmentEditor, type AppointmentEditorModel } from "./components/AppointmentEditor.js";
 import { renderAvailabilityFinder, renderAvailabilityResults } from "./components/AvailabilityFinder.js";
 import {
   renderBlockerEditor,
@@ -60,7 +62,7 @@ import {
 } from "./components/ProviderSettings.js";
 import { renderSettingsRules } from "./components/SettingsRules.js";
 import { agendaTimeZone, renderTodaySchedule, scheduleItems, type AgendaLoadState } from "./components/TodaySchedule.js";
-import { buildAvailabilityRangeRequest, isScheduleBlocker } from "./domain/screenModels.js";
+import { buildAvailabilityRangeRequest, isEditableAppointment, isScheduleBlocker, type EditableAppointment } from "./domain/screenModels.js";
 import { clientInviteShareUrl, clientInviteStatus } from "./domain/clientInvites.js";
 import { mergeEmailDeliveries } from "./domain/emailDelivery.js";
 import {
@@ -113,6 +115,7 @@ type FinderSearchContext = {
   clientId: string;
   clientName: string;
   request: AvailabilityRangeRequest;
+  bookingAttempts: Map<number, { key: string; address: string; atFacility: boolean }>;
 };
 
 type AppState = {
@@ -147,6 +150,7 @@ type AppState = {
   availabilityContext: FinderSearchContext | null;
   availability: AvailabilityUiState;
   calendarHandoff: CalendarHandoffModalModel | null;
+  appointmentEditor: AppointmentEditorModel | null;
   blockerEditor: BlockerEditorModel | null;
   blockerReturnFocus: { kind: "add" | "edit"; id?: string } | null;
   blockerFocusPending: { kind: "add" | "edit"; id?: string } | null;
@@ -209,6 +213,7 @@ const state: AppState = {
   availabilityContext: null,
   availability: { status: "idle", message: "" },
   calendarHandoff: null,
+  appointmentEditor: null,
   blockerEditor: null,
   blockerReturnFocus: null,
   blockerFocusPending: null,
@@ -244,7 +249,9 @@ const availabilityRequestGate = new MonotonicRequestGate();
 const policyRequestGate = new MonotonicRequestGate();
 const agendaRequestGate = new MonotonicRequestGate();
 const scheduleSnapshotRequestGate = new MonotonicRequestGate();
-const blockerEditRequestGate = new MonotonicRequestGate();
+const scheduleEditorRequestGate = new MonotonicRequestGate();
+const cancelledAppointmentIds = new Set<string>();
+const rejectedAppointmentRevisions = new Map<string, number>();
 
 window.addEventListener("pageshow", (event) => {
   if (
@@ -371,13 +378,14 @@ function render(): void {
   const body = renderActiveScreen(state.snapshot, now);
   const focused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const alternativesScroll = app.querySelector<HTMLElement>("[data-alternatives-results]")?.scrollTop ?? 0;
-  const modal = state.calendarHandoff
+  const modal = state.calendarHandoff && !state.appointmentEditor && !state.blockerEditor
     ? renderCalendarHandoffModal(state.calendarHandoff, instructorApiBaseUrl, window.location.href)
     : "";
+  const appointmentModal = state.appointmentEditor ? renderAppointmentEditor(state.appointmentEditor) : "";
   const blockerModal = state.blockerEditor ? renderBlockerEditor(state.blockerEditor) : "";
-  if (state.calendarHandoff || state.blockerEditor) state.requestAlternatives = null;
+  if (modal || appointmentModal || blockerModal) state.requestAlternatives = null;
   const alternativesModal = state.requestAlternatives ? renderRequestAlternatives(state.requestAlternatives) : "";
-  const hasModal = Boolean(modal || blockerModal || alternativesModal);
+  const hasModal = Boolean(modal || appointmentModal || blockerModal || alternativesModal);
   document.body.classList.toggle("calendar-modal-open", hasModal);
   app.innerHTML = `
     <div data-command-surface ${hasModal ? "inert" : ""}>
@@ -385,11 +393,13 @@ function render(): void {
       ${renderToast()}
     </div>
     ${modal}
+    ${appointmentModal}
     ${blockerModal}
     ${alternativesModal}
   `;
   wireEvents();
   wireCalendarHandoffEvents();
+  wireAppointmentEditorEvents(focused?.dataset.appointmentFocus);
   wireBlockerEditorEvents();
   wireRequestAlternativesEvents(focused?.dataset.alternativeFocus, alternativesScroll);
   restoreDeliveryFocus();
@@ -412,9 +422,10 @@ function render(): void {
     if (focused.hasAttribute("data-requests-notice")) app.querySelector<HTMLElement>("[data-requests-notice]")?.focus({ preventScroll: true });
   }
   if (state.activeScreen === "today" && focused && !hasModal) {
-    const { scheduleDate, scheduleStep, editBlocker } = focused.dataset;
+    const { scheduleDate, scheduleStep, editAppointment, editBlocker } = focused.dataset;
     if (scheduleDate) focusScheduleControl(`[data-schedule-date="${scheduleDate}"]`);
     if (scheduleStep) focusScheduleControl(`[data-schedule-step="${scheduleStep}"]`);
+    if (editAppointment) focusScheduleControl(`[data-edit-appointment="${CSS.escape(editAppointment)}"]`);
     if (editBlocker) focusScheduleControl(`[data-edit-blocker="${CSS.escape(editBlocker)}"]`);
     if (focused.hasAttribute("data-add-blocker")) {
       const emptyAction = focused.closest(".empty-schedule-state")
@@ -575,7 +586,7 @@ function wireEvents(): void {
     button.addEventListener("click", () => {
       const nextScreen = button.dataset.screen as ScreenId;
       const enteringClients = nextScreen === "client" && state.activeScreen !== "client";
-      if (nextScreen !== state.activeScreen) blockerEditRequestGate.invalidate();
+      if (nextScreen !== state.activeScreen) scheduleEditorRequestGate.invalidate();
       if (nextScreen !== "requests") state.requestAlternatives = null;
       if (nextScreen === "settings") openSettings();
       else setActiveScreen(nextScreen);
@@ -604,12 +615,7 @@ function wireEvents(): void {
     });
   });
 
-  app.querySelector<HTMLButtonElement>("[data-retry-agenda]")?.addEventListener("click", () => {
-    void refreshAgenda(authGeneration);
-    void refreshAgendaSnapshot(authGeneration, activeScheduleDate());
-    render();
-    focusScheduleControl('[data-schedule-date][aria-current="date"]');
-  });
+  app.querySelector<HTMLButtonElement>("[data-retry-agenda]")?.addEventListener("click", retrySchedule);
   app.querySelectorAll<HTMLButtonElement>("[data-add-blocker]").forEach((button) => {
     button.addEventListener("click", openCreateBlockerEditor);
   });
@@ -617,6 +623,12 @@ function wireEvents(): void {
   app.querySelectorAll<HTMLButtonElement>("[data-edit-blocker]").forEach((button) => {
     button.addEventListener("click", () => {
       openEditBlockerEditor(button.dataset.editBlocker ?? "");
+    });
+  });
+
+  app.querySelectorAll<HTMLButtonElement>("[data-edit-appointment]").forEach((button) => {
+    button.addEventListener("click", () => {
+      void openAppointmentEditor(button.dataset.editAppointment ?? "");
     });
   });
 
@@ -1004,13 +1016,26 @@ function focusScheduleControl(selector: string): void {
   app.querySelector<HTMLButtonElement>(selector)?.focus({ preventScroll: true });
 }
 
+function focusSelectedScheduleDate(): void {
+  focusScheduleControl('[data-schedule-date][aria-current="date"]');
+}
+
+function retrySchedule(): void {
+  scheduleEditorRequestGate.invalidate();
+  state.error = "";
+  void refreshAgenda(authGeneration);
+  void refreshAgendaSnapshot(authGeneration, activeScheduleDate());
+  render();
+  focusSelectedScheduleDate();
+}
+
 function renderScheduleUpdate(): void {
-  if (state.activeScreen === "today" && !state.blockerEditor && !state.calendarHandoff) render();
+  if (state.activeScreen === "today" && !state.appointmentEditor && !state.blockerEditor && !state.calendarHandoff) render();
 }
 
 async function changeScheduleDate(date: string | null): Promise<void> {
   if (date !== null && date === activeScheduleDate()) return;
-  blockerEditRequestGate.invalidate();
+  scheduleEditorRequestGate.invalidate();
   const generation = authGeneration;
   state.scheduleDate = date ?? (instructorCommandApi.authMode === "mock" ? providerLocalToday() : null);
   if (date === null) state.agendaToday = null;
@@ -1061,7 +1086,7 @@ async function refreshScheduleSnapshot(
 
 async function refreshAgenda(
   generation: number, persistedMessage?: string, retryMidnight = true,
-): Promise<void> {
+): Promise<boolean | undefined> {
   if (
     instructorCommandApi.authMode !== "live"
     || !isCurrentSignedInGeneration(generation)
@@ -1104,18 +1129,18 @@ async function refreshAgenda(
         && dateKeyInTimeZone(requestedAt, responseTimeZone) !== localDate);
     if (date === null && retryMidnight && rolledOver) {
       state.agendaToday = null;
-      void refreshAgenda(generation, persistedMessage, false);
-      return;
+      return refreshAgenda(generation, persistedMessage, false);
     }
     if (
       agenda.date !== (date ?? agenda.today)
       || parseCommandDate(agenda.today) !== agenda.today
       || typeof agenda.timezone !== "string" || !agenda.timezone
       || !Array.isArray(agenda.items)
+      || agenda.items.some((item) => item.kind === "lesson" && cancelledAppointmentIds.has(item.id))
     ) {
       state.agenda = { status: "error", timezone: previousTimeZone };
     } else {
-      state.agenda = { status: "loaded", response: agenda };
+      state.agenda = { status: "loaded", response: { ...agenda, items: currentScheduleItems(agenda.items) } };
       state.agendaToday = { date: agenda.today, observedLocalDate: localDate };
       const snapshotTimeZoneChanged = agenda.timezone !== state.snapshot?.instructor.timezone;
       if (snapshotTimeZoneChanged || (date === null && agenda.date !== state.snapshot?.date)) {
@@ -1138,6 +1163,7 @@ async function refreshAgenda(
     state.agenda = { status: "error", timezone: previousTimeZone };
   }
   renderScheduleUpdate();
+  return state.agenda.status === "loaded" && state.agenda.response.status !== "schedule_changed";
 }
 
 async function refreshAgendaSnapshot(generation: number, date: string, persistedMessage?: string): Promise<void> {
@@ -1151,9 +1177,199 @@ async function refreshAgendaSnapshot(generation: number, date: string, persisted
   }
 }
 
+async function openAppointmentEditor(appointmentId: string): Promise<void> {
+  const generation = authGeneration;
+  const snapshot = state.snapshot;
+  if (!snapshot || !isCurrentSignedInGeneration(generation) || state.activeScreen !== "today"
+    || state.appointmentEditor || state.blockerEditor || state.calendarHandoff) return;
+  const instructorId = state.authSession?.coach.instructor_id ?? state.provider?.id;
+  if (!instructorId || !snapshotBelongsToSession(snapshot)) return;
+
+  const date = activeScheduleDate();
+  const agenda = instructorCommandApi.authMode === "live" ? state.agenda : undefined;
+  const selected = scheduleItems(snapshot, date, agenda).find((item): item is EditableAppointment => (
+    item.id === appointmentId && isEditableAppointment(item)
+  ));
+  if (!selected || cancelledAppointmentIds.has(appointmentId)) return;
+
+  const token = scheduleEditorRequestGate.next();
+  const providerTimeZone = supportedScheduleTimeZone(agendaTimeZone(agenda) ?? snapshot.instructor.timezone);
+  const timeZone = providerTimeZone ?? (agenda ? "UTC" : scheduleTimeZone());
+  const matchingSnapshotAppointment = () => state.snapshot?.date === date
+    ? state.snapshot.schedule.find((item): item is EditableAppointment => (
+      item.id === appointmentId && isEditableAppointment(item) && item.revision === selected.revision
+    ))
+    : undefined;
+  let appointment = matchingSnapshotAppointment();
+
+  // The agenda can clip an appointment at either edge of the selected day.
+  if (!appointment && agenda?.status === "loaded") {
+    try {
+      if (await refreshScheduleSnapshot(generation, date)) appointment = matchingSnapshotAppointment();
+    } catch (error) {
+      if (handleAuthFailure(error, undefined, generation) || handleChangedProvider(error, generation)) return;
+    }
+    if (!isCurrentSignedInGeneration(generation) || !scheduleEditorRequestGate.isCurrent(token)
+      || state.activeScreen !== "today" || activeScheduleDate() !== date) return;
+    if (!appointment) {
+      state.error = "The appointment’s full time couldn’t be loaded. Refresh Schedule before editing it.";
+      render();
+      return;
+    }
+  }
+
+  state.error = "";
+  state.appointmentEditor = { appointment: appointment ?? selected, instructorId, timeZone, view: { status: "options" } };
+  render();
+}
+
+function wireAppointmentEditorEvents(previousFocus?: string): void {
+  const dialog = app.querySelector<HTMLElement>("[data-appointment-dialog]");
+  const editor = state.appointmentEditor;
+  if (!dialog || !editor) return;
+
+  dialog.querySelector("[data-appointment-dismiss]")?.addEventListener("click", closeAppointmentEditor);
+  dialog.querySelector("[data-appointment-option]")?.addEventListener("click", () => {
+    if (editor.view.status !== "options") return;
+    editor.view = { status: "confirm" };
+    render();
+  });
+  dialog.querySelector("[data-appointment-confirm]")?.addEventListener("click", () => {
+    void cancelAppointment();
+  });
+  dialog.querySelector("[data-appointment-refresh]")?.addEventListener("click", () => {
+    state.appointmentEditor = null;
+    retrySchedule();
+  });
+  app.querySelector("[data-appointment-backdrop]")?.addEventListener("click", (event) => {
+    if (event.target === event.currentTarget) closeAppointmentEditor();
+  });
+  dialog.addEventListener("keydown", (event) => trapDialogFocus(event, dialog, closeAppointmentEditor));
+
+  const previous = previousFocus
+    ? dialog.querySelector<HTMLElement>(`[data-appointment-focus="${CSS.escape(previousFocus)}"]:not(:disabled)`)
+    : null;
+  const dismiss = editor.view.status === "options" || editor.view.status === "confirm"
+    ? dialog.querySelector<HTMLButtonElement>("[data-appointment-dismiss]")
+    : null;
+  (previous ?? dismiss ?? dialog).focus({ preventScroll: true });
+}
+
+function closeAppointmentEditor(): void {
+  const editor = state.appointmentEditor;
+  if (!editor || editor.view.status === "pending") return;
+  state.appointmentEditor = null;
+  render();
+  if (state.calendarHandoff) return;
+  const pencil = app.querySelector<HTMLButtonElement>(`[data-edit-appointment="${CSS.escape(editor.appointment.id)}"]`);
+  if (pencil) pencil.focus({ preventScroll: true });
+  else focusSelectedScheduleDate();
+}
+
+async function cancelAppointment(): Promise<void> {
+  const generation = authGeneration;
+  const editor = state.appointmentEditor;
+  if (!editor || !isCurrentSignedInGeneration(generation)) return;
+  if (editor.view.status !== "confirm" && !(editor.view.status === "error" && !editor.view.refresh)) return;
+
+  editor.view = { status: "pending" };
+  render();
+  const { appointment, instructorId } = editor;
+  const current = () => isCurrentSignedInGeneration(generation) && state.appointmentEditor === editor;
+  try {
+    await instructorCommandApi.cancelAppointment(appointment.id, appointment.revision, instructorId);
+  } catch (error) {
+    if (!current() || handleAuthFailure(error, undefined, generation) || handleChangedProvider(error, generation)) return;
+    const failure = appointmentCancellationError(error);
+    if (failure.refresh) {
+      rejectedAppointmentRevisions.set(appointment.id, appointment.revision);
+      updateCurrentScheduleItems();
+    }
+    editor.view = failure;
+    render();
+    return;
+  }
+  if (!current()) return;
+
+  recordAppointmentCancellation(appointment.id);
+  const context = state.availabilityContext;
+  if (context?.instructorId === instructorId && context.clientId === appointment.client_id) {
+    context.bookingAttempts.delete(Date.parse(appointment.start_time));
+  }
+  clearAvailability("stale");
+  state.appointmentEditor = null;
+  state.toast = "Appointment cancelled.";
+  await refreshAfterAppointmentCancellation(generation);
+}
+
+function appointmentCancellationError(error: unknown): Extract<AppointmentEditorModel["view"], { status: "error" }> {
+  if (error instanceof InstructorCommandApiError) {
+    if (error.code === "APPOINTMENT_STALE") {
+      return { status: "error", refresh: true, message: "This appointment changed. Refresh Schedule to see its latest details." };
+    }
+    if (error.code === "APPOINTMENT_NOT_CANCELLABLE") {
+      return { status: "error", refresh: true, message: "This appointment can no longer be cancelled. Refresh Schedule to see its current status." };
+    }
+    if (error.status === 404) {
+      return { status: "error", refresh: true, message: "This appointment is no longer available. Refresh Schedule to see the latest appointments." };
+    }
+  }
+  return { status: "error", refresh: false, message: "We couldn’t confirm the cancellation. Try again." };
+}
+
+function currentScheduleItems(items: ScheduleItem[]): ScheduleItem[] {
+  return items
+    .filter((item) => item.kind !== "lesson" || !cancelledAppointmentIds.has(item.id))
+    .map((item) => {
+      const rejectedRevision = rejectedAppointmentRevisions.get(item.id);
+      if (isEditableAppointment(item) && rejectedRevision !== undefined && item.revision <= rejectedRevision) {
+        return { ...item, revision: null };
+      }
+      return item;
+    });
+}
+
+function updateCurrentScheduleItems(): void {
+  if (state.snapshot) {
+    state.snapshot = { ...state.snapshot, schedule: currentScheduleItems(state.snapshot.schedule) };
+  }
+  if (state.agenda.status === "loaded") {
+    const agenda = state.agenda.response;
+    state.agenda = { status: "loaded", response: { ...agenda, items: currentScheduleItems(agenda.items) } };
+  }
+}
+
+function recordAppointmentCancellation(appointmentId: string): void {
+  cancelledAppointmentIds.add(appointmentId);
+  if (state.calendarHandoff?.appointmentId === appointmentId) state.calendarHandoff = null;
+  updateCurrentScheduleItems();
+}
+
+async function refreshAfterAppointmentCancellation(generation: number): Promise<void> {
+  const selection = state.scheduleDate;
+  const persistedMessage = "The appointment was cancelled. Sign in again to see the updated schedule.";
+  const agenda = refreshAgenda(generation, persistedMessage);
+  const snapshotFailure = refreshScheduleSnapshot(generation).then(
+    () => false,
+    (error: unknown) => {
+      if (!handleAuthFailure(error, persistedMessage, generation)) handleChangedProvider(error, generation);
+      return true;
+    },
+  );
+  render();
+  if (!state.calendarHandoff) focusSelectedScheduleDate();
+
+  const [agendaRefreshed, snapshotFailed] = await Promise.all([agenda, snapshotFailure]);
+  if (!isCurrentSignedInGeneration(generation) || state.activeScreen !== "today" || state.scheduleDate !== selection) return;
+  if (agendaRefreshed === false || snapshotFailed) {
+    state.error = "The appointment was cancelled. Reload the page to get the latest schedule details.";
+  }
+  renderScheduleUpdate();
+}
+
 function openCreateBlockerEditor(): void {
-  if (!state.snapshot) return;
-  blockerEditRequestGate.invalidate();
+  if (!state.snapshot || state.appointmentEditor) return;
+  scheduleEditorRequestGate.invalidate();
   const date = activeScheduleDate();
   state.blockerReturnFocus = { kind: "add" };
   const draft: BlockerMutation = {
@@ -1171,7 +1387,7 @@ function openCreateBlockerEditor(): void {
     blockerId: null,
     revision: null,
     crossesMidnight: false,
-    idempotencyKey: newBlockerIdempotencyKey(date),
+    idempotencyKey: newIdempotencyKey(`blocker:${date}`),
     draft: copyBlockerDraft(draft),
     initialDraft: copyBlockerDraft(draft),
     pending: false,
@@ -1184,9 +1400,9 @@ function openCreateBlockerEditor(): void {
 
 async function openEditBlockerEditor(blockerId: string): Promise<void> {
   const snapshot = state.snapshot;
-  if (!snapshot) return;
+  if (!snapshot || state.appointmentEditor) return;
   const generation = authGeneration;
-  const token = blockerEditRequestGate.next();
+  const token = scheduleEditorRequestGate.next();
   const agenda = instructorCommandApi.authMode === "live" ? state.agenda : undefined;
   const date = activeScheduleDate();
   const blocker = scheduleItems(snapshot, date, agenda).find((item) => item.id === blockerId);
@@ -1198,7 +1414,7 @@ async function openEditBlockerEditor(blockerId: string): Promise<void> {
   }
   const current = () => (
     isCurrentSignedInGeneration(generation)
-    && blockerEditRequestGate.isCurrent(token)
+    && scheduleEditorRequestGate.isCurrent(token)
     && state.activeScreen === "today"
     && activeScheduleDate() === date
     && !state.blockerEditor
@@ -1568,9 +1784,9 @@ function isBlockerKind(value: string): value is "break" | "personal" | "unavaila
   return value === "break" || value === "personal" || value === "unavailable";
 }
 
-function newBlockerIdempotencyKey(date: string): string {
+function newIdempotencyKey(prefix: string): string {
   const random = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-  return `blocker:${date}:${random}`;
+  return `${prefix}:${random}`;
 }
 
 function wireSchedulingPolicyEvents(): void {
@@ -2490,6 +2706,7 @@ function applySnapshot(snapshot: CommandCenterSnapshot): boolean {
   state.emailDeliveries = mergedDeliveries;
   state.snapshot = {
     ...snapshot,
+    schedule: currentScheduleItems(snapshot.schedule),
     scheduling_policy: state.schedulingPolicy ?? incomingPolicy,
     instructor: state.provider
       ? {
@@ -2693,6 +2910,7 @@ async function refreshAvailabilityContext(
         clientId: client.id,
         clientName: client.name,
         request: buildAvailabilityRangeRequest(client, range),
+        bookingAttempts: new Map(),
       };
       state.availabilityContext = context;
     }
@@ -2730,17 +2948,33 @@ async function bookSlot(slotId: string, returnFocusKey: string): Promise<void> {
       return;
     }
 
+    const start = Date.parse(slot.start_time);
+    const { address, is_instructor_facility: atFacility } = slot.target_location;
+    const priorAttempt = context.bookingAttempts.get(start);
+    const attempt = priorAttempt?.address === address && priorAttempt.atFacility === atFacility
+      ? priorAttempt
+      : { key: newIdempotencyKey("command"), address, atFacility };
+    context.bookingAttempts.set(start, attempt);
     const booking = await instructorCommandApi.bookLesson({
       instructor_id: context.instructorId,
       client_id: context.clientId,
       client_name: context.clientName,
       start_time_iso: slot.start_time,
       duration_mins: context.request.duration_mins,
-      location_address: slot.target_location.address,
-      is_instructor_facility: slot.target_location.is_instructor_facility,
-      idempotency_key: `command:${context.clientId}:${slot.start_time}`,
+      location_address: address,
+      is_instructor_facility: atFacility,
+      idempotency_key: attempt.key,
     });
+    const ownsAttempt = context.bookingAttempts.get(start) === attempt;
+    if (ownsAttempt) context.bookingAttempts.delete(start);
     if (!isCurrentSignedInGeneration(generation)) return;
+    if (booking.appointment_cancelled) {
+      recordAppointmentCancellation(booking.appointment_id);
+      if (ownsAttempt && state.availabilityContext === context) {
+        clearAvailability("stale", "The previous booking was cancelled. Refresh safe starts to book it again.");
+      }
+      return;
+    }
     await completePersistedAction(
       booking.appointment_id,
       booking.calendar_links ?? null,
@@ -2758,23 +2992,23 @@ async function completePersistedAction(
   returnFocusFallback: "finder" | "requests",
   generation: number,
 ): Promise<void> {
-  if (!isCurrentSignedInGeneration(generation)) return;
-  state.toast = "";
+  const current = () => (
+    isCurrentSignedInGeneration(generation)
+    && (appointmentId === null || !cancelledAppointmentIds.has(appointmentId))
+  );
+  if (!current()) return;
   let links = mutationLinks;
 
   if (!links && appointmentId) {
     try {
       links = await instructorCommandApi.getAppointmentCalendarLinks(appointmentId);
-      if (!isCurrentSignedInGeneration(generation)) return;
     } catch (error) {
-      if (!isCurrentGeneration(generation)) return;
-      if (handleAuthFailure(error, persistedAuthMessage(), generation)) return;
-      state.calendarHandoff = unavailableHandoff(appointmentId, returnFocusKey, returnFocusFallback);
-      await refreshAfterPersistence(generation);
-      return;
+      if (!current() || handleAuthFailure(error, persistedAuthMessage(), generation)) return;
     }
   }
 
+  if (!current()) return;
+  state.toast = "";
   state.calendarHandoff = links
     ? {
         status: "ready",
@@ -2922,7 +3156,9 @@ function clearProtectedState(): void {
   policyRequestGate.invalidate();
   agendaRequestGate.invalidate();
   scheduleSnapshotRequestGate.invalidate();
-  blockerEditRequestGate.invalidate();
+  scheduleEditorRequestGate.invalidate();
+  cancelledAppointmentIds.clear();
+  rejectedAppointmentRevisions.clear();
   state.authSession = null;
   state.clientInvites = emptyClientInvites();
   clientInviteWrite = null;
@@ -2935,6 +3171,7 @@ function clearProtectedState(): void {
   state.finderClients = null;
   state.finderRange = null;
   state.calendarHandoff = null;
+  state.appointmentEditor = null;
   state.blockerEditor = null;
   state.blockerReturnFocus = null;
   state.blockerFocusPending = null;

@@ -181,6 +181,33 @@ class SchedulingPolicyStale(ApiException):
         )
 
 
+class AppointmentStale(ApiException):
+    def __init__(self):
+        super().__init__(
+            "APPOINTMENT_STALE",
+            "This appointment changed. Refresh Schedule before cancelling it.",
+            status_code=409,
+        )
+
+
+class AppointmentNotCancellable(ApiException):
+    def __init__(self):
+        super().__init__(
+            "APPOINTMENT_NOT_CANCELLABLE",
+            "Only scheduled appointments can be cancelled.",
+            status_code=409,
+        )
+
+
+class AppointmentCancelled(ApiException):
+    def __init__(self):
+        super().__init__(
+            "APPOINTMENT_CANCELLED",
+            "This appointment has been cancelled.",
+            status_code=409,
+        )
+
+
 class BlockerStale(ApiException):
     def __init__(self):
         super().__init__(
@@ -411,12 +438,19 @@ def _serializable_validation_error(
 async def unexpected_exception_handler(request: Request, __: Exception) -> JSONResponse:
     route_path = google_calendar_oauth_route_path(
         request.scope["path"], request.scope.get("root_path", "")
-    )
-    private = route_path.startswith("/api/public/") or route_path.rstrip("/") in (
-        GOOGLE_CALENDAR_AUTHORIZE_PATH,
-        GOOGLE_CALENDAR_CALLBACK_PATH,
-        GOOGLE_CALENDAR_CONNECTION_PATH,
-        COACH_AVAILABILITY_RANGE_PATH,
+    ).rstrip("/")
+    private = (
+        route_path.startswith("/api/public/")
+        or route_path in (
+            GOOGLE_CALENDAR_AUTHORIZE_PATH,
+            GOOGLE_CALENDAR_CALLBACK_PATH,
+            GOOGLE_CALENDAR_CONNECTION_PATH,
+            COACH_AVAILABILITY_RANGE_PATH,
+        )
+        or (
+            route_path.startswith("/api/coach/appointments/")
+            and route_path.endswith("/calendar/google")
+        )
     )
     return JSONResponse(
         status_code=500,

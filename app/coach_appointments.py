@@ -1,0 +1,71 @@
+from datetime import datetime, timezone
+
+from sqlalchemy.orm import Session
+
+from app import db
+from app.api_errors import AppointmentNotCancellable, AppointmentStale, ResourceNotFound
+from app.config import demo_data_access_enabled_from_env
+from app.models import AppointmentDB, InviteTokenDB, LessonRequestDB
+
+
+def cancel_coach_appointment(instructor_id: str, appointment_id: str, expected_revision: int) -> None:
+    with db.SessionLocal.begin() as session:
+        appointments = session.query(AppointmentDB).filter_by(id=appointment_id, instructor_id=instructor_id)
+        anchor = appointments.with_entities(AppointmentDB.request_id).one_or_none()
+        if anchor is None:
+            raise ResourceNotFound("The appointment could not be found.")
+
+        # Match confirmation's lock order and serialize cancellation of siblings.
+        # The request link is immutable for a persisted appointment.
+        request = _lock_linked_request(session, instructor_id, anchor.request_id)
+        appointment = appointments.filter_by(request_id=anchor.request_id).with_for_update().one_or_none()
+        if appointment is None:
+            raise ResourceNotFound("The appointment could not be found.")
+
+        if appointment.event_type != "lesson" or appointment.is_break:
+            raise AppointmentNotCancellable()
+        if appointment.status == "cancelled":
+            return
+        if appointment.status != "scheduled" or (request is not None and request.status != "confirmed"):
+            raise AppointmentNotCancellable()
+        if appointment.revision != expected_revision:
+            raise AppointmentStale()
+
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        appointment.status = "cancelled"
+        appointment.cancelled_at = appointment.cancelled_at or now
+        appointment.updated_at = now
+        appointment.revision += 1
+
+        if request is not None:
+            remaining = session.query(AppointmentDB.id).filter(
+                AppointmentDB.instructor_id == instructor_id,
+                AppointmentDB.request_id == request.id,
+                AppointmentDB.id != appointment.id,
+                AppointmentDB.event_type == "lesson",
+                AppointmentDB.status == "scheduled",
+                AppointmentDB.cancelled_at.is_(None),
+            ).first()
+            if remaining is None:
+                request.status = "cancelled"
+                request.updated_at = now
+
+
+def _lock_linked_request(session: Session, instructor_id: str, request_id: str | None) -> LessonRequestDB | None:
+    if request_id is None:
+        return None
+
+    query = session.query(LessonRequestDB).join(
+        InviteTokenDB,
+        LessonRequestDB.invite_token == InviteTokenDB.token,
+    ).filter(
+        LessonRequestDB.id == request_id,
+        LessonRequestDB.instructor_id == instructor_id,
+        InviteTokenDB.instructor_id == instructor_id,
+    )
+    if not demo_data_access_enabled_from_env():
+        query = query.filter(InviteTokenDB.is_demo.is_(False))
+    request = query.with_for_update(of=LessonRequestDB).one_or_none()
+    if request is None:
+        raise ResourceNotFound("The appointment could not be found.")
+    return request

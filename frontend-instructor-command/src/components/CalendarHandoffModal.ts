@@ -1,5 +1,5 @@
 import type { CalendarLinks } from "../api/types.js";
-import { trustedGoogleCalendarUrl, trustedInstructorCalendarUrl } from "../api/calendar.js";
+import { instructorGoogleCalendarHandoffUrl, trustedInstructorCalendarUrl } from "../api/calendar.js";
 import { escapeHtml } from "../lib/html.js";
 
 export type CalendarHandoffModalModel = {
@@ -23,7 +23,7 @@ export function renderCalendarHandoffModal(
   apiBase: string,
   documentUrl: string,
 ): string {
-  const artifacts = prepareArtifacts(model.links, apiBase, documentUrl);
+  const artifacts = prepareArtifacts(model.links, model.appointmentId, apiBase, documentUrl);
   const isReady = model.status === "ready" && Boolean(model.links);
   const warnings = [artifacts.warning, model.inlineError].filter(Boolean);
 
@@ -74,7 +74,12 @@ export function renderCalendarHandoffModal(
   `;
 }
 
-function prepareArtifacts(links: CalendarLinks | null, apiBase: string, documentUrl: string): {
+function prepareArtifacts(
+  links: CalendarLinks | null,
+  appointmentId: string | null,
+  apiBase: string,
+  documentUrl: string,
+): {
   googleEvents: SafeGoogleEvent[];
   icsUrl: string | null;
   warning: string;
@@ -89,7 +94,11 @@ function prepareArtifacts(links: CalendarLinks | null, apiBase: string, document
 
   for (const event of candidates) {
     try {
-      googleEvents.push({ startIso: event.start_iso, endIso: event.end_iso, url: trustedGoogleCalendarUrl(event.url) });
+      googleEvents.push({
+        startIso: event.start_iso,
+        endIso: event.end_iso,
+        url: instructorGoogleCalendarHandoffUrl(event.url, appointmentId, apiBase, documentUrl),
+      });
     } catch {
       rejectedGoogle = true;
     }
