@@ -2961,8 +2961,15 @@ async function bookSlot(slotId: string, returnFocusKey: string): Promise<void> {
       is_instructor_facility: atFacility,
       idempotency_key: attempt.key,
     });
-    if (context.bookingAttempts.get(start) === attempt) context.bookingAttempts.delete(start);
+    const ownsAttempt = context.bookingAttempts.get(start) === attempt;
+    if (ownsAttempt) context.bookingAttempts.delete(start);
     if (!isCurrentSignedInGeneration(generation)) return;
+    if (booking.appointment_cancelled) {
+      if (ownsAttempt && state.availabilityContext === context) {
+        clearAvailability("stale", "The previous booking was cancelled. Refresh safe starts to book it again.");
+      }
+      return;
+    }
     await completePersistedAction(
       booking.appointment_id,
       booking.calendar_links ?? null,

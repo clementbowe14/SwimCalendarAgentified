@@ -1326,6 +1326,13 @@ def _coach_booking_replay_response(
     request: CoachBookLessonRequest,
     timezone_name: str,
 ) -> BookLessonResponse:
+    if existing["status"] == "cancelled":
+        return BookLessonResponse(
+            success=True,
+            appointment_id=existing["id"],
+            message="This appointment has been cancelled.",
+            appointment_cancelled=True,
+        )
     readable_start, used_authoritative_timezone = _stored_time_for_response(
         existing["start_time"],
         timezone_name,

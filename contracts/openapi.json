@@ -176,6 +176,11 @@
       },
       "BookLessonResponse": {
         "properties": {
+          "appointment_cancelled": {
+            "default": false,
+            "title": "Appointment Cancelled",
+            "type": "boolean"
+          },
           "appointment_id": {
             "title": "Appointment Id",
             "type": "string"

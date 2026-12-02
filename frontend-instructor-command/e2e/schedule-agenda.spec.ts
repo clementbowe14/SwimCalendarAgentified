@@ -367,8 +367,8 @@ test("keeps appointment cancellation safe through a stale revision and failed re
   await expect(page.getByRole("button", { name: "Book lesson" })).toHaveCount(0);
 });
 
-for (const retryBeforeCancel of [false, true]) {
-  test(`rebooks the same time after cancellation with ${retryBeforeCancel ? "an acknowledged" : "a lost"} booking response`, async ({ page }) => {
+for (const scenario of ["a lost booking response", "an acknowledged booking response", "cancellation in another tab"]) {
+  test(`rebooks the same time after ${scenario}`, async ({ page }) => {
     let appointmentId: string | null = null;
     const items = () => appointmentId ? [{ ...finderAppointment, id: appointmentId }] : [];
     await mockApi(page, (date) => ({ json: agenda(date, { items: items() }) }), {
@@ -393,8 +393,16 @@ for (const retryBeforeCancel of [false, true]) {
         appointmentId = saved;
       }
       if (attempts.length === 1) return route.abort("failed");
-      const links = saved === appointmentId ? finderCalendarLinks(saved) : undefined;
-      return route.fulfill({ json: finderBookingResponse(saved, links) });
+      if (saved !== appointmentId) {
+        return route.fulfill({
+          json: {
+            ...finderBookingResponse(saved),
+            appointment_cancelled: true,
+            message: "This appointment has been cancelled.",
+          },
+        });
+      }
+      return route.fulfill({ json: finderBookingResponse(saved, finderCalendarLinks(saved)) });
     });
     await page.clock.setFixedTime(new Date(`${day}T13:00:00Z`));
     await page.goto(`/?date=${day}`);
@@ -412,17 +420,25 @@ for (const retryBeforeCancel of [false, true]) {
       idempotency_key: expect.stringMatching(/^command:[0-9a-f-]+$/i),
     });
 
-    if (retryBeforeCancel) {
+    if (scenario === "an acknowledged booking response") {
       await book.click();
       await handoff.getByRole("button", { name: "Done" }).click();
       expect(attempts[1].postDataJSON()).toEqual(first);
     }
 
-    await page.getByRole("button", { name: "Schedule", exact: true }).click();
-    const dialog = await openAppointmentCancellation(page, finderAppointment.title);
-    await dialog.getByRole("button", { name: "Cancel appointment", exact: true }).click();
-    await expect(page.getByText("Appointment cancelled.", { exact: true })).toBeVisible();
-    await find.click();
+    if (scenario === "cancellation in another tab") {
+      appointmentId = null;
+      await book.click();
+      await expect(page.getByRole("alert")).toContainText("The previous booking was cancelled.");
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      expect(attempts[1].postDataJSON()).toEqual(first);
+    } else {
+      await page.getByRole("button", { name: "Schedule", exact: true }).click();
+      const dialog = await openAppointmentCancellation(page, finderAppointment.title);
+      await dialog.getByRole("button", { name: "Cancel appointment", exact: true }).click();
+      await expect(page.getByText("Appointment cancelled.", { exact: true })).toBeVisible();
+      await find.click();
+    }
     await page.getByRole("button", { name: "Retry safe starts", exact: true }).click();
     const nextBooking = page.waitForRequest(bookingUrl);
     await book.click();

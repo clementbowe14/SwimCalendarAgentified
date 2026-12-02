@@ -210,6 +210,7 @@ def test_cancels_and_rebooks_a_manually_booked_appointment(authenticated_api_cli
     }
     booking = client.post("/api/coach/bookings", json=payload)
     assert booking.status_code == 200, booking.text
+    assert booking.json()["appointment_cancelled"] is False
     appointment_id = booking.json()["appointment_id"]
     before = _appointment_state(appointment_id)
     interval = before["start_time"], before["end_time"]
@@ -219,8 +220,14 @@ def test_cancels_and_rebooks_a_manually_booked_appointment(authenticated_api_cli
     assert _cancel(client, appointment_id).status_code == 204
     assert not db.has_active_schedule_conflict(INSTRUCTOR_ID, *interval)
     replay = client.post("/api/coach/bookings", json=payload)
+    assert replay.status_code == 200
     assert replay.json()["appointment_id"] == appointment_id
+    assert replay.json()["appointment_cancelled"] is True
     assert replay.json()["calendar_links"] is None
+    mismatched_replay = client.post("/api/coach/bookings", json={**payload, "duration_mins": 30})
+    assert mismatched_replay.status_code == 409
+    assert mismatched_replay.json()["error"]["code"] == "IDEMPOTENCY_KEY_CONFLICT"
+    assert not db.has_active_schedule_conflict(INSTRUCTOR_ID, *interval)
 
     rebooking = client.post("/api/coach/bookings", json={**payload, "idempotency_key": "cancel-new-direct-booking"})
     assert rebooking.status_code == 200, rebooking.text

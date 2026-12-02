@@ -125,6 +125,7 @@ export type BookLessonResponse = {
   appointment_id: Id;
   message: string;
   calendar_links: CalendarLinks | null;
+  appointment_cancelled?: boolean;
 };
 
 export type GoogleCalendarEvent = {

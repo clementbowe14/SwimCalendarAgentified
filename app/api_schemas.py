@@ -1021,6 +1021,7 @@ class BookLessonResponse(BaseModel):
     appointment_id: str
     message: str
     calendar_links: Optional[ClientInviteCalendarLinks] = None
+    appointment_cancelled: bool = False
 
 
 class CoachLessonRequestActionResponse(BaseModel):
