@@ -128,6 +128,25 @@ def test_cancellation_requires_auth_and_hides_foreign_appointments(api_client, c
     assert _appointment_state(foreign_id)["status"] == "scheduled"
 
 
+def test_google_calendar_handoff_keeps_unexpected_failures_private(authenticated_api_client, monkeypatch):
+    def fail_calendar_lookup(instructor_id, appointment_id):
+        assert instructor_id == INSTRUCTOR_ID
+        assert appointment_id == "app_cancel_lookup"
+        raise RuntimeError("Synthetic calendar lookup failure")
+
+    monkeypatch.setattr("app.routes.coach.get_coach_calendar_links", fail_calendar_lookup)
+    query = urlencode({"dates": "20280303T160000Z/20280303T164500Z"})
+    response = authenticated_api_client.get(
+        f"/api/coach/appointments/app_cancel_lookup/calendar/google?{query}", follow_redirects=False,
+    )
+    assert response.status_code == 500
+    assert response.json()["error"]["code"] == "INTERNAL_SERVER_ERROR"
+    assert "Synthetic calendar lookup failure" not in response.text
+    assert "location" not in response.headers
+    assert response.headers["cache-control"] == "private, no-store"
+    assert response.headers["referrer-policy"] == "no-referrer"
+
+
 @pytest.mark.parametrize("kind", ["completed", "hold", "block", "stale"])
 def test_cancellation_rejects_invalid_state_and_stale_revisions(authenticated_api_client, kind):
     appointment_id = f"app_cancel_{kind}"

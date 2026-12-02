@@ -115,7 +115,7 @@ type FinderSearchContext = {
   clientId: string;
   clientName: string;
   request: AvailabilityRangeRequest;
-  bookingKeys: Map<string, string>;
+  bookingAttempts: Map<number, { key: string; address: string; atFacility: boolean }>;
 };
 
 type AppState = {
@@ -1292,6 +1292,10 @@ async function cancelAppointment(): Promise<void> {
   if (!current()) return;
 
   cancelledAppointmentIds.add(appointment.id);
+  const context = state.availabilityContext;
+  if (context?.instructorId === instructorId && context.clientId === appointment.client_id) {
+    context.bookingAttempts.delete(Date.parse(appointment.start_time));
+  }
   if (state.calendarHandoff?.appointmentId === appointment.id) state.calendarHandoff = null;
   updateCurrentScheduleItems();
   clearAvailability("stale");
@@ -2902,7 +2906,7 @@ async function refreshAvailabilityContext(
         clientId: client.id,
         clientName: client.name,
         request: buildAvailabilityRangeRequest(client, range),
-        bookingKeys: new Map(),
+        bookingAttempts: new Map(),
       };
       state.availabilityContext = context;
     }
@@ -2940,22 +2944,24 @@ async function bookSlot(slotId: string, returnFocusKey: string): Promise<void> {
       return;
     }
 
-    const intent = JSON.stringify([
-      slot.start_time, slot.target_location.address, slot.target_location.is_instructor_facility,
-    ]);
-    const key = context.bookingKeys.get(intent) ?? newIdempotencyKey("command");
-    context.bookingKeys.set(intent, key);
+    const start = Date.parse(slot.start_time);
+    const { address, is_instructor_facility: atFacility } = slot.target_location;
+    const priorAttempt = context.bookingAttempts.get(start);
+    const attempt = priorAttempt?.address === address && priorAttempt.atFacility === atFacility
+      ? priorAttempt
+      : { key: newIdempotencyKey("command"), address, atFacility };
+    context.bookingAttempts.set(start, attempt);
     const booking = await instructorCommandApi.bookLesson({
       instructor_id: context.instructorId,
       client_id: context.clientId,
       client_name: context.clientName,
       start_time_iso: slot.start_time,
       duration_mins: context.request.duration_mins,
-      location_address: slot.target_location.address,
-      is_instructor_facility: slot.target_location.is_instructor_facility,
-      idempotency_key: key,
+      location_address: address,
+      is_instructor_facility: atFacility,
+      idempotency_key: attempt.key,
     });
-    if (context.bookingKeys.get(intent) === key) context.bookingKeys.delete(intent);
+    if (context.bookingAttempts.get(start) === attempt) context.bookingAttempts.delete(start);
     if (!isCurrentSignedInGeneration(generation)) return;
     await completePersistedAction(
       booking.appointment_id,

@@ -367,59 +367,72 @@ test("keeps appointment cancellation safe through a stale revision and failed re
   await expect(page.getByRole("button", { name: "Book lesson" })).toHaveCount(0);
 });
 
-test("reuses a lost Finder booking attempt key and rotates it after cancellation", async ({ page }) => {
-  let appointmentId: string | null = null;
-  const items = () => appointmentId ? [{ ...finderAppointment, id: appointmentId }] : [];
-  await mockApi(page, (date) => ({ json: agenda(date, { items: items() }) }), {
-    snapshotItems: items,
-    finderSlotAvailable: () => appointmentId === null,
-    mutateAppointment: (route) => {
-      appointmentId = null;
-      return route.fulfill({ status: 204 });
-    },
+for (const retryBeforeCancel of [false, true]) {
+  test(`rebooks the same time after cancellation with ${retryBeforeCancel ? "an acknowledged" : "a lost"} booking response`, async ({ page }) => {
+    let appointmentId: string | null = null;
+    const items = () => appointmentId ? [{ ...finderAppointment, id: appointmentId }] : [];
+    await mockApi(page, (date) => ({ json: agenda(date, { items: items() }) }), {
+      snapshotItems: items,
+      finderSlotAvailable: () => appointmentId === null,
+      mutateAppointment: (route) => {
+        appointmentId = null;
+        return route.fulfill({ status: 204 });
+      },
+    });
+    const bookingUrl = "**/api/coach/bookings";
+    const attempts: Request[] = [];
+    const committed = new Map<string, string>();
+    await page.route(bookingUrl, (route) => {
+      const request = route.request();
+      attempts.push(request);
+      const key: string = request.postDataJSON().idempotency_key;
+      let saved = committed.get(key);
+      if (!saved) {
+        saved = committed.size === 0 ? finderAppointment.id : "rebooked-lesson";
+        committed.set(key, saved);
+        appointmentId = saved;
+      }
+      if (attempts.length === 1) return route.abort("failed");
+      const links = saved === appointmentId ? finderCalendarLinks(saved) : undefined;
+      return route.fulfill({ json: finderBookingResponse(saved, links) });
+    });
+    await page.clock.setFixedTime(new Date(`${day}T13:00:00Z`));
+    await page.goto(`/?date=${day}`);
+
+    const find = page.getByRole("button", { name: "Find", exact: true });
+    const book = page.getByRole("button", { name: "Book lesson", exact: true });
+    const handoff = page.getByRole("dialog", { name: "Ready for your calendar" });
+    await find.click();
+    await book.click();
+    await expect(page.getByRole("alert")).toBeVisible();
+    const first = attempts[0].postDataJSON();
+    expect(first).toMatchObject({
+      client_id: finderClient.id,
+      start_time: finderAppointment.start_time,
+      idempotency_key: expect.stringMatching(/^command:[0-9a-f-]+$/i),
+    });
+
+    if (retryBeforeCancel) {
+      await book.click();
+      await handoff.getByRole("button", { name: "Done" }).click();
+      expect(attempts[1].postDataJSON()).toEqual(first);
+    }
+
+    await page.getByRole("button", { name: "Schedule", exact: true }).click();
+    const dialog = await openAppointmentCancellation(page, finderAppointment.title);
+    await dialog.getByRole("button", { name: "Cancel appointment", exact: true }).click();
+    await expect(page.getByText("Appointment cancelled.", { exact: true })).toBeVisible();
+    await find.click();
+    await page.getByRole("button", { name: "Retry safe starts", exact: true }).click();
+    const nextBooking = page.waitForRequest(bookingUrl);
+    await book.click();
+    const rebook = (await nextBooking).postDataJSON();
+    expect(rebook).toEqual({ ...first, idempotency_key: expect.stringMatching(/^command:[0-9a-f-]+$/i) });
+    expect(rebook.idempotency_key).not.toBe(first.idempotency_key);
+    await expect(handoff).toBeVisible();
+    expect(appointmentId).toBe("rebooked-lesson");
   });
-  const attempts: Request[] = [];
-  await page.route("**/api/coach/bookings", (route) => {
-    attempts.push(route.request());
-    appointmentId ??= attempts.length === 1 ? finderAppointment.id : "rebooked-lesson";
-    if (attempts.length === 1) return route.abort("failed");
-    return route.fulfill({ json: finderBookingResponse(appointmentId, finderCalendarLinks(appointmentId)) });
-  });
-  await page.clock.setFixedTime(new Date(`${day}T13:00:00Z`));
-  await page.goto(`/?date=${day}`);
-
-  const find = page.getByRole("button", { name: "Find", exact: true });
-  const book = page.getByRole("button", { name: "Book lesson", exact: true });
-  const handoff = page.getByRole("dialog", { name: "Ready for your calendar" });
-  await find.click();
-  await book.click();
-  await expect(page.getByRole("alert")).toBeVisible();
-  await book.click();
-  await handoff.getByRole("button", { name: "Done" }).click();
-
-  expect(attempts).toHaveLength(2);
-  const first = attempts[0].postDataJSON();
-  expect(first).toMatchObject({
-    client_id: finderClient.id,
-    start_time: finderAppointment.start_time,
-    idempotency_key: expect.stringMatching(/^command:[0-9a-f-]+$/i),
-  });
-  expect(attempts[1].postDataJSON()).toEqual(first);
-
-  await page.getByRole("button", { name: "Schedule", exact: true }).click();
-  const dialog = await openAppointmentCancellation(page, finderAppointment.title);
-  await dialog.getByRole("button", { name: "Cancel appointment", exact: true }).click();
-  await expect(page.getByText("Appointment cancelled.", { exact: true })).toBeVisible();
-  await find.click();
-  await page.getByRole("button", { name: "Find safe starts", exact: true }).click();
-  await book.click();
-  await expect(handoff).toBeVisible();
-
-  expect(attempts).toHaveLength(3);
-  const rebook = attempts[2].postDataJSON();
-  expect(rebook).toEqual({ ...first, idempotency_key: expect.stringMatching(/^command:[0-9a-f-]+$/i) });
-  expect(rebook.idempotency_key).not.toBe(first.idempotency_key);
-});
+}
 
 for (const cancel of [false, true]) {
   test(`a late Finder handoff ${cancel ? "is discarded when its appointment is cancelled" : "waits for the cancellation dialog to close"}`, async ({ page }) => {
