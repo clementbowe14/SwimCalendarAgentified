@@ -62,6 +62,7 @@ from app.api_schemas import (
     CoachSchedulingPolicyUpdate,
     ErrorResponse,
     InviteNotificationResponse,
+    OneTimeBookingRequest,
 )
 from app.api_services import (
     approve_coach_lesson_request,
@@ -666,6 +667,7 @@ def confirm_lesson_request(
 def find_lesson_request_alternatives(
     request_token: str,
     http_request: Request,
+    request: OneTimeBookingRequest | None = None,
     coach: CoachContext = Depends(get_expected_instructor_coach),
 ) -> CoachLessonRequestAlternativeOptionsResponse:
     permits = http_request.app.state.provider_availability_reads
@@ -681,7 +683,7 @@ def find_lesson_request_alternatives(
         )
     finally:
         permits.release()
-        del http_request, coach
+        del request, http_request, coach
 
 
 @router.post(

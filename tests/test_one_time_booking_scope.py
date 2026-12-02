@@ -9,28 +9,38 @@ from app.models import AppointmentDB, InviteSlotOfferDB, LessonRequestDB
 INVITE = db.SOFIA_INVITE_TOKEN
 INVITE_PATH = f"/api/public/client-invites/{INVITE}"
 LEGACY_PATH = f"/api/public/invites/{INVITE}"
-PUBLIC_REQUEST = "/api/public/lesson-requests/req_pilot"
-COACH_REQUEST = "/api/coach/lesson-requests/req_pilot"
 
 
 @pytest.mark.parametrize("series", [{"recurrence": "weekly"}, {"recurrence_count": 4}])
 def test_booking_contracts_reject_series_with_one_error(authenticated_api_client, series):
+    client = authenticated_api_client
+    created = client.post(f"{INVITE_PATH}/lesson-requests", json={"slot_id": _one_time_slot(client)["id"]})
+    assert created.status_code == 200, created.text
+    token = created.json()["id"]
+    public_request = f"/api/public/lesson-requests/{token}"
+    coach_request = f"/api/coach/lesson-requests/{token}"
     for path in (
         f"{INVITE_PATH}/availability/search",
         f"{INVITE_PATH}/slots",
         f"{INVITE_PATH}/lesson-requests",
         f"{LEGACY_PATH}/availability",
         f"{LEGACY_PATH}/requests",
-        f"{PUBLIC_REQUEST}/select-alternative",
+        f"{public_request}/select-alternative",
         "/api/coach/availability/search",
         "/api/coach/availability",
         "/api/coach/bookings",
-        f"{COACH_REQUEST}/confirm",
-        f"{COACH_REQUEST}/alternatives",
+        f"{coach_request}/confirm",
+        f"{coach_request}/alternatives",
+        f"{coach_request}/alternatives/search",
     ):
-        result = authenticated_api_client.post(path, json=series)
+        result = client.post(path, json=series)
         assert result.status_code == 400, (path, result.text)
         assert result.json()["error"]["code"] == "UNSUPPORTED_RECURRENCE", path
+    with db.SessionLocal() as session:
+        request = session.query(LessonRequestDB).filter_by(request_token=token).one()
+        assert request.status == "pending"
+        assert session.query(InviteSlotOfferDB).filter_by(lesson_request_id=request.id).count() == 0
+        assert session.query(AppointmentDB).filter_by(request_id=request.id).count() == 0
 
 
 def test_confirmation_has_one_appointment_and_one_calendar_event(authenticated_api_client):
@@ -99,7 +109,7 @@ def test_public_status_hides_weekly_alternatives_and_rejects_selection(authentic
     assert created.status_code == 200, created.text
     request_token = created.json()["id"]
     alternatives = f"/api/coach/lesson-requests/{request_token}/alternatives"
-    options = client.post(f"{alternatives}/search")
+    options = client.post(f"{alternatives}/search", json={})
     assert options.status_code == 200, options.text
     candidate_id = options.json()["slots"][0]["id"]
     published = client.post(alternatives, json={"slot_ids": [candidate_id]})

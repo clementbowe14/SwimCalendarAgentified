@@ -4434,6 +4434,11 @@
         "title": "NotificationStatus",
         "type": "object"
       },
+      "OneTimeBookingRequest": {
+        "properties": {},
+        "title": "OneTimeBookingRequest",
+        "type": "object"
+      },
       "PublicAppointmentAddress": {
         "properties": {
           "address": {
@@ -7239,6 +7244,23 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/OneTimeBookingRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Request"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "content": {
