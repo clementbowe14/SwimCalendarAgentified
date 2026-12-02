@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+import secrets
 from typing import Optional
 from uuid import uuid4
 
@@ -191,7 +192,7 @@ def create_lesson_request(
                 raise InviteNotFound()
         request = LessonRequestDB(
             id=f"lr_{uuid4().hex[:12]}",
-            request_token=f"req_{uuid4().hex[:12]}",
+            request_token=f"req_{secrets.token_urlsafe(32)}",
             invite_token=invite_token,
             instructor_id=instructor_id,
             client_id=client_id,

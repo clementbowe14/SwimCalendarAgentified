@@ -53,6 +53,7 @@ from app.api_schemas import (
     ClientInviteCompletedPreferences,
     ClientInviteCompletion,
     ClientInviteEnvelopeResponse,
+    ClientInviteExpiredSlot,
     ClientInviteIntake,
     ClientInviteIntakeResponse,
     ClientInviteLessonConfirmation,
@@ -1242,6 +1243,13 @@ def _lesson_request_response(
         offers = _current_alternative_offers(session, request, now)
         occurrences = _request_occurrences(session, request)
         status = _public_request_status(request, occurrences, has_alternatives=bool(offers), now=now)
+        if status == "expired":
+            return ClientInviteLessonRequestResponse(
+                id=request.request_token,
+                status=status,
+                slot=ClientInviteExpiredSlot(display="Time unavailable"),
+                requested_at_iso=None,
+            )
         refresh_in_ms = None
         if status in {"requested", "needs_new_times", "awaiting_alternatives"}:
             deadline = min(
@@ -1271,7 +1279,6 @@ def _lesson_request_response(
     confirmation = _confirmation_response(request, appointments) if appointments else None
     return ClientInviteLessonRequestResponse(
         id=request.request_token,
-        invite_token=request.invite_token,
         slot=slot,
         status=status,
         requested_at_iso=request.created_at,

@@ -70,7 +70,8 @@ test("all delivery states refresh after confirmation and handoff; failures retai
   await expect(page.getByText("Text: delivered")).toBeVisible();
   fail();
   await page.getByRole("button", { name: "Refresh status" }).click();
-  await expect(page.getByRole("alert")).toContainText("Status refresh unavailable");
+  await expect(page.getByRole("alert")).toContainText("We couldn’t refresh your request status.");
+  await expect(page.getByRole("alert")).not.toContainText("Status refresh unavailable");
   await expect(page.getByText("Text: delivered")).toBeVisible();
 });
 

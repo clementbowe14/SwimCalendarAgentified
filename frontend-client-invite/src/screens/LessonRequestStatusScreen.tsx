@@ -6,10 +6,10 @@ import { ConfirmedOccurrences } from "../components/ConfirmedOccurrences";
 
 type LessonRequestStatusScreenProps = {
   lessonRequest: LessonRequest;
-  instructorName: string;
+  instructorName?: string;
   onRefreshStatus: () => void;
   onSelectAlternative: (slotId: string) => void;
-  onFindNewTimes: () => void;
+  onFindNewTimes?: () => void;
   onCalendar: () => void;
   checkingStatus: boolean;
 };
@@ -39,7 +39,7 @@ export function LessonRequestStatusScreen({
     },
     needs_new_times: {
       title: "Choose a new time",
-      message: `Choose a time for ${instructorName} to confirm. Someone else may book it first.`,
+      message: `Choose a time for ${instructorName ?? "your provider"} to confirm. Someone else may book it first.`,
     },
     awaiting_alternatives: {
       title: "Waiting for new times",
@@ -47,7 +47,7 @@ export function LessonRequestStatusScreen({
     },
     declined: {
       title: "Request declined",
-      message: `${instructorName} declined your request for this time.`,
+      message: `${instructorName ?? "Your provider"} declined your request for this time.`,
       recoveryLabel: "Request a different time",
     },
     cancelled: {
@@ -82,9 +82,10 @@ export function LessonRequestStatusScreen({
         >
           <span className="status-icon" aria-hidden="true"><StatusIcon /></span>
           <div>
-            {confirmed ? <ConfirmedOccurrences confirmation={lessonRequest.confirmation} /> : (
+            {confirmed ? <ConfirmedOccurrences confirmation={lessonRequest.confirmation} /> : null}
+            {!confirmed && status !== "expired" && lessonRequest.slot ? (
               <strong>{status === "requested" ? "" : "Previously requested · "}{lessonRequest.slot.display}</strong>
-            )}
+            ) : null}
             <span>{message}</span>
           </div>
         </div>
@@ -129,11 +130,14 @@ export function LessonRequestStatusScreen({
           Add to calendar
         </button>
       ) : null}
-      {recoveryLabel && (
+      {recoveryLabel && onFindNewTimes ? (
         <button className="primary-button" type="button" onClick={onFindNewTimes} disabled={checkingStatus}>
           {checkingStatus ? "Checking invitation" : recoveryLabel}
         </button>
-      )}
+      ) : null}
+      {recoveryLabel && !onFindNewTimes ? (
+        <p className="booking-note">Ask your provider for a new scheduling link.</p>
+      ) : null}
       {!alternativeStatus && !recoveryLabel && refreshButton}
     </div>
   );

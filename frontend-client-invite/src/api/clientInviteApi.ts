@@ -128,22 +128,19 @@ export class MockClientInviteApi implements ClientInviteApi {
     };
   }
 
-  async requestLessonSlot(inviteToken: string, slotId: string, _idempotencyKey?: string): Promise<LessonRequest> {
+  async requestLessonSlot(_inviteToken: string, slotId: string, _idempotencyKey?: string): Promise<LessonRequest> {
     await wait(180);
     const slot = this.offeredSlots.find((item) => item.id === slotId)
       ?? schedulerSlots.find((item) => item.id === slotId)
       ?? schedulerSlots[0];
-    this.lessonRequest = {
-      ...createRequestedLesson(slot),
-      invite_token: inviteToken,
-    };
+    this.lessonRequest = createRequestedLesson(slot);
     return this.lessonRequest;
   }
 
   async getLessonRequestStatus(requestId: string): Promise<LessonRequest> {
     await wait(160);
     const baseRequest = this.lessonRequest?.id === requestId ? this.lessonRequest : createRequestedLesson(schedulerSlots[0]);
-    this.lessonRequest = createConfirmedLesson(baseRequest.slot);
+    this.lessonRequest = createConfirmedLesson(baseRequest.slot ?? schedulerSlots[0]);
     return this.lessonRequest;
   }
 
@@ -230,9 +227,14 @@ export class FetchClientInviteApi implements ClientInviteApi {
 
   private async fetchLessonRequest(path: string, init?: RequestInit): Promise<LessonRequest> {
     const startedAt = performance.now();
-    const { refresh_in_ms: delay, ...request } = await this.fetchJson<LessonRequest & {
+    const { refresh_in_ms: delay, slot, ...payload } = await this.fetchJson<Omit<LessonRequest, "slot"> & {
       refresh_in_ms?: number | null;
+      slot: AvailabilitySlot | { display: string } | null;
     }>(path, init);
+    const request = {
+      ...payload,
+      slot: payload.status !== "expired" && slot && "id" in slot ? slot : null,
+    };
     // Count response time against the server budget so a delayed response cannot restore an expired choice.
     return typeof delay === "number" && Number.isFinite(delay)
       ? { ...request, refreshAt: startedAt + Math.max(1, delay) }
@@ -265,6 +267,7 @@ export class FetchClientInviteApi implements ClientInviteApi {
     const response = await fetch(`${this.baseUrl}${path}`, {
       ...init,
       credentials: "omit",
+      cache: "no-store",
       redirect: "error",
       referrerPolicy: "no-referrer",
       headers: {

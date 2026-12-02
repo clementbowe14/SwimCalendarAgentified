@@ -713,6 +713,20 @@
         "title": "ClientInviteEnvelopeResponse",
         "type": "object"
       },
+      "ClientInviteExpiredSlot": {
+        "additionalProperties": false,
+        "properties": {
+          "display": {
+            "title": "Display",
+            "type": "string"
+          }
+        },
+        "required": [
+          "display"
+        ],
+        "title": "ClientInviteExpiredSlot",
+        "type": "object"
+      },
       "ClientInviteIntake": {
         "properties": {
           "client_name": {
@@ -897,10 +911,6 @@
             "title": "Id",
             "type": "string"
           },
-          "invite_token": {
-            "title": "Invite Token",
-            "type": "string"
-          },
           "notifications": {
             "items": {
               "$ref": "#/components/schemas/NotificationStatus"
@@ -920,12 +930,27 @@
             "title": "Refresh In Ms"
           },
           "requested_at_iso": {
-            "format": "date-time",
-            "title": "Requested At Iso",
-            "type": "string"
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requested At Iso"
           },
           "slot": {
-            "$ref": "#/components/schemas/ClientInviteSlot"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ClientInviteSlot"
+              },
+              {
+                "$ref": "#/components/schemas/ClientInviteExpiredSlot"
+              }
+            ],
+            "title": "Slot"
           },
           "status": {
             "enum": [
@@ -943,7 +968,6 @@
         },
         "required": [
           "id",
-          "invite_token",
           "slot",
           "status",
           "requested_at_iso"

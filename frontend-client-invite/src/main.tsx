@@ -12,7 +12,6 @@ if (!root) throw new Error("Client Invite app root was not found.");
 const environment = import.meta.env;
 const dataMode = resolveClientInviteDataMode(environment, "serve");
 const api = createClientInviteApi(environment, "serve");
-const inviteToken = readInviteToken(dataMode);
 
 if (import.meta.env.DEV) {
   document.documentElement.dataset.dataMode = dataMode.mode;
@@ -20,16 +19,30 @@ if (import.meta.env.DEV) {
   delete document.documentElement.dataset.dataMode;
 }
 
-createRoot(root).render(
-  <StrictMode>
-    <App
-      api={api}
-      dataMode={dataMode.mode}
-      inviteToken={inviteToken}
-      showMockBadge={import.meta.env.DEV && dataMode.mode === "mock"}
-    />
-  </StrictMode>,
-);
+const app = createRoot(root);
+function renderEntry() {
+  const requestToken = dataMode.mode === "http"
+    ? new URLSearchParams(window.location.hash.slice(1)).get("request_token")?.trim() ?? null
+    : null;
+  if (requestToken !== null && window.location.search) {
+    window.history.replaceState(window.history.state, "", window.location.pathname + window.location.hash);
+  }
+  const inviteToken = requestToken === null ? readInviteToken(dataMode) : null;
+  app.render(
+    <StrictMode>
+      <App
+        key={requestToken === null ? `invite:${inviteToken ?? ""}` : `request:${requestToken}`}
+        api={api}
+        dataMode={dataMode.mode}
+        inviteToken={inviteToken}
+        requestToken={requestToken}
+        showMockBadge={import.meta.env.DEV && dataMode.mode === "mock"}
+      />
+    </StrictMode>,
+  );
+}
+renderEntry();
+window.addEventListener("hashchange", renderEntry);
 
 function readInviteToken(dataMode: ClientInviteDataMode): string | null {
   const params = new URLSearchParams(window.location.search);

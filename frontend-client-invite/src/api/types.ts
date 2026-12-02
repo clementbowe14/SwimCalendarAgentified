@@ -73,10 +73,9 @@ export type AvailabilitySearchResponse = {
 export type LessonRequest = {
   notifications: NotificationStatus[];
   id: string;
-  invite_token: string;
-  slot: AvailabilitySlot;
+  slot: AvailabilitySlot | null;
   status: RequestStatus;
-  requested_at_iso: string;
+  requested_at_iso: string | null;
   refreshAt?: number;
   alternative_slots: AvailabilitySlot[];
   confirmation: LessonConfirmation | null;

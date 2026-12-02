@@ -5,7 +5,7 @@ type BrandHeaderProps = {
   eyebrow: string;
   title: string;
   copy?: string;
-  businessName: string;
+  businessName?: string;
   showAvailabilityProof: boolean;
   titleRef: RefObject<HTMLHeadingElement | null>;
 };
@@ -19,14 +19,14 @@ export function BrandHeader({ eyebrow, title, copy, businessName, showAvailabili
         </span>
         <span className="brand-copy">
           <strong>Dayweave</strong>
-          <small>Scheduling for <span>{businessName}</span></small>
+          {businessName ? <small>Scheduling for <span>{businessName}</span></small> : null}
         </span>
       </div>
-      <div className="weave-visual" aria-hidden="true">
+      {businessName ? <div className="weave-visual" aria-hidden="true">
         <span className="weave-kicker">A clear way to coordinate</span>
         <strong>One invitation.<br />A time that works.</strong>
         <span className="weave-visual-icon"><CalendarIcon /></span>
-      </div>
+      </div> : null}
       <p className="eyebrow">{eyebrow}</p>
       <h1 ref={titleRef} tabIndex={-1}>{title}</h1>
       {copy ? <p>{copy}</p> : null}

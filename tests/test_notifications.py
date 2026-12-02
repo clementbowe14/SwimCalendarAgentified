@@ -1,10 +1,12 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+import re
 
 import pytest
 from sqlalchemy.exc import IntegrityError
 
 from app import db, notifications as n
+from app.client_invite_links import client_request_status_url
 from app.models import InviteIntakeDB, InviteTokenDB, NotificationEventDB, LessonRequestDB, AppointmentDB
 
 
@@ -174,6 +176,38 @@ def test_confirmation_atomicity_and_public_privacy(authenticated_api_client, mon
         statuses=response.json()["notifications"]
         assert [x["channel"] for x in statuses]==["sms","email"]
         assert all(set(x)=={"kind","channel","status","updated_at"} for x in statuses)
+
+
+def test_request_status_url_encodes_opaque_token():
+    assert client_request_status_url("https://schedule.example.test", "req_a+b&c?#/") == (
+        "https://schedule.example.test/#request_token=req_a%2Bb%26c%3F%23%2F"
+    )
+
+
+@pytest.mark.parametrize("origin", [None, "http://untrusted.example"], ids=["unconfigured", "unsafe"])
+def test_confirmation_without_valid_client_origin(migrated_postgres_db, monkeypatch, origin):
+    from app.api_schemas import CoachLessonRequestConfirmRequest
+    from app.api_services import confirm_coach_lesson_request
+
+    instructor = prepare()
+    with db.SessionLocal() as session:
+        session.query(InviteTokenDB).filter_by(token=INVITE).one().is_demo = False
+        session.commit()
+    monkeypatch.setenv("SWIM_ENV", "production")
+    if origin is None:
+        monkeypatch.delenv("SWIM_CLIENT_INVITE_ORIGIN", raising=False)
+    else:
+        monkeypatch.setenv("SWIM_CLIENT_INVITE_ORIGIN", origin)
+
+    confirm_coach_lesson_request(instructor, REQUEST, CoachLessonRequestConfirmRequest())
+
+    with db.SessionLocal() as session:
+        request = session.query(LessonRequestDB).filter_by(request_token=REQUEST).one()
+        assert request.status == "confirmed"
+        assert session.query(AppointmentDB).filter_by(request_id=request.id).count() == 1
+    rows = events()
+    assert len(rows) == 2
+    assert all(event.status == "queued" and "request_status_url" not in event.template_context for event in rows)
 
 
 def test_invite_endpoint_auth_key_and_override(authenticated_api_client):
@@ -480,8 +514,9 @@ def test_composite_constraints_reject_existing_but_mismatched_owners(authenticat
 
 
 @pytest.mark.parametrize("route", ["legacy", "client"])
-def test_create_replay_after_confirmation_preserves_delivery_summaries(authenticated_api_client, route):
+def test_create_replay_after_confirmation_preserves_delivery_summaries(authenticated_api_client, monkeypatch, route):
     from tests.test_public_client_invite_api import _create_slot_offer
+    monkeypatch.setenv("SWIM_CLIENT_INVITE_ORIGIN", "https://schedule.example.test/")
     prepare()
     slot = _create_slot_offer(authenticated_api_client)["slots"][0]
     if route == "client":
@@ -497,6 +532,7 @@ def test_create_replay_after_confirmation_preserves_delivery_summaries(authentic
     created = authenticated_api_client.post(path, json=body)
     assert created.status_code == 200, created.text
     token = created.json()[token_field]
+    assert re.fullmatch(r"req_[A-Za-z0-9_-]{43}", token)
     confirmed = authenticated_api_client.post(f"/api/coach/lesson-requests/{token}/confirm", json={})
     assert confirmed.status_code == 200, confirmed.text
     replay = authenticated_api_client.post(path, json=body)
@@ -504,4 +540,9 @@ def test_create_replay_after_confirmation_preserves_delivery_summaries(authentic
     summaries = replay.json()["notifications"]
     assert [item["channel"] for item in summaries] == ["sms", "email"]
     assert all(set(item) == {"kind", "channel", "status", "updated_at"} for item in summaries)
-    assert len(events()) == 2
+    rows = events()
+    assert len(rows) == 2
+    for event in rows:
+        assert event.template_context["request_status_url"] == (
+            f"https://schedule.example.test/#request_token={token}"
+        )

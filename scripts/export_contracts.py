@@ -152,7 +152,6 @@ def build_contract_artifacts() -> dict[str, Any]:
         "fixtures/public/lesson_request_requested.json": {
             "notifications": [],
             "id": "req_contract_pending",
-            "invite_token": "invite_sofia_0826",
             "slot": public_slot,
             "status": "requested",
             "requested_at_iso": "2026-08-28T16:30:00",
@@ -164,7 +163,6 @@ def build_contract_artifacts() -> dict[str, Any]:
                 {"kind": "confirmation", "channel": "email", "status": "queued", "updated_at": "2026-08-28T16:35:00Z"},
             ],
             "id": "req_contract_confirmed",
-            "invite_token": "invite_sofia_0826",
             "slot": public_slot,
             "status": "confirmed",
             "requested_at_iso": "2026-08-28T16:30:00",
@@ -178,7 +176,6 @@ def build_contract_artifacts() -> dict[str, Any]:
         "fixtures/public/lesson_request_needs_new_times.json": {
             "notifications": [],
             "id": "req_contract_alternatives",
-            "invite_token": "invite_sofia_0826",
             "slot": public_slot,
             "alternative_slots": [{
                 **public_slot,
