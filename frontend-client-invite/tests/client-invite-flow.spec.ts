@@ -144,7 +144,7 @@ test.describe("client invite self-booking flow", () => {
     expect(actionsOverlap).toBe(false);
   });
 
-  test("shows calendar handoff after confirmed request", async ({ page }) => {
+  test("shows a single calendar event after a new confirmation", async ({ page }) => {
     await page.goto("/");
     await page.getByRole("button", { name: "Continue to availability" }).click();
     await page.getByRole("button", { name: "Show available times" }).click();
@@ -156,6 +156,8 @@ test.describe("client invite self-booking flow", () => {
     await expect(calendarHeading).toBeVisible();
     await expect(calendarHeading).toBeFocused();
     await expect(page.getByRole("heading", { name: "Ready for your calendar" })).toBeVisible();
+    await expect(page.getByLabel("Active appointment dates").locator("strong")).toHaveCount(1);
+    await expect(page.getByRole("link", { name: "Google Calendar", exact: true })).toBeVisible();
     await expect(page.getByText("Only appointment times that are available to request are shown.")).toHaveCount(0);
     await expectInviteProgress(page, "Step 5 of 5: Calendar", 100);
     await expect(page.getByRole("link", { name: "Google Calendar" })).toHaveAttribute("href", /https:\/\/calendar.google.com\/calendar\/render/);

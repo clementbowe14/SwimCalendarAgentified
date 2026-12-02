@@ -12,7 +12,6 @@ from app.models import (
     InviteSlotOfferDB,
     LessonRequestDB,
     ProviderWorkingHoursDB,
-    TimeSlotDTO,
 )
 
 
@@ -178,7 +177,7 @@ def test_public_envelope_reprojects_legacy_facility_intake_from_current_service(
         assert persisted.lng == 2.5
 
 
-def test_public_weekly_request_rejects_nonexistent_dst_occurrence_without_insert(
+def test_public_weekly_offer_is_rejected_before_scheduling_or_insert(
     api_client: TestClient,
     monkeypatch,
 ):
@@ -217,23 +216,10 @@ def test_public_weekly_request_rejects_nonexistent_dst_occurrence_without_insert
         before_count = session.query(LessonRequestDB).count()
         session.commit()
 
-    checked_dates = []
+    def unexpected_scheduling(**_kwargs):
+        raise AssertionError("A weekly offer reached scheduling")
 
-    def available_slot_for_date(
-        *, date_str: str, requested_start: dt.datetime, duration_mins: int, **_kwargs
-    ) -> list[TimeSlotDTO]:
-        checked_dates.append(date_str)
-        return [
-            TimeSlotDTO(
-                start_time=requested_start,
-                end_time=requested_start + dt.timedelta(minutes=duration_mins),
-                travel_time_mins=10,
-                buffer_mins=10,
-                distance_miles=3.0,
-            )
-        ]
-
-    monkeypatch.setattr(tools, "find_available_swim_slots", available_slot_for_date)
+    monkeypatch.setattr(tools, "find_available_swim_slots", unexpected_scheduling)
 
     response = api_client.post(
         f"/api/public/client-invites/{INVITE_TOKEN}/lesson-requests",
@@ -242,15 +228,16 @@ def test_public_weekly_request_rejects_nonexistent_dst_occurrence_without_insert
 
     assert response.status_code == 400, response.text
     assert response.json()["error"] == {
-        "code": "INVALID_SCHEDULING_REQUEST",
-        "message": "The selected lesson time is no longer available.",
+        "code": "UNSUPPORTED_RECURRENCE",
+        "message": "Choose one appointment time and try again.",
     }
-    assert checked_dates == ["2027-02-21", "2027-02-28", "2027-03-07"]
     with db.SessionLocal() as session:
         assert session.query(LessonRequestDB).count() == before_count
+        offer = session.get(InviteSlotOfferDB, "slot_review_dst_public")
+        assert (offer.recurrence, offer.recurrence_count) == ("weekly", 4)
 
 
-def test_coach_confirmation_rejects_ambiguous_dst_recurrence_without_mutation(
+def test_coach_confirmation_rejects_legacy_recurrence_without_mutation(
     authenticated_api_client: TestClient,
 ):
     timezone_name = "America/New_York"
@@ -292,13 +279,13 @@ def test_coach_confirmation_rejects_ambiguous_dst_recurrence_without_mutation(
         json={},
     )
 
-    assert response.status_code == 409, response.text
-    assert response.json()["error"]["code"] == "SCHEDULING_CONFLICT"
-    assert "Send the client new times" in response.json()["error"]["message"]
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["code"] == "UNSUPPORTED_RECURRENCE"
     with db.SessionLocal() as session:
         request = session.get(LessonRequestDB, "lr_review_dst_coach")
         assert request is not None
         assert request.status == "pending"
+        assert (request.recurrence, request.recurrence_count) == ("weekly", 4)
         assert request.slot_start == start
         assert request.slot_end == end
         assert request.validation_failure_code is None

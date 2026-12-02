@@ -286,6 +286,7 @@ export default function App({ api, dataMode, inviteToken, requestToken, showMock
     setLoading(true);
     setErrorMessage(null);
     let temporarilyRejected: string | undefined;
+    let oneTimeGuidance: string | undefined;
     try {
       if (slotId !== undefined) {
         try {
@@ -298,6 +299,7 @@ export default function App({ api, dataMode, inviteToken, requestToken, showMock
             setErrorMessage("We couldn’t select that time. Try again or refresh status.");
             return;
           }
+          if (error.code === "UNSUPPORTED_RECURRENCE") oneTimeGuidance = error.message;
           if (error.code === "INVALID_SCHEDULING_REQUEST" || error.code === "SCHEDULING_CONFLICT") {
             temporarilyRejected = slotId;
           } else {
@@ -319,7 +321,7 @@ export default function App({ api, dataMode, inviteToken, requestToken, showMock
         setFlow((current) => ({ ...current, step: "calendar" }));
       }
       if (slotId !== undefined) {
-        setErrorMessage("We couldn’t select that time. We refreshed your request status.");
+        setErrorMessage(oneTimeGuidance ?? "We couldn’t select that time. We refreshed your request status.");
       }
     } catch (error) {
       if (isUnavailableRequest(error)) {
@@ -327,9 +329,9 @@ export default function App({ api, dataMode, inviteToken, requestToken, showMock
         setBootstrapStatus("request-unavailable");
         return;
       }
-      setErrorMessage(slotId === undefined
+      setErrorMessage(oneTimeGuidance ?? (slotId === undefined
         ? "We couldn’t refresh your request status. Try again."
-        : "We couldn’t select that time or refresh your request status. Please refresh status to try again.");
+        : "We couldn’t select that time or refresh your request status. Please refresh status to try again."));
     } finally {
       requestUpdateInFlight.current = false;
       setLoading(false);
@@ -708,7 +710,7 @@ function shouldRefreshAfterAlternativeError(error: unknown): error is ClientInvi
   const { status, code } = error;
   return (
     (status === 404 && code === "SLOT_OFFER_NOT_FOUND") ||
-    (status === 400 && code === "INVALID_SCHEDULING_REQUEST") ||
+    (status === 400 && (code === "INVALID_SCHEDULING_REQUEST" || code === "UNSUPPORTED_RECURRENCE")) ||
     (status === 409 && (
       code === "ALTERNATIVE_SELECTION_CONFLICT" ||
       code === "LESSON_REQUEST_EXPIRED" ||

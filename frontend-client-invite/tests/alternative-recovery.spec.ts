@@ -242,6 +242,31 @@ test("hides choices when the alternative request becomes unavailable", async ({ 
   await expect(alternativeButton(page, staleSlot)).toHaveCount(0);
 });
 
+test("retires a rejected legacy alternative and reloads status with one-time guidance", async ({ page }) => {
+  const message = "Choose one appointment time and try again.";
+  let selectionRejected = false;
+  await page.route(statusUrl, (route) => route.fulfill({
+    json: selectionRejected ? alternatives(staleSlot, currentSlot) : alternatives(staleSlot),
+  }));
+  await page.route(selectionUrl, (route) => {
+    selectionRejected = true;
+    return route.fulfill({ status: 400, json: { error: { code: "UNSUPPORTED_RECURRENCE", message } } });
+  });
+  await page.goto(`/#request_token=${pending.id}`);
+  await alternativeButton(page, staleSlot).click();
+
+  await expect(page.getByRole("alert")).toHaveText(message);
+  await expect(alternativeButton(page, staleSlot)).toHaveCount(0);
+  await expect(alternativeButton(page, currentSlot)).toBeEnabled();
+  await expect(page.getByRole("button", { name: "Add to calendar" })).toHaveCount(0);
+
+  const refreshed = page.waitForResponse(statusUrl);
+  await page.getByRole("button", { name: "Refresh status" }).click();
+  await refreshed;
+  await expect(alternativeButton(page, currentSlot)).toBeEnabled();
+  await expect(alternativeButton(page, staleSlot)).toHaveCount(0);
+});
+
 for (const { status, heading, message, action } of [
   { status: "declined", heading: "Request declined", message: "declined your request for this time", action: "Request a different time" },
   { status: "cancelled", heading: "Appointment cancelled", message: "This appointment is no longer scheduled", action: "Find a new appointment" },

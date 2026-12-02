@@ -405,16 +405,6 @@
           "location": {
             "$ref": "#/components/schemas/ClientInviteLocation"
           },
-          "recurrence": {
-            "default": "single",
-            "description": "New single-day searches use single. Weekly returns UNSUPPORTED_RECURRENCE.",
-            "enum": [
-              "single",
-              "weekly"
-            ],
-            "title": "Recurrence",
-            "type": "string"
-          },
           "requested_date": {
             "format": "date",
             "title": "Requested Date",
@@ -8282,6 +8272,16 @@
             },
             "description": "Successful Response"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Choose one appointment time."
+          },
           "422": {
             "content": {
               "application/json": {
@@ -8444,6 +8444,16 @@
             },
             "description": "Successful Response"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "This search supports one-time appointments."
+          },
           "422": {
             "content": {
               "application/json": {
@@ -8497,6 +8507,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Choose one appointment time."
           },
           "422": {
             "content": {
@@ -8633,6 +8653,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Choose one appointment time."
           },
           "422": {
             "content": {

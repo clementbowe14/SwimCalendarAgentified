@@ -810,7 +810,7 @@ test.describe("instructor command real-backend integration", () => {
     });
     expect(confirmation.status).toBe("confirmed");
     expect(confirmation.appointment_id).toBeTruthy();
-    expect(confirmation.appointment_ids).toContain(confirmation.appointment_id);
+    expect(confirmation.appointment_ids).toEqual([confirmation.appointment_id]);
     expect(confirmation.calendar_links).not.toBeNull();
 
     const dialog = page.getByRole("dialog", { name: "Ready for your calendar" });

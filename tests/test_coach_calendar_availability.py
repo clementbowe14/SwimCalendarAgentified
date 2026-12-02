@@ -84,6 +84,13 @@ def _request_booking_state():
         )
 
 
+def _mark_request_weekly() -> None:
+    with db.SessionLocal.begin() as session:
+        lesson = session.query(LessonRequestDB).filter_by(request_token="req_sofia_pending_0820").one()
+        lesson.recurrence = "weekly"
+        lesson.recurrence_count = 2
+
+
 @pytest.mark.parametrize("action", ["confirm", "approve"])
 def test_confirmation_refuses_busy_calendar_without_booking(connected_calendar, monkeypatch, action):
     def query(*, instructor_id, window_start, window_end):
@@ -167,14 +174,14 @@ def test_confirmation_verifies_the_routing_calendar_window(connected_calendar, m
     )
     acquire = api_services._acquire_confirmation_locks
 
-    def change_after_calendar_check(session, instructor_id, occurrences):
+    def change_after_calendar_check(session, instructor_id, slot_start):
         if anchor_change is not None:
             with db.SessionLocal.begin() as writer:
                 if anchor_change == "added":
                     write_anchor(writer)
                 else:
                     writer.delete(writer.get(AppointmentDB, "before-shift-route"))
-        return acquire(session, instructor_id, occurrences)
+        return acquire(session, instructor_id, slot_start)
 
     monkeypatch.setattr(api_services, "_acquire_confirmation_locks", change_after_calendar_check)
     response = connected_calendar.post(f"{REQUEST_PATH}/confirm")
@@ -193,28 +200,18 @@ def test_confirmation_verifies_the_routing_calendar_window(connected_calendar, m
         assert _request_booking_state()[:2] == ("confirmed", 1)
 
 
-def test_confirmation_checks_later_week_before_booking_series(connected_calendar, monkeypatch):
-    with db.SessionLocal.begin() as session:
-        lesson = session.query(LessonRequestDB).filter_by(request_token="req_sofia_pending_0820").one()
-        lesson.recurrence = "weekly"
-        lesson.recurrence_count = 2
-    days = []
-
-    def query(*, instructor_id, window_start, window_end):
-        assert instructor_id == "inst_001"
-        days.append(window_start.date().isoformat())
-        busy = (CalendarBusyInterval(window_start, window_end),) if len(days) == 2 else ()
-        return CalendarBusySnapshot("verified", busy)
-
-    monkeypatch.setattr(
-        GoogleCalendarBusySourceFactory, "create_for", lambda *_: SimpleNamespace(query_busy_periods=query)
-    )
+@pytest.mark.parametrize("action", ["confirm", "approve"])
+def test_confirmation_refuses_pending_weekly_request_before_calendar(connected_calendar, monkeypatch, action):
+    _mark_request_weekly()
+    build_source = Mock(side_effect=AssertionError("A weekly request reached the external calendar"))
+    monkeypatch.setattr(coach_routes, "_google_calendar_availability_source", build_source)
     before = _request_booking_state()
 
-    response = connected_calendar.post(f"{REQUEST_PATH}/confirm")
+    response = connected_calendar.post(f"{REQUEST_PATH}/{action}")
 
-    assert response.status_code == 409, response.text
-    assert days == ["2026-08-20", "2026-08-27"]
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["code"] == "UNSUPPORTED_RECURRENCE"
+    build_source.assert_not_called()
     assert _request_booking_state() == before
 
 
@@ -270,47 +267,28 @@ def test_confirmation_replays_if_another_attempt_commits_during_calendar_timeout
     assert _request_booking_state()[:2] == ("confirmed", 1)
 
 
-def test_confirmation_validates_the_persisted_duration_across_fall_dst(connected_calendar, monkeypatch):
-    with db.SessionLocal.begin() as session:
-        provider = session.get(InstructorDB, "inst_001")
-        provider.timezone = "America/New_York"
-        provider.base_address = provider.service_address
-        provider.base_lat = provider.service_lat
-        provider.base_lng = provider.service_lng
-        sunday = next(hours for hours in provider.working_hours if hours.weekday == 6)
-        sunday.enabled = True
-        sunday.start_time = "00:00"
-        sunday.end_time = "04:00"
-        lesson = session.query(LessonRequestDB).filter_by(request_token="req_sofia_pending_0820").one()
-        lesson.recurrence = "weekly"
-        lesson.recurrence_count = 2
-        lesson.duration_mins = 120
-        lesson.location_type = "facility"
-        lesson.client_address = provider.service_address
-        lesson.lat = provider.service_lat
-        lesson.lng = provider.service_lng
-        lesson.requested_date = datetime(2026, 10, 25).date()
-        lesson.slot_start = datetime(2026, 10, 25, 4, 30)
-        lesson.slot_end = datetime(2026, 10, 25, 6, 30)
+@pytest.mark.parametrize("action", ["confirm", "approve"])
+def test_confirmation_rechecks_recurrence_under_request_lock(connected_calendar, monkeypatch, action):
+    def mark_weekly_during_preflight(**kwargs):
+        _mark_request_weekly()
+        return CalendarBusySnapshot("verified", ())
 
-    def query(*, instructor_id, window_start, window_end):
-        busy = ()
-        if window_start.month == 11:
-            busy = (CalendarBusyInterval(
-                datetime(2026, 11, 1, 7, tzinfo=timezone.utc),
-                datetime(2026, 11, 1, 7, 15, tzinfo=timezone.utc),
-            ),)
-        return CalendarBusySnapshot("verified", busy)
-
+    query = Mock(side_effect=mark_weekly_during_preflight)
     monkeypatch.setattr(
         GoogleCalendarBusySourceFactory, "create_for", lambda *_: SimpleNamespace(query_busy_periods=query)
     )
     before = _request_booking_state()
 
-    response = connected_calendar.post(f"{REQUEST_PATH}/confirm")
+    response = connected_calendar.post(f"{REQUEST_PATH}/{action}")
 
-    assert response.status_code == 409, response.text
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["code"] == "UNSUPPORTED_RECURRENCE"
+    query.assert_called_once_with(instructor_id="inst_001", window_start=WINDOW_START, window_end=WINDOW_END)
     assert _request_booking_state() == before
+    with db.SessionLocal() as session:
+        lesson = session.query(LessonRequestDB).filter_by(request_token="req_sofia_pending_0820").one()
+        assert lesson.recurrence == "weekly"
+        assert lesson.validation_failure_code is None
 
 
 def test_availability_requires_auth_before_building_calendar_source(monkeypatch):

@@ -294,12 +294,11 @@ def test_returns_actionable_empty_outcomes_without_searching_irrelevant_days(pro
     {"end_date": "2026-11-23"},
     {"end_date": "2026-12-08"},
     {"limit": 49},
-    {"recurrence": "weekly"},
     {"is_instructor_facility": False},
     {"windows": [{"days": ["thursday"], "start_time": "15:00", "end_time": "14:00"}]},
     {"windows": [{"days": ["thursday"], "start_time": "09:0٠", "end_time": "10:00"}]},
 ])
-def test_validates_range_filters_and_one_time_scope(provider, changes):
+def test_validates_range_filters(provider, changes):
     response = provider.post(PATH, json={**REQUEST, **changes})
     assert response.status_code == 422, response.text
     assert response.json()["error"]["code"] == "VALIDATION_ERROR"

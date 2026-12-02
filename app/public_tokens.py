@@ -7,7 +7,7 @@ from uuid import uuid4
 from app import db, timezones
 from app.api_errors import (
     ApiException, CalendarAvailabilityUnavailable, IdempotencyConflict, InviteExpired, InviteNotFound,
-    LessonRequestExpired, LessonRequestNotFound, SlotOfferNotFound,
+    LessonRequestExpired, LessonRequestNotFound, SlotOfferNotFound, UnsupportedRecurrence,
 )
 from app.config import demo_data_access_enabled_from_env
 from app.models import ClientDB, InstructorDB, InviteSlotOfferDB, InviteTokenDB, LessonRequestDB, ProviderAccountDB
@@ -121,6 +121,8 @@ def require_active_search_offer(session, invite_token: str, instructor_id: str, 
     )
     if offer is None or offer.expires_at <= datetime.utcnow():
         raise SlotOfferNotFound()
+    if offer.recurrence != "single":
+        raise UnsupportedRecurrence()
     return offer
 
 
@@ -157,17 +159,11 @@ def create_lesson_request(
     lat: float,
     lng: float,
     idempotency_key: Optional[str] = None,
-    recurrence: str = "single",
-    recurrence_count: int = 1,
     original_slot_offer_id: Optional[str] = None,
     expires_at: Optional[datetime] = None,
 ) -> LessonRequestRecord:
     selected_slot_start = timezones.to_utc_storage(selected_slot_start)
     selected_slot_end = timezones.to_utc_storage(selected_slot_end)
-    if recurrence == "single":
-        recurrence_count = 1
-    elif recurrence_count < 1:
-        recurrence_count = 4
     session = db.SessionLocal()
     request = None
     try:
@@ -210,8 +206,8 @@ def create_lesson_request(
             lng=lng,
             status="pending",
             idempotency_key=idempotency_key,
-            recurrence=recurrence,
-            recurrence_count=recurrence_count,
+            recurrence="single",
+            recurrence_count=1,
             submitted_slot_offer_id=original_slot_offer_id,
             original_slot_offer_id=original_slot_offer_id,
             client_availability_windows=offer.client_availability_windows if offer is not None else None,

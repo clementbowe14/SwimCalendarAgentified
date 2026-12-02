@@ -173,10 +173,10 @@ def test_redemption_rechecks_invite_and_offer_before_writing(api_client, monkeyp
     result = api_client.post(RANGE_PATH, json={**RANGE_PAYLOAD, "limit": 1})
     assert result.status_code == 200, result.text
     slot_id = result.json()["slots"][0]["id"]
-    validate_occurrences = client_invites._validate_offer_occurrences
+    validate_start = client_invites._validate_offer_start
 
     def validate_then_change(*args):
-        location = validate_occurrences(*args)
+        location = validate_start(*args)
         now = datetime.utcnow()
         with db.SessionLocal.begin() as session:
             if change == "offer_expired":
@@ -189,7 +189,7 @@ def test_redemption_rechecks_invite_and_offer_before_writing(api_client, monkeyp
                     invite.expires_at = now
         return location
 
-    monkeypatch.setattr(client_invites, "_validate_offer_occurrences", validate_then_change)
+    monkeypatch.setattr(client_invites, "_validate_offer_start", validate_then_change)
     key = "range-selected-slot-invite-liveness"
     response = api_client.post(f"/api/public/client-invites/{INVITE}/lesson-requests", json={
         "slot_id": slot_id, "idempotency_key": key,
@@ -427,7 +427,7 @@ def test_legacy_weekly_search_gives_a_one_time_recovery_without_creating_offers(
     assert response.status_code == 400
     assert response.json()["error"] == {
         "code": "UNSUPPORTED_RECURRENCE",
-        "message": "Weekly availability search is unavailable. Choose One time and try again.",
+        "message": "Choose one appointment time and try again.",
     }
     factory.assert_not_called()
     with db.SessionLocal() as session:

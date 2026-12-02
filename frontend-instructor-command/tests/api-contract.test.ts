@@ -631,10 +631,10 @@ test("HTTP instructor adapter maps prototype availability requests onto the coac
   );
 });
 
-test("HTTP instructor adapter uses canonical confirmation and preserves returned occurrence IDs", async () => {
+test("HTTP instructor adapter preserves historical occurrence IDs on confirmation replay", async () => {
   const calls: FetchCall[] = [];
   const api = new HttpInstructorCommandApi("http://api.test/api");
-  const calendarLinks = calendarLinksContract("app_request_1");
+  const calendarLinks = calendarLinksContract("app_request_1", true);
   const emailDelivery = emailDeliveryContract({ id: "delivery-confirm-1", status: "queued" });
 
   await withMockFetch(calls, async () =>
@@ -679,11 +679,13 @@ test("HTTP instructor adapter posts the exact selected-alternative confirmation 
       email_delivery: emailDeliveryContract({ id: "delivery-confirm-1", status: "queued" }),
     }),
     async () => {
-      await api.confirmRequest("request/one", "alternative/selected");
+      const confirmation = await api.confirmRequest("request/one", "alternative/selected");
 
       assert.equal(calls[0].url, "http://api.test/api/coach/lesson-requests/request%2Fone/confirm");
       assert.equal(calls[0].init?.method, "POST");
       assert.deepEqual(JSON.parse(String(calls[0].init?.body)), { slot_id: "alternative/selected" });
+      assert.deepEqual(confirmation.appointment_ids, [confirmation.appointment_id]);
+      assert.equal(confirmation.calendar_links?.google_events.length, 1);
       await api.confirmRequest("request/one", "alternative/selected", "alternative/selected");
       assert.deepEqual(JSON.parse(String(calls[1].init?.body)), {
         slot_id: "alternative/selected",
@@ -819,7 +821,7 @@ test("Google Calendar Settings sends the encoded instructor precondition on each
 test("HTTP instructor adapter reads handoff by exact appointment and downloads authenticated ICS", async () => {
   const calls: FetchCall[] = [];
   const api = new HttpInstructorCommandApi("http://api.test/api");
-  const links = calendarLinksContract("app/direct one");
+  const links = calendarLinksContract("app/direct one", true);
 
   await withMockFetch(
     calls,
@@ -834,6 +836,7 @@ test("HTTP instructor adapter reads handoff by exact appointment and downloads a
       const read = await api.getAppointmentCalendarLinks("app/direct one");
       const blob = await api.downloadCalendarIcs(read.ics);
 
+      assert.deepEqual(read, links);
       assert.equal(calls[0].url, "http://api.test/api/coach/appointments/app%2Fdirect%20one/calendar-links");
       assert.equal(calls[1].url, "http://api.test/api/coach/appointments/app%2Fdirect%20one/calendar.ics");
       assert.equal(calls[0].init?.credentials, "include");
@@ -1052,18 +1055,18 @@ function authSessionContract(): InstructorAuthSession {
   };
 }
 
-function calendarLinksContract(anchor: string) {
+function calendarLinksContract(anchor: string, historical = false) {
   const path = `/api/coach/appointments/${encodeURIComponent(anchor)}/calendar.ics`;
   const google = "https://calendar.google.com/calendar/render?action=TEMPLATE";
-  return {
-    google,
-    google_events: [
-      { start_iso: "2026-08-29T17:30:00Z", end_iso: "2026-08-29T18:15:00Z", url: `${google}&dates=one` },
-      { start_iso: "2026-09-05T17:30:00Z", end_iso: "2026-09-05T18:15:00Z", url: `${google}&dates=two` },
-    ],
-    apple: path,
-    ics: path,
-  };
+  const google_events = [
+    { start_iso: "2026-08-29T17:30:00Z", end_iso: "2026-08-29T18:15:00Z", url: `${google}&dates=one` },
+  ];
+  if (historical) {
+    google_events.push({
+      start_iso: "2026-09-05T17:30:00Z", end_iso: "2026-09-05T18:15:00Z", url: `${google}&dates=two`,
+    });
+  }
+  return { google, google_events, apple: path, ics: path };
 }
 
 function emailDeliveryContract(

@@ -430,12 +430,11 @@ export class MockInstructorCommandApi implements InstructorCommandApi {
 
   async bookLesson(payload: BookLessonPayload): Promise<BookLessonResponse> {
     const appointment_id = `appt_${payload.client_id}_${payload.start_time_iso.replace(/[^0-9]/g, "").slice(0, 12)}`;
-    const calendar_links = mockCalendarLinks(appointment_id, [
-      {
-        startIso: payload.start_time_iso,
-        endIso: addMinutes(payload.start_time_iso, payload.duration_mins),
-      },
-    ]);
+    const calendar_links = mockCalendarLinks(
+      appointment_id,
+      payload.start_time_iso,
+      addMinutes(payload.start_time_iso, payload.duration_mins),
+    );
     this.calendarHandoffs.set(appointment_id, calendar_links);
     return {
       success: true,
@@ -512,20 +511,10 @@ export class MockInstructorCommandApi implements InstructorCommandApi {
       requested_slot: clone(selectedSlot),
       status: "approved",
     }));
-    const occurrenceStarts = requestId === "req_sofia_0827"
-      ? [updated.requested_slot.start_time, addDays(updated.requested_slot.start_time, 7)]
-      : [updated.requested_slot.start_time];
-    const appointment_ids = occurrenceStarts.map((_, index) => `appt_${requestId}_${index + 1}`);
-    const calendar_links = mockCalendarLinks(
-      appointment_ids[0],
-      occurrenceStarts.map((startIso) => ({
-        startIso,
-        endIso: addMinutes(startIso, minutesBetweenIso(updated.requested_slot.start_time, updated.requested_slot.end_time)),
-      })),
-    );
-    for (const appointmentId of appointment_ids) {
-      this.calendarHandoffs.set(appointmentId, calendar_links);
-    }
+    const appointment_id = `appt_${requestId}_1`;
+    const { start_time, end_time } = updated.requested_slot;
+    const calendar_links = mockCalendarLinks(appointment_id, start_time, end_time);
+    this.calendarHandoffs.set(appointment_id, calendar_links);
     const deliveryId = `delivery_confirmation_${requestId}`;
     const existingDelivery = this.currentSnapshot.email_deliveries.find((delivery) => delivery.id === deliveryId);
     const email_delivery = existingDelivery ?? {
@@ -550,8 +539,8 @@ export class MockInstructorCommandApi implements InstructorCommandApi {
     const response: CoachLessonRequestConfirmResponse = {
       id: requestId,
       status: "confirmed",
-      appointment_id: appointment_ids[0],
-      appointment_ids,
+      appointment_id,
+      appointment_ids: [appointment_id],
       message: "Lesson request is confirmed.",
       calendar_links,
       email_delivery: clone(email_delivery),
@@ -1698,12 +1687,6 @@ function addMinutes(isoDateTime: string, minutes: number): string {
   return `${year}-${month}-${day}T${nextHour}:${nextMinute}:${nextSecond}`;
 }
 
-function addDays(isoDateTime: string, days: number): string {
-  const date = new Date(`${isoDateTime}${hasTimezone(isoDateTime) ? "" : "Z"}`);
-  date.setUTCDate(date.getUTCDate() + days);
-  return date.toISOString().replace(/\.000Z$/, "");
-}
-
 function minutesBetweenIso(startIso: string, endIso: string): number {
   const start = new Date(`${startIso}${hasTimezone(startIso) ? "" : "Z"}`);
   const end = new Date(`${endIso}${hasTimezone(endIso) ? "" : "Z"}`);
@@ -1718,29 +1701,20 @@ function mockUtcIso(value: string): string {
   return new Date(`${value}${hasTimezone(value) ? "" : "Z"}`).toISOString();
 }
 
-function mockCalendarLinks(
-  anchorAppointmentId: Id,
-  occurrences: Array<{ startIso: string; endIso: string }>,
-): CalendarLinks {
-  const google_events = occurrences.map((occurrence) => {
-    const start = mockUtcIso(occurrence.startIso);
-    const end = mockUtcIso(occurrence.endIso);
-    const query = new URLSearchParams({
-      action: "TEMPLATE",
-      text: "Appointment",
-      dates: `${start.replace(/[-:]/g, "").replace(".000", "")}/${end.replace(/[-:]/g, "").replace(".000", "")}`,
-      details: "Confirmed appointment.",
-    });
-    return {
-      start_iso: start,
-      end_iso: end,
-      url: `https://calendar.google.com/calendar/render?${query.toString()}`,
-    };
+function mockCalendarLinks(appointmentId: Id, startIso: string, endIso: string): CalendarLinks {
+  const start = mockUtcIso(startIso);
+  const end = mockUtcIso(endIso);
+  const query = new URLSearchParams({
+    action: "TEMPLATE",
+    text: "Appointment",
+    dates: `${start.replace(/[-:]/g, "").replace(".000", "")}/${end.replace(/[-:]/g, "").replace(".000", "")}`,
+    details: "Confirmed appointment.",
   });
-  const download = `/api/coach/appointments/${encodeURIComponent(anchorAppointmentId)}/calendar.ics`;
+  const google = `https://calendar.google.com/calendar/render?${query.toString()}`;
+  const download = `/api/coach/appointments/${encodeURIComponent(appointmentId)}/calendar.ics`;
   return {
-    google: google_events[0].url,
-    google_events,
+    google,
+    google_events: [{ start_iso: start, end_iso: end, url: google }],
     apple: download,
     ics: download,
   };

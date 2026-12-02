@@ -461,24 +461,17 @@ def test_current_policy_rejects_stale_legacy_public_request(
     assert response.json()["error"]["code"] == "SCHEDULING_CONFLICT"
 
 
-@pytest.mark.parametrize("recurrence", ["single", "weekly"])
 def test_current_policy_rejects_stale_canonical_offer_selection(
     authenticated_api_client: TestClient,
-    recurrence: str,
 ):
     slot = _policy_sensitive_canonical_slot(authenticated_api_client)
-    if recurrence == "weekly":
-        with db.SessionLocal.begin() as session:
-            offer = session.get(InviteSlotOfferDB, slot["id"])
-            offer.recurrence = "weekly"
-            offer.recurrence_count = 4
     _set_all_tier_minutes(authenticated_api_client, 240)
 
     response = authenticated_api_client.post(
         "/api/public/client-invites/invite_sofia_0826/lesson-requests",
         json={
             "slot_id": slot["id"],
-            "idempotency_key": f"issue47-stale-{recurrence}-offer",
+            "idempotency_key": "issue47-stale-single-offer",
         },
     )
 

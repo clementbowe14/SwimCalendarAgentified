@@ -11,6 +11,7 @@ from pydantic import (
 )
 
 from app import timezones
+from app.api_errors import UnsupportedRecurrence
 from app.models import SlotFeasibilityEvidence
 
 
@@ -907,7 +908,19 @@ class CoachCommandCenterSnapshot(BaseModel):
     scheduling_policy: CoachSchedulingPolicyResponse
 
 
-class AvailabilitySearchRequest(BaseModel):
+class OneTimeBookingRequest(BaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def validate_legacy_recurrence(cls, values: object) -> object:
+        legacy_fields = {"recurrence", "recurrence_count"}
+        if not isinstance(values, dict) or legacy_fields.isdisjoint(values):
+            return values
+        if values.get("recurrence", "single") != "single" or values.get("recurrence_count", 1) not in (1, "1"):
+            raise UnsupportedRecurrence()
+        return {key: value for key, value in values.items() if key not in legacy_fields}
+
+
+class AvailabilitySearchRequest(OneTimeBookingRequest):
     client_name: str = Field(min_length=1, max_length=120)
     client_address: str = Field(min_length=1, max_length=300)
     requested_date: date
@@ -943,7 +956,7 @@ PILOT_AVAILABILITY_DAYS = 14
 AvailabilityEmptyReason = Literal["no_working_hours", "outside_client_windows", "no_safe_slots"]
 
 
-class OneTimeAvailabilityCriteria(BaseModel):
+class OneTimeAvailabilityCriteria(OneTimeBookingRequest):
     model_config = ConfigDict(extra="forbid")
 
     start_date: date | None = None
@@ -1006,7 +1019,7 @@ class ClientInviteCalendarLinks(BaseModel):
     ics: str
 
 
-class CoachBookLessonRequest(BaseModel):
+class CoachBookLessonRequest(OneTimeBookingRequest):
     client_id: Optional[str] = Field(default=None, min_length=1, max_length=120)
     client_name: str = Field(min_length=1, max_length=120)
     client_address: str = Field(min_length=1, max_length=300)
@@ -1041,13 +1054,13 @@ class CoachLessonRequestConfirmResponse(BaseModel):
     email_delivery: Optional[CoachEmailDeliveryResponse] = None
 
 
-class CoachLessonRequestConfirmRequest(BaseModel):
+class CoachLessonRequestConfirmRequest(OneTimeBookingRequest):
     slot_id: Optional[str] = Field(default=None, min_length=1, max_length=160)
     expected_requested_slot_id: Optional[str] = Field(default=None, min_length=1, max_length=160)
     idempotency_key: Optional[str] = Field(default=None, min_length=8, max_length=160)
 
 
-class CoachLessonRequestAlternativesRequest(BaseModel):
+class CoachLessonRequestAlternativesRequest(OneTimeBookingRequest):
     slot_ids: list[Annotated[str, Field(min_length=1, max_length=160)]] = Field(min_length=1, max_length=5)
     message: Optional[str] = Field(default=None, max_length=500)
 
@@ -1075,7 +1088,7 @@ class PublicInviteResponse(BaseModel):
     expires_at: datetime
 
 
-class PublicAvailabilitySearchRequest(BaseModel):
+class PublicAvailabilitySearchRequest(OneTimeBookingRequest):
     client_name: str = Field(min_length=1, max_length=120)
     client_address: str = Field(min_length=1, max_length=300)
     requested_date: date
@@ -1091,7 +1104,7 @@ class PublicAvailabilitySearchResponse(BaseModel):
     available_slots: list[PublicTimeSlotResponse]
 
 
-class PublicLessonRequestCreate(BaseModel):
+class PublicLessonRequestCreate(OneTimeBookingRequest):
     client_name: str = Field(min_length=1, max_length=120)
     client_address: str = Field(min_length=1, max_length=300)
     requested_date: date
@@ -1202,7 +1215,7 @@ class ClientInviteAvailabilityWindow(BaseModel):
     end_time: str
 
 
-class ClientInviteAvailabilityRequest(BaseModel):
+class ClientInviteAvailabilityRequest(OneTimeBookingRequest):
     model_config = ConfigDict(extra="ignore")
 
     invite_token: Optional[str] = None
@@ -1212,9 +1225,6 @@ class ClientInviteAvailabilityRequest(BaseModel):
     location: ClientInviteLocation
     requested_date: date
     duration_mins: int = Field(default=60, ge=15, le=240, multiple_of=15)
-    recurrence: Literal["single", "weekly"] = Field(
-        default="single", description="New single-day searches use single. Weekly returns UNSUPPORTED_RECURRENCE.",
-    )
     windows: list[ClientInviteAvailabilityWindow] = Field(default_factory=list)
 
 
@@ -1252,7 +1262,7 @@ class ClientInviteAvailabilityResponse(BaseModel):
     unavailable_windows: list[ClientInviteUnavailableWindow]
 
 
-class ClientInviteLessonRequestCreate(BaseModel):
+class ClientInviteLessonRequestCreate(OneTimeBookingRequest):
     slot_id: str = Field(min_length=1, max_length=120)
     idempotency_key: Optional[str] = Field(default=None, min_length=8, max_length=160)
 
@@ -1287,7 +1297,7 @@ class ClientInviteLessonRequestResponse(BaseModel):
     confirmation: Optional[ClientInviteLessonConfirmation] = None
 
 
-class ClientInviteAlternativeSelectionRequest(BaseModel):
+class ClientInviteAlternativeSelectionRequest(OneTimeBookingRequest):
     slot_id: str = Field(min_length=1, max_length=160)
     idempotency_key: Optional[str] = Field(default=None, min_length=8, max_length=160)
 
