@@ -1421,22 +1421,22 @@ def confirm_coach_lesson_request(
             )
         if lesson_request.status not in {"pending", "alternatives_sent"}:
             raise InvalidSchedulingRequest("Only pending lesson requests can be confirmed.")
+        _require_one_time_booking(lesson_request.recurrence)
         if calendar_check_failed:
             _raise_calendar_availability_unavailable()
 
         _require_coach_provider_setup(lesson_request.instructor_id)
-        explicit_offer = _resolve_confirm_offer(session, lesson_request, request.slot_id)
-        if explicit_offer is not None:
-            _apply_offer_to_request(lesson_request, explicit_offer)
-        confirmed_alternative = explicit_offer or _selected_alternative_offer(session, lesson_request)
-        occurrences = _request_occurrences(lesson_request)
-        _acquire_confirmation_locks(session, lesson_request.instructor_id, occurrences)
+        confirmed_alternative = _resolve_confirm_offer(session, lesson_request, request.slot_id)
+        # An omitted slot confirms the persisted request time.
+        if request.slot_id is not None and confirmed_alternative is not None:
+            _apply_offer_to_request(lesson_request, confirmed_alternative)
+        _acquire_confirmation_locks(session, lesson_request.instructor_id, lesson_request.slot_start)
 
         policy = load_buffer_policy(instructor_id, operation="confirm_lesson_request")
         try:
             try:
                 _validate_current_facility_request(lesson_request)
-                location = _validate_occurrences(lesson_request, occurrences, policy, calendar_busy_source=calendar)
+                location = _validate_confirmation_slot(lesson_request, policy, calendar_busy_source=calendar)
             except SchedulingConflict:
                 _lock_confirmation_calendar(session, calendar)
                 raise
@@ -1450,7 +1450,7 @@ def confirm_coach_lesson_request(
             ):
                 raise SchedulingConflict("The selected time has already started. Offer new times.")
             lesson_request.lat, lesson_request.lng = location.lat, location.lng
-            appointments = _insert_occurrence_appointments(session, lesson_request, occurrences)
+            appointment = _insert_confirmation_appointment(session, lesson_request)
             # Force database overlap and integrity checks while they can still
             # be translated into the canonical scheduling-conflict contract.
             session.flush()
@@ -1482,7 +1482,7 @@ def confirm_coach_lesson_request(
         lesson_request.validation_failed_at = None
         lesson_request.updated_at = now
         from app.notifications import enqueue_confirmation
-        enqueue_confirmation(session, lesson_request, appointments)
+        enqueue_confirmation(session, lesson_request, [appointment])
         email_delivery = coach_email_delivery_for_request(
             session,
             instructor_id,
@@ -1498,7 +1498,7 @@ def confirm_coach_lesson_request(
         ):
             raise InvalidSchedulingRequest("The selected confirmation slot is not valid for this request.")
         session.commit()
-        appointment_ids = [appointment.id for appointment in appointments]
+        appointment_ids = [appointment.id]
         return _lesson_request_confirmation_response(
             lesson_request,
             appointment_ids,
@@ -1552,14 +1552,14 @@ def _prepare_confirmation_calendar(
             return _ConfirmationCalendar(instructor_id, {})
         if lesson_request.status not in {"pending", "alternatives_sent"}:
             raise InvalidSchedulingRequest("Only pending lesson requests can be confirmed.")
+        _require_one_time_booking(lesson_request.recurrence)
         provider = _require_coach_provider_setup(instructor_id)
         offer = _resolve_confirm_offer(session, lesson_request, request.slot_id)
-        if offer is not None:
-            session.expunge(lesson_request)
-            _apply_offer_to_request(lesson_request, offer)
-        occurrences = _request_occurrences(lesson_request, timezone_name=provider.timezone)
-        dates = {timezones.storage_to_local(start, provider.timezone).date() for start, _ in occurrences}
-        windows = _calendar_windows_for_dates(session, provider, dates)
+        slot_start = lesson_request.slot_start
+        if request.slot_id is not None and offer is not None:
+            slot_start = offer.slot_start
+        local_date = timezones.storage_to_local(slot_start, provider.timezone).date()
+        windows = _calendar_windows_for_dates(session, provider, {local_date})
     return _read_confirmation_calendar(instructor_id, windows, build_calendar_source)
 
 
@@ -1612,8 +1612,7 @@ def search_coach_lesson_request_alternatives(
         with availability_search_session(deadline) as session:
             lesson_request = _load_request_for_alternatives(session, instructor_id, request_token)
             invite = require_active_lesson_request_invite(session, lesson_request)
-            if lesson_request.recurrence != "single":
-                raise UnsupportedRecurrence()
+            _require_one_time_booking(lesson_request.recurrence)
             windows = _request_client_availability(session, lesson_request, invite.client_id)
             try:
                 criteria = OneTimeAvailabilityCriteria(
@@ -1679,6 +1678,7 @@ def _save_alternative_candidates(
         if lesson_request.updated_at != snapshot_updated_at:
             raise SchedulingConflict("The request changed. Refresh it and find new times.")
         invite = require_active_lesson_request_invite(session, lesson_request, lock=True)
+        _require_one_time_booking(lesson_request.recurrence)
         if _request_client_availability(session, lesson_request, invite.client_id, lock=True) != windows:
             raise _client_availability_changed()
         if location.is_instructor_facility and (
@@ -1749,6 +1749,7 @@ def request_alternatives_for_coach_lesson_request(
     try:
         lesson_request = _load_request_for_alternatives(session, instructor_id, request_token, lock=True)
         require_active_lesson_request_invite(session, lesson_request)
+        _require_one_time_booking(lesson_request.recurrence)
         provider = _require_coach_provider_setup(lesson_request.instructor_id)
         policy = load_buffer_policy(
             lesson_request.instructor_id,
@@ -1790,6 +1791,7 @@ def _prepare_alternative_publish_calendar(
         with db.SessionLocal() as session:
             lesson_request = _load_request_for_alternatives(session, instructor_id, request_token)
             invite = require_active_lesson_request_invite(session, lesson_request)
+            _require_one_time_booking(lesson_request.recurrence)
             provider = _require_coach_provider_setup(instructor_id)
             offers = _load_alternative_candidates(session, lesson_request, slot_ids)
             # Legacy same-day offers keep their previous behavior.
@@ -1910,6 +1912,11 @@ def _is_request_expired(lesson_request: LessonRequestDB) -> bool:
     return lesson_request.status not in {"confirmed"} and lesson_request.expires_at <= datetime.utcnow()
 
 
+def _require_one_time_booking(recurrence: str) -> None:
+    if recurrence != "single":
+        raise UnsupportedRecurrence()
+
+
 def _instructor_timezone(instructor_id: str) -> str:
     instructor = db.get_instructor_info(instructor_id)
     if instructor is None or not instructor.timezone or not instructor.timezone.strip():
@@ -1946,82 +1953,35 @@ def _resolve_confirm_offer(
     lesson_request: LessonRequestDB,
     slot_id: Optional[str],
 ) -> Optional[InviteSlotOfferDB]:
-    if slot_id is None:
+    offer_id = lesson_request.original_slot_offer_id if slot_id is None else slot_id
+    if offer_id is None:
         return None
-    offer = (
-        session.query(InviteSlotOfferDB)
-        .filter(
-            InviteSlotOfferDB.id == slot_id,
-            InviteSlotOfferDB.lesson_request_id == lesson_request.id,
-            InviteSlotOfferDB.invite_token == lesson_request.invite_token,
-            InviteSlotOfferDB.instructor_id == lesson_request.instructor_id,
-            InviteSlotOfferDB.offer_kind == "alternative",
+    query = session.query(InviteSlotOfferDB).filter(
+        InviteSlotOfferDB.id == offer_id,
+        InviteSlotOfferDB.lesson_request_id == lesson_request.id,
+        InviteSlotOfferDB.invite_token == lesson_request.invite_token,
+        InviteSlotOfferDB.instructor_id == lesson_request.instructor_id,
+        InviteSlotOfferDB.offer_kind == "alternative",
+    )
+    if slot_id is not None:
+        query = query.filter(
             (
-                (
-                    InviteSlotOfferDB.notified_at.is_not(None)
-                    & (lesson_request.status == "alternatives_sent")
-                    & (InviteSlotOfferDB.notified_at == lesson_request.alternatives_sent_at)
-                    & (InviteSlotOfferDB.expires_at > datetime.utcnow())
-                )
-                | (
-                    (InviteSlotOfferDB.id == lesson_request.original_slot_offer_id)
-                    & (lesson_request.status in {"pending", "alternatives_sent"})
-                )
-            ),
+                InviteSlotOfferDB.notified_at.is_not(None)
+                & (lesson_request.status == "alternatives_sent")
+                & (InviteSlotOfferDB.notified_at == lesson_request.alternatives_sent_at)
+                & (InviteSlotOfferDB.expires_at > datetime.utcnow())
+            )
+            | (
+                (InviteSlotOfferDB.id == lesson_request.original_slot_offer_id)
+                & (lesson_request.status in {"pending", "alternatives_sent"})
+            )
         )
-        .first()
-    )
-    if offer is None:
+    offer = query.first()
+    if offer is None and slot_id is not None:
         raise InvalidSchedulingRequest("The selected confirmation slot is not valid for this request.")
+    if offer is not None:
+        _require_one_time_booking(offer.recurrence)
     return offer
-
-
-def _selected_alternative_offer(
-    session,
-    lesson_request: LessonRequestDB,
-) -> Optional[InviteSlotOfferDB]:
-    if lesson_request.original_slot_offer_id is None:
-        return None
-    return (
-        session.query(InviteSlotOfferDB)
-        .filter(
-            InviteSlotOfferDB.id == lesson_request.original_slot_offer_id,
-            InviteSlotOfferDB.lesson_request_id == lesson_request.id,
-            InviteSlotOfferDB.invite_token == lesson_request.invite_token,
-            InviteSlotOfferDB.instructor_id == lesson_request.instructor_id,
-            InviteSlotOfferDB.offer_kind == "alternative",
-        )
-        .first()
-    )
-
-
-def _request_occurrences(
-    lesson_request: LessonRequestDB,
-    *,
-    timezone_name: str | None = None,
-) -> list[tuple[datetime, datetime]]:
-    if lesson_request.recurrence != "weekly":
-        return [(lesson_request.slot_start, lesson_request.slot_end)]
-    timezone_name = timezone_name or _instructor_timezone(lesson_request.instructor_id)
-    base_local_start = timezones.storage_to_local(lesson_request.slot_start, timezone_name).replace(tzinfo=None)
-    base_local_end = timezones.storage_to_local(lesson_request.slot_end, timezone_name).replace(tzinfo=None)
-    occurrences: list[tuple[datetime, datetime]] = []
-    for index in range(lesson_request.recurrence_count):
-        local_start = base_local_start + timedelta(days=7 * index)
-        local_end = base_local_end + timedelta(days=7 * index)
-        try:
-            start = timezones.validate_local_datetime(local_start, timezone_name)
-            end = timezones.validate_local_datetime(local_end, timezone_name)
-        except (
-            timezones.AmbiguousLocalTimeError,
-            timezones.NonexistentLocalTimeError,
-        ) as exc:
-            raise SchedulingConflict(
-                "The recurring lesson crosses an unavailable local time. "
-                "Send the client new times."
-            ) from exc
-        occurrences.append((timezones.to_utc_storage(start), timezones.to_utc_storage(end)))
-    return occurrences
 
 
 def _apply_offer_to_request(lesson_request: LessonRequestDB, offer: InviteSlotOfferDB) -> None:
@@ -2041,24 +2001,21 @@ def _apply_offer_to_request(lesson_request: LessonRequestDB, offer: InviteSlotOf
 def _acquire_confirmation_locks(
     session,
     instructor_id: str,
-    occurrences: list[tuple[datetime, datetime]],
+    slot_start: datetime,
 ) -> None:
     if session.bind is None or session.bind.dialect.name != "postgresql":
         return
     timezone_name = _instructor_timezone(instructor_id)
-    local_dates = set()
-    for start, _ in occurrences:
-        local_date = timezones.storage_to_local(start, timezone_name).date()
-        local_dates.update({local_date - timedelta(days=1), local_date, local_date + timedelta(days=1)})
-    for local_date in sorted(local_dates):
-        raw = f"{instructor_id}:{local_date.isoformat()}".encode("utf-8")
+    local_date = timezones.storage_to_local(slot_start, timezone_name).date()
+    for offset in (-1, 0, 1):
+        lock_date = local_date + timedelta(days=offset)
+        raw = f"{instructor_id}:{lock_date.isoformat()}".encode("utf-8")
         key = int.from_bytes(hashlib.sha256(raw).digest()[:8], "big", signed=True)
         session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
 
 
-def _validate_occurrences(
+def _validate_confirmation_slot(
     lesson_request: LessonRequestDB,
-    occurrences: list[tuple[datetime, datetime]],
     buffer_policy: BufferPolicy,
     *,
     calendar_busy_source: CalendarBusySource | None = None,
@@ -2074,20 +2031,19 @@ def _validate_occurrences(
         else:
             resolved = _resolve_location(lesson_request.instructor_id, lesson_request.client_address, False)
             location = LocationInfo(**resolved.model_dump())
-        for start, end in occurrences:
-            requested_start = timezones.storage_to_aware_utc(start)
-            _require_available_start(
-                instructor_id=lesson_request.instructor_id,
-                requested_date=timezones.requested_local_date(requested_start, timezone_name),
-                client_address=lesson_request.client_address,
-                is_instructor_facility=lesson_request.location_type == "facility",
-                duration_mins=lesson_request.duration_mins,
-                requested_start=requested_start,
-                requested_end=timezones.storage_to_aware_utc(end),
-                buffer_policy=buffer_policy,
-                calendar_busy_source=calendar_busy_source,
-                target_location=location,
-            )
+        requested_start = timezones.storage_to_aware_utc(lesson_request.slot_start)
+        _require_available_start(
+            instructor_id=lesson_request.instructor_id,
+            requested_date=timezones.requested_local_date(requested_start, timezone_name),
+            client_address=lesson_request.client_address,
+            is_instructor_facility=at_facility,
+            duration_mins=lesson_request.duration_mins,
+            requested_start=requested_start,
+            requested_end=timezones.storage_to_aware_utc(lesson_request.slot_end),
+            buffer_policy=buffer_policy,
+            calendar_busy_source=calendar_busy_source,
+            target_location=location,
+        )
         return location
     finally:
         calendar_busy_source = None
@@ -2122,57 +2078,41 @@ def _require_coach_provider_setup(instructor_id: str) -> ProviderConfiguration:
         raise ProviderSetupRequired(list(exc.missing_fields)) from exc
 
 
-def _insert_occurrence_appointments(
+def _insert_confirmation_appointment(
     session,
     lesson_request: LessonRequestDB,
-    occurrences: list[tuple[datetime, datetime]],
-) -> list[AppointmentDB]:
-    appointments: list[AppointmentDB] = []
-    for index, (start, end) in enumerate(occurrences):
-        idempotency_key = f"lesson-request-confirm:{lesson_request.id}:{index}"
-        existing = (
-            session.query(AppointmentDB)
-            .filter_by(
-                instructor_id=lesson_request.instructor_id,
-                idempotency_key=idempotency_key,
-            )
-            .first()
+) -> AppointmentDB:
+    conflict = (
+        session.query(AppointmentDB)
+        .filter(
+            AppointmentDB.instructor_id == lesson_request.instructor_id,
+            AppointmentDB.status.in_(db.ACTIVE_APPOINTMENT_STATUSES),
+            AppointmentDB.cancelled_at.is_(None),
+            AppointmentDB.start_time < lesson_request.slot_end,
+            AppointmentDB.end_time > lesson_request.slot_start,
         )
-        if existing is not None:
-            appointments.append(existing)
-            continue
-        conflict = (
-            session.query(AppointmentDB)
-            .filter(
-                AppointmentDB.instructor_id == lesson_request.instructor_id,
-                AppointmentDB.status.in_(db.ACTIVE_APPOINTMENT_STATUSES),
-                AppointmentDB.cancelled_at.is_(None),
-                AppointmentDB.start_time < end,
-                AppointmentDB.end_time > start,
-            )
-            .first()
-        )
-        if conflict is not None:
-            raise SchedulingConflict()
-        appointment = AppointmentDB(
-            id=f"app_{uuid.uuid4().hex[:8]}",
-            instructor_id=lesson_request.instructor_id,
-            client_id=lesson_request.client_id or _client_id_from_name(lesson_request.client_name),
-            request_id=lesson_request.id,
-            title=f"Lesson with {lesson_request.client_name}",
-            start_time=start,
-            end_time=end,
-            location_address=lesson_request.client_address,
-            lat=lesson_request.lat,
-            lng=lesson_request.lng,
-            is_break=False,
-            event_type="lesson",
-            status="scheduled",
-            idempotency_key=idempotency_key,
-        )
-        session.add(appointment)
-        appointments.append(appointment)
-    return appointments
+        .first()
+    )
+    if conflict is not None:
+        raise SchedulingConflict()
+    appointment = AppointmentDB(
+        id=f"app_{uuid.uuid4().hex[:8]}",
+        instructor_id=lesson_request.instructor_id,
+        client_id=lesson_request.client_id or _client_id_from_name(lesson_request.client_name),
+        request_id=lesson_request.id,
+        title=f"Lesson with {lesson_request.client_name}",
+        start_time=lesson_request.slot_start,
+        end_time=lesson_request.slot_end,
+        location_address=lesson_request.client_address,
+        lat=lesson_request.lat,
+        lng=lesson_request.lng,
+        is_break=False,
+        event_type="lesson",
+        status="scheduled",
+        idempotency_key=f"lesson-request-confirm:{lesson_request.id}:0",
+    )
+    session.add(appointment)
+    return appointment
 
 
 def _persist_validation_failure(
@@ -2239,9 +2179,6 @@ def _promote_alternative_offers(
             travel_time_mins=offer.travel_time_mins,
             buffer_mins=offer.buffer_mins,
             distance_miles=offer.distance_miles,
-            recurrence=offer.recurrence,
-            recurrence_count=offer.recurrence_count,
-            recurrence_available=offer.recurrence_available,
             lesson_request_id=lesson_request.id,
             offer_kind="alternative",
             message=request.message,
@@ -2272,6 +2209,8 @@ def _load_alternative_candidates(
     starts = {offer.slot_start for offer in offers}
     if len(starts) != len(offers) or lesson_request.slot_start in starts:
         raise AlternativeSlotContextMismatch()
+    for offer in offers:
+        _require_one_time_booking(offer.recurrence)
     return sorted(offers, key=lambda offer: offer.slot_start)
 
 
@@ -2311,13 +2250,8 @@ def _validate_alternative_offer(
         raise SchedulingConflict(
             "The provider service location changed. Find current times and try again."
         )
-    if offer.recurrence == "weekly" and not offer.recurrence_available:
-        raise SchedulingConflict(
-            "The recurring lesson time is no longer available. Find current times and try again."
-        )
-
-    base_local = timezones.storage_to_local(offer.slot_start, provider.timezone)
-    if base_local.date() != offer.requested_date or (
+    requested_start = timezones.storage_to_local(offer.slot_start, provider.timezone)
+    if requested_start.date() != offer.requested_date or (
         offer.lesson_request_id is not None and offer.slot_start <= datetime.utcnow()
     ):
         raise SchedulingConflict(
@@ -2329,36 +2263,18 @@ def _validate_alternative_offer(
             address=offer.location_address, lat=offer.lat, lng=offer.lng,
             is_instructor_facility=offer.location_type == "facility",
         )
-    count = offer.recurrence_count if offer.recurrence == "weekly" else 1
-    for index in range(count):
-        local_label = base_local
-        if offer.recurrence == "weekly":
-            local_label = base_local.replace(tzinfo=None) + timedelta(days=7 * index)
-        try:
-            requested_start = timezones.validate_local_datetime(
-                local_label,
-                provider.timezone,
-            )
-        except (
-            timezones.AmbiguousLocalTimeError,
-            timezones.NonexistentLocalTimeError,
-        ) as exc:
-            raise SchedulingConflict(
-                "The recurring lesson crosses an unavailable local time. "
-                "Find current times and try again."
-            ) from exc
-        _require_available_start(
-            instructor_id=offer.instructor_id,
-            requested_date=requested_start.date(),
-            client_address=offer.client_address,
-            is_instructor_facility=offer.location_type == "facility",
-            duration_mins=offer.duration_mins,
-            requested_start=requested_start,
-            buffer_policy=buffer_policy,
-            requested_end=timezones.storage_to_aware_utc(offer.slot_end) if location is not None else None,
-            calendar_busy_source=calendar,
-            target_location=location,
-        )
+    _require_available_start(
+        instructor_id=offer.instructor_id,
+        requested_date=offer.requested_date,
+        client_address=offer.client_address,
+        is_instructor_facility=offer.location_type == "facility",
+        duration_mins=offer.duration_mins,
+        requested_start=requested_start,
+        buffer_policy=buffer_policy,
+        requested_end=timezones.storage_to_aware_utc(offer.slot_end) if location is not None else None,
+        calendar_busy_source=calendar,
+        target_location=location,
+    )
 
 
 def _offer_matches_request_context(offer: InviteSlotOfferDB, lesson_request: LessonRequestDB) -> bool:
@@ -2370,8 +2286,6 @@ def _offer_matches_request_context(offer: InviteSlotOfferDB, lesson_request: Les
         and offer.location_type == lesson_request.location_type
         and offer.location_address == lesson_request.client_address
         and offer.duration_mins == lesson_request.duration_mins
-        and offer.recurrence == lesson_request.recurrence
-        and offer.recurrence_count == lesson_request.recurrence_count
         and (
             offer.lesson_request_id == lesson_request.id
             or (

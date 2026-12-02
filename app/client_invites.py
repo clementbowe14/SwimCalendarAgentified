@@ -9,9 +9,8 @@ from typing import Optional
 from uuid import uuid4
 
 from pydantic import ValidationError
-from sqlalchemy import and_, or_
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
-from sqlalchemy.orm import Query, Session
+from sqlalchemy.orm import Session
 
 from app import db, timezones, tools
 from app.calendar_handoff import calendar_ics, calendar_links
@@ -35,6 +34,7 @@ from app.api_errors import (
     RoutingTimeout as RoutingTimeoutApiError,
     SchedulingConflict,
     SlotOfferNotFound,
+    UnsupportedRecurrence,
 )
 from app.external_calendar import CalendarBusySource, ExternalCalendarUnavailable
 from app.google_calendar_availability_fence import (
@@ -121,7 +121,6 @@ from app.routing_cache import read_only_database_route_cache
 from app.routing_providers import routing_request_deadline
 
 
-WEEKLY_OCCURRENCE_COUNT = 4
 WEEKDAY_ABBREVIATIONS = {day[:3]: day for day in PROVIDER_WEEKDAYS}
 HOME_POOL_ADDRESS_PROMPT = "Enter home pool address"
 _INTAKE_GEOCODING_SLOTS = BoundedSemaphore(4)
@@ -522,7 +521,7 @@ def _evaluate_invite_availability(
         location = ClientInviteLocation(**result.location.model_dump())
         if single_day_request is not None:
             # Older offer IDs depend on the original location input. The row uses the resolved location.
-            persisted_request = single_day_request.model_copy(update={"recurrence": "single"})
+            persisted_request = single_day_request
         else:
             persisted_request = ClientInviteAvailabilityRequest(
                 client_name=request.client_name,
@@ -616,8 +615,6 @@ def _create_client_invite_slot_request(
 ) -> LessonRequestRecord:
     with db.SessionLocal() as session:
         offer = require_active_search_offer(session, invite.token, invite.instructor_id, slot_id)
-        if offer.recurrence == "weekly" and not offer.recurrence_available:
-            raise InvalidSchedulingRequest("The selected lesson time is not available for weekly booking.")
         # Authorize the offer before checking the global key. A committed conflict
         # takes precedence over revalidating the caller's current availability.
         committed_key = session.query(LessonRequestDB.id).filter_by(idempotency_key=idempotency_key).first()
@@ -628,7 +625,7 @@ def _create_client_invite_slot_request(
     provider = _require_public_provider_setup(offer.instructor_id)
     _validate_current_facility_offer(offer, provider)
     policy = load_buffer_policy(invite.instructor_id, operation="client_invite_request_creation")
-    location = _validate_offer_occurrences(offer, policy, provider)
+    location = _validate_offer_start(offer, policy, provider)
     slot = TimeSlotDTO(
         start_time=offer.slot_start,
         end_time=offer.slot_end,
@@ -768,8 +765,6 @@ def _create_request_for_slot(
             lat=location.lat,
             lng=location.lng,
             idempotency_key=idempotency_key,
-            recurrence=offer.recurrence if offer is not None else "single",
-            recurrence_count=offer.recurrence_count if offer is not None else 1,
             original_slot_offer_id=offer.id if offer is not None else None,
         )
     except db.IdempotencyKeyConflictError:
@@ -826,7 +821,7 @@ def _select_lesson_request_alternative(request_token: str, slot_id: str) -> None
         _validate_current_facility_offer(offer, provider)
         policy = load_buffer_policy(lesson_request.instructor_id, operation="client_invite_alternative_selection")
         with read_only_database_route_cache():
-            location = _validate_offer_occurrences(offer, policy, provider)
+            location = _validate_offer_start(offer, policy, provider)
     except ApiException:
         # Another attempt may have selected and even booked this time during verification.
         if _read_alternative_selection(request_token, slot_id) is None:
@@ -839,6 +834,7 @@ def _select_lesson_request_alternative(request_token: str, slot_id: str) -> None
             return
         lesson_request, offer = selection
         invite = require_active_lesson_request_invite(session, lesson_request, lock=True)
+        _require_one_time_alternative(lesson_request, offer)
         now = datetime.datetime.utcnow()
         if lesson_request.expires_at <= now:
             raise LessonRequestExpired()
@@ -875,6 +871,7 @@ def _read_alternative_selection(
         selection = _load_alternative_selection(session, request_token, slot_id)
         if selection is not None:
             require_active_lesson_request_invite(session, selection[0])
+            _require_one_time_alternative(*selection)
         return selection
 
 
@@ -912,6 +909,11 @@ def _load_alternative_selection(
     ):
         raise AlternativeSelectionConflict()
     return lesson_request, offer
+
+
+def _require_one_time_alternative(lesson_request: LessonRequestDB, offer: InviteSlotOfferDB) -> None:
+    if lesson_request.recurrence != "single" or offer.recurrence != "single":
+        raise UnsupportedRecurrence()
 
 
 def get_client_calendar_links(request_token: str) -> ClientInviteCalendarLinks:
@@ -972,44 +974,27 @@ def _revalidate_requested_start(
     raise CalendarAvailabilityUnavailable() from None
 
 
-def _validate_offer_occurrences(
+def _validate_offer_start(
     offer: InviteSlotOfferDB,
     buffer_policy: BufferPolicy,
     provider: ProviderConfiguration,
 ) -> LocationInfo:
+    start = timezones.storage_to_local(offer.slot_start, provider.timezone)
+    if start.date() != offer.requested_date:
+        raise InvalidSchedulingRequest("The selected lesson time is no longer available.")
     at_facility = offer.location_type == "facility"
     location = None
     if at_facility or is_range_slot_offer(offer.id):
         location = LocationInfo(
             address=offer.location_address, lat=offer.lat, lng=offer.lng, is_instructor_facility=at_facility,
         )
-    for occurrence in _offer_occurrence_starts(offer, provider.timezone):
-        location, slot = _revalidate_requested_start(
-            provider, occurrence, offer.duration_mins, buffer_policy,
-            address=offer.location_address, at_facility=at_facility, location=location,
-        )
-        if slot is None:
-            raise InvalidSchedulingRequest("The selected lesson time is no longer available.")
-    assert location is not None
-    return location
-
-
-def _offer_occurrence_starts(
-    offer: InviteSlotOfferDB, timezone_name: str,
-) -> Iterator[datetime.datetime]:
-    base_local = timezones.storage_to_local(offer.slot_start, timezone_name)
-    if base_local.date() != offer.requested_date:
+    location, slot = _revalidate_requested_start(
+        provider, start, offer.duration_mins, buffer_policy,
+        address=offer.location_address, at_facility=at_facility, location=location,
+    )
+    if slot is None:
         raise InvalidSchedulingRequest("The selected lesson time is no longer available.")
-    if offer.recurrence != "weekly":
-        yield base_local
-        return
-
-    for index in range(offer.recurrence_count):
-        local_label = base_local.replace(tzinfo=None) + datetime.timedelta(weeks=index)
-        try:
-            yield timezones.validate_local_datetime(local_label, timezone_name)
-        except (timezones.AmbiguousLocalTimeError, timezones.NonexistentLocalTimeError) as exc:
-            raise InvalidSchedulingRequest("The selected lesson time is no longer available.") from exc
+    return location
 
 
 def _validate_current_facility_offer(
@@ -1218,8 +1203,8 @@ def _upsert_slot_offer(
     existing.travel_time_mins = slot.travel_time_mins
     existing.buffer_mins = slot.buffer_mins
     existing.distance_miles = slot.distance_miles
-    existing.recurrence = request.recurrence
-    existing.recurrence_count = WEEKLY_OCCURRENCE_COUNT if request.recurrence == "weekly" else 1
+    existing.recurrence = "single"
+    existing.recurrence_count = 1
     existing.recurrence_available = not is_range_slot_offer(shaped.id)
     existing.lesson_request_id = None
     existing.offer_kind = "search"
@@ -1373,8 +1358,9 @@ def _slot_id(
         request.requested_date.isoformat(),
         timezones.canonical_instant_text(slot_start),
         str(request.duration_mins),
-        request.recurrence,
-        str(WEEKLY_OCCURRENCE_COUNT if request.recurrence == "weekly" else 1),
+        # Keep the prior one-time offer IDs valid across deployment.
+        "single",
+        "1",
     ]
     if range_location is None:
         raw = "|".join(fields)
@@ -1474,6 +1460,7 @@ def _current_alternative_offers(
 ) -> list[InviteSlotOfferDB]:
     if (
         request.status != "alternatives_sent"
+        or request.recurrence != "single"
         or request.alternatives_sent_at is None
         or request.expires_at <= now
         or request.invite.expires_at <= now
@@ -1488,13 +1475,14 @@ def _current_alternative_offers(
         AppointmentDB.start_time < InviteSlotOfferDB.slot_end,
         AppointmentDB.end_time > InviteSlotOfferDB.slot_start,
     ).exists()
-    offers = (
+    return (
         session.query(InviteSlotOfferDB)
         .filter_by(
             lesson_request_id=request.id,
             invite_token=request.invite_token,
             instructor_id=request.instructor_id,
             offer_kind="alternative",
+            recurrence="single",
         )
         .filter(
             InviteSlotOfferDB.expires_at > now,
@@ -1505,30 +1493,6 @@ def _current_alternative_offers(
         .order_by(InviteSlotOfferDB.slot_start.asc())
         .all()
     )
-    if not any(offer.recurrence == "weekly" for offer in offers):
-        return offers
-
-    timezone_name = request.invite.instructor.timezone
-    return [
-        offer for offer in offers
-        if offer.recurrence != "weekly" or _weekly_offer_has_open_occurrences(offer, timezone_name, active_appointments)
-    ]
-
-
-def _weekly_offer_has_open_occurrences(
-    offer: InviteSlotOfferDB, timezone_name: str | None, active_appointments: Query,
-) -> bool:
-    if not timezone_name:
-        return False
-    try:
-        starts = [timezones.to_utc_storage(start) for start in _offer_occurrence_starts(offer, timezone_name)]
-    except (InvalidSchedulingRequest, timezones.InvalidTimezoneError):
-        return False
-
-    duration = datetime.timedelta(minutes=offer.duration_mins)
-    return bool(starts) and active_appointments.filter(
-        or_(*(and_(AppointmentDB.start_time < start + duration, AppointmentDB.end_time > start) for start in starts))
-    ).first() is None
 
 
 def _offer_slot_response(

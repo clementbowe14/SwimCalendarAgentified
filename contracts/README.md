@@ -33,8 +33,9 @@ versions of a contact field, the older alias carries the edit from that bundle.
 
 Calendar clients can download `GET /calendar/{request_token}.ics` after the request is confirmed.
 OpenAPI marks `/invites`, `/requests`, and `/client-invites/{token}/slots` as deprecated.
-The compatibility `/client-invites/{token}/slots` endpoint handles one-time searches. A weekly
-search receives `UNSUPPORTED_RECURRENCE` with a prompt to choose one-time.
+Booking searches and writes accept one-time appointments. A series request receives HTTP 400 with
+`UNSUPPORTED_RECURRENCE` and a prompt to choose one appointment. A new confirmation supplies one
+calendar event. A saved historical confirmation can still return its original calendar dates.
 Public errors use the shared `{ "error": { "code", "message", "details" } }` envelope and should not
 include private coach schedule identifiers or route provider payloads.
 

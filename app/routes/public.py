@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from starlette.datastructures import State
 
 from app import db
-from app.api_errors import CalendarAvailabilityUnavailable, UnsupportedRecurrence
+from app.api_errors import CalendarAvailabilityUnavailable
 from app.calendar_handoff import current_google_calendar_url
 from app.api_schemas import (
     ClientInviteAvailabilityRequest,
@@ -74,6 +74,7 @@ def read_invite(token: str) -> PublicInviteResponse:
     response_model=PublicAvailabilitySearchResponse,
     deprecated=True,
     description="Use POST /api/public/client-invites/{token}/availability/search to find appointment times.",
+    responses={400: {"model": ErrorResponse, "description": "This search supports one-time appointments."}},
 )
 def find_invite_availability(
     token: str,
@@ -94,6 +95,7 @@ def find_invite_availability(
     response_model=PublicLessonRequestResponse,
     deprecated=True,
     description="Use POST /api/public/client-invites/{token}/lesson-requests with an offered slot ID.",
+    responses={400: {"model": ErrorResponse, "description": "Choose one appointment time."}},
 )
 def create_invite_lesson_request(
     token: str,
@@ -152,8 +154,6 @@ def find_client_invite_slots(
 ) -> ClientInviteAvailabilityResponse:
     try:
         invite = resolve_invite(token)
-        if request.recurrence == "weekly":
-            raise UnsupportedRecurrence()
         with _invite_calendar_builder(http_request.app.state, invite) as build:
             return search_client_invite_slots(invite, request, build_calendar_source=build)
     finally:
@@ -214,7 +214,11 @@ def _calendar_source_for_active_invite(
         del state, invite
 
 
-@router.post("/client-invites/{token}/lesson-requests", response_model=ClientInviteLessonRequestResponse)
+@router.post(
+    "/client-invites/{token}/lesson-requests",
+    response_model=ClientInviteLessonRequestResponse,
+    responses={400: {"model": ErrorResponse, "description": "Choose one appointment time."}},
+)
 def create_client_invite_lesson_request(
     token: str,
     request: ClientInviteLessonRequestCreate,
@@ -227,7 +231,11 @@ def read_client_lesson_request_status(request_token: str) -> ClientInviteLessonR
     return get_client_lesson_request_status(request_token)
 
 
-@router.post("/lesson-requests/{request_token}/select-alternative", response_model=ClientInviteLessonRequestResponse)
+@router.post(
+    "/lesson-requests/{request_token}/select-alternative",
+    response_model=ClientInviteLessonRequestResponse,
+    responses={400: {"model": ErrorResponse, "description": "Choose one appointment time."}},
+)
 def select_client_lesson_alternative(
     request_token: str,
     request: ClientInviteAlternativeSelectionRequest,

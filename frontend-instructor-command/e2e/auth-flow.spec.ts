@@ -1,5 +1,5 @@
 import { expect, type Page, type Request, type Route, test } from "@playwright/test";
-import type { LessonRequest } from "../src/api/types";
+import type { CalendarLinks, LessonRequest } from "../src/api/types";
 import { agendaResponse } from "./agenda-fixture";
 import { finderClientList, finderSearchResult } from "./finder-fixture";
 
@@ -224,14 +224,18 @@ test.describe("MVP coach auth flow", () => {
     await expect(page.locator("[data-command-surface]")).toHaveCount(0);
   });
 
-  test("confirms through the canonical route and renders every persisted occurrence", async ({ page }) => {
+  test("confirms through the canonical route and opens a single calendar event", async ({ page }) => {
     const api = await mockAuthenticatedCoachApi(page);
     await signInThroughUi(page);
     await page.getByRole("button", { name: "Requests", exact: true }).click();
     await page.getByRole("button", { name: "Confirm" }).click();
 
     const dialog = page.getByRole("dialog", { name: "Ready for your calendar" });
-    await expect(dialog.getByRole("list", { name: "Google Calendar occurrences" }).getByRole("link")).toHaveCount(2);
+    await expect(dialog.getByRole("link", { name: /Open Google Calendar/ })).toHaveAttribute(
+      "href",
+      /\/api\/coach\/appointments\/app_request_1\/calendar\/google\?dates=20260827T200000Z%2F20260827T204500Z$/,
+    );
+    await expect(dialog.getByRole("list", { name: "Google Calendar occurrences" })).toHaveCount(0);
     const confirmCall = api.protectedCalls().find((call) =>
       call.path.endsWith("/lesson-requests/req_live_1/confirm"),
     );
@@ -239,6 +243,52 @@ test.describe("MVP coach auth flow", () => {
       slot_id: "offer_alt_req_live_1", expected_requested_slot_id: "offer_alt_req_live_1",
     });
     expect(api.protectedCalls().some((call) => call.path.endsWith("/approve"))).toBe(false);
+  });
+
+  test("renders every saved occurrence on historical confirmation replay", async ({ page }) => {
+    await mockAuthenticatedCoachApi(page);
+    const calendarLinks = calendarLinksResponse("app_history_1");
+    calendarLinks.google_events.push({
+      start_iso: "2026-09-03T20:00:00Z",
+      end_iso: "2026-09-03T20:45:00Z",
+      url: "https://calendar.google.com/calendar/render?action=TEMPLATE&dates=20260903T200000Z%2F20260903T204500Z",
+    });
+    await page.route("**/api/coach/lesson-requests/req_live_1/confirm", (route) => route.fulfill({
+      json: {
+        id: "req_live_1",
+        status: "confirmed",
+        appointment_id: "app_history_1",
+        appointment_ids: ["app_history_1", "app_history_2"],
+        message: "Lesson request is confirmed.",
+        calendar_links: calendarLinks,
+        email_delivery: null,
+      },
+    }));
+    await signInThroughUi(page);
+    await page.getByRole("button", { name: "Requests", exact: true }).click();
+    await page.getByRole("button", { name: "Confirm" }).click();
+
+    const dialog = page.getByRole("dialog", { name: "Ready for your calendar" });
+    const occurrences = dialog.getByRole("list", { name: "Google Calendar occurrences" }).getByRole("link");
+    await expect(occurrences).toHaveCount(2);
+    await expect(occurrences.first()).toHaveAttribute("href", /app_history_1\/calendar\/google\?dates=20260827/);
+    await expect(occurrences.last()).toHaveAttribute("href", /app_history_1\/calendar\/google\?dates=20260903/);
+  });
+
+  test("shows one-time booking guidance when confirmation is rejected", async ({ page }) => {
+    await mockAuthenticatedCoachApi(page);
+    await page.route("**/api/coach/lesson-requests/req_live_1/confirm", (route) => route.fulfill({
+      status: 400,
+      json: apiError("UNSUPPORTED_RECURRENCE", "Choose one appointment time and try again."),
+    }));
+    await signInThroughUi(page);
+    await page.getByRole("button", { name: "Requests", exact: true }).click();
+    const confirm = page.getByRole("button", { name: "Confirm" });
+    await confirm.click();
+
+    await expect(page.getByRole("alert")).toContainText("Choose one appointment time and try again.");
+    await expect(confirm).toBeEnabled();
+    await expect(page.getByRole("dialog", { name: "Ready for your calendar" })).toHaveCount(0);
   });
 
   test("keeps a conflicting confirmation actionable without an optimistic handoff", async ({ page }) => {
@@ -1114,9 +1164,9 @@ async function fulfillProtectedCoachRoute(
         id: "req_live_1",
         status: "confirmed",
         appointment_id: "app_request_1",
-        appointment_ids: ["app_request_1", "app_request_2"],
+        appointment_ids: ["app_request_1"],
         message: "Lesson request is confirmed.",
-        calendar_links: calendarLinksResponse("app_request_1", true),
+        calendar_links: calendarLinksResponse("app_request_1"),
         email_delivery: emailDelivery,
       },
     });
@@ -1124,7 +1174,7 @@ async function fulfillProtectedCoachRoute(
   }
 
   if (pathname.endsWith("/coach/appointments/app_direct_123/calendar-links")) {
-    await route.fulfill({ json: calendarLinksResponse("app_direct_123", false) });
+    await route.fulfill({ json: calendarLinksResponse("app_direct_123") });
     return;
   }
 
@@ -1207,24 +1257,11 @@ function availabilityResponse(request: Request) {
   };
 }
 
-function calendarLinksResponse(anchor: string, recurring: boolean): Record<string, unknown> {
-  const google = "https://calendar.google.com/calendar/render?action=TEMPLATE";
-  const googleEvents = [
-    {
-      start_iso: "2026-08-27T20:00:00Z",
-      end_iso: "2026-08-27T20:45:00Z",
-      url: `${google}&dates=20260827T200000Z%2F20260827T204500Z`,
-    },
-  ];
-  if (recurring) {
-    googleEvents.push({
-      start_iso: "2026-09-03T20:00:00Z",
-      end_iso: "2026-09-03T20:45:00Z",
-      url: `${google}&dates=20260903T200000Z%2F20260903T204500Z`,
-    });
-  }
+function calendarLinksResponse(anchor: string): CalendarLinks {
+  const google = "https://calendar.google.com/calendar/render?action=TEMPLATE&dates=20260827T200000Z%2F20260827T204500Z";
+  const event = { start_iso: "2026-08-27T20:00:00Z", end_iso: "2026-08-27T20:45:00Z", url: google };
   const ics = `/api/coach/appointments/${anchor}/calendar.ics`;
-  return { google: googleEvents[0].url, google_events: googleEvents, apple: ics, ics };
+  return { google, google_events: [event], apple: ics, ics };
 }
 
 function commandCenterSnapshot(emailDeliveries: Array<Record<string, unknown>>): Record<string, unknown> {

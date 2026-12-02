@@ -19,13 +19,14 @@ function defer() {
   return { promise, release };
 }
 
-async function setup(page: Page, weekly = false) {
+async function setup(page: Page, historical = false) {
   const request = createConfirmedLesson(schedulerSlots[0]);
   request.id = "request-token";
   const links = request.confirmation!.calendar_links;
   links.apple = links.ics = new URL(icsUrl).pathname;
   links.google = links.google_events[0].url = `${googleUrl}&dates=${encodeURIComponent(firstDates)}`;
-  if (weekly) {
+  if (historical) {
+    request.confirmation!.appointment_ids.push("app_sofia_0905");
     links.google_events.push({
       start_iso: "2026-09-05T17:30:00Z",
       end_iso: "2026-09-05T18:15:00Z",
@@ -94,7 +95,7 @@ test("Google navigation opens the request-scoped handoff without a bearer referr
   await expect(page.getByText(/Added to Google/)).toHaveCount(0);
 });
 
-test("weekly Google action exposes each dated occurrence", async ({ page }, testInfo) => {
+test("historical calendar handoff exposes each saved occurrence", async ({ page }, testInfo) => {
   await setup(page, true);
   await page.getByRole("button", { name: "Add to calendar" }).click();
   await page.getByRole("button", { name: "Google Calendar" }).click();
@@ -105,7 +106,7 @@ test("weekly Google action exposes each dated occurrence", async ({ page }, test
   await expect(links.nth(0)).toHaveAttribute("href", googleHandoff(firstDates));
   await expect(links.nth(1)).toHaveAttribute("href", googleHandoff(secondDates));
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-  await page.screenshot({ path: testInfo.outputPath("weekly-calendar.png"), fullPage: true });
+  await page.screenshot({ path: testInfo.outputPath("historical-calendar.png"), fullPage: true });
 });
 
 test("keeps legacy single-event calendar links on a confirmed request", async ({ page }) => {

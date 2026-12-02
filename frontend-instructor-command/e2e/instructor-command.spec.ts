@@ -423,17 +423,19 @@ test("hands a directly booked persisted appointment to the instructor calendar",
   await expect(bookLesson).toBeFocused();
 });
 
-test("uses confirmation IDs for a recurring request handoff", async ({ page }) => {
+test("opens a single calendar event for a newly confirmed request", async ({ page }) => {
   await page.goto("/");
   await page.getByRole("button", { name: "Requests", exact: true }).click();
-  await page.getByRole("button", { name: "Confirm" }).first().click();
+  const request = page.locator(".request-card").filter({ has: page.getByRole("heading", { name: "Sofia Martinez" }) });
+  await request.getByRole("button", { name: "Confirm" }).click();
 
   const dialog = page.getByRole("dialog", { name: "Ready for your calendar" });
-  const occurrences = dialog.getByRole("list", { name: "Google Calendar occurrences" }).getByRole("link");
   await expect(dialog).toBeVisible();
-  await expect(occurrences).toHaveCount(2);
-  await expect(occurrences.nth(0)).toHaveAttribute("href", /dates=/);
-  await expect(occurrences.nth(1)).toHaveAttribute("href", /dates=/);
+  await expect(dialog.getByRole("link", { name: /Open Google Calendar/ })).toHaveAttribute(
+    "href",
+    /dates=20260827T180000Z%2F20260827T184500Z/,
+  );
+  await expect(dialog.getByRole("list", { name: "Google Calendar occurrences" })).toHaveCount(0);
   await dialog.getByRole("button", { name: "Done" }).click();
 
   await expect(dialog).toHaveCount(0);

@@ -132,7 +132,7 @@ class UnsupportedRecurrence(ApiException):
     def __init__(self):
         super().__init__(
             "UNSUPPORTED_RECURRENCE",
-            "Weekly availability search is unavailable. Choose One time and try again.",
+            "Choose one appointment time and try again.",
         )
 
 

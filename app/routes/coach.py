@@ -2,6 +2,7 @@ from datetime import date
 from functools import partial
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
+from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import PlainTextResponse, RedirectResponse
 
@@ -62,6 +63,7 @@ from app.api_schemas import (
     CoachSchedulingPolicyUpdate,
     ErrorResponse,
     InviteNotificationResponse,
+    OneTimeBookingRequest,
 )
 from app.api_services import (
     approve_coach_lesson_request,
@@ -612,7 +614,12 @@ async def approve_lesson_request(
     request: Request,
     coach: CoachContext = Depends(get_current_coach),
 ) -> CoachLessonRequestActionResponse:
-    if await request.body():
+    if body := await request.body():
+        # Keep the alias bodyless and give explicit series the common error.
+        try:
+            OneTimeBookingRequest.model_validate_json(body)
+        except ValidationError:
+            pass
         raise ApiException("VALIDATION_ERROR", "This endpoint does not accept a request body.", 422)
     try:
         return await run_in_threadpool(
@@ -666,6 +673,7 @@ def confirm_lesson_request(
 def find_lesson_request_alternatives(
     request_token: str,
     http_request: Request,
+    request: OneTimeBookingRequest | None = None,
     coach: CoachContext = Depends(get_expected_instructor_coach),
 ) -> CoachLessonRequestAlternativeOptionsResponse:
     permits = http_request.app.state.provider_availability_reads
@@ -681,7 +689,7 @@ def find_lesson_request_alternatives(
         )
     finally:
         permits.release()
-        del http_request, coach
+        del request, http_request, coach
 
 
 @router.post(

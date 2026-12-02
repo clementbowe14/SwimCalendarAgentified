@@ -3,11 +3,13 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 from threading import Barrier
+from unittest.mock import Mock
 
 from alembic import command
 from alembic.config import Config
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from icalendar import Calendar
 import pytest
 from sqlalchemy.orm import Session
 
@@ -37,6 +39,7 @@ from app.models import (
     RouteEstimateDB,
 )
 from app.routing_cache import CachingRoutingProvider, DatabaseRouteEstimateCache
+from app.routes import coach as coach_routes
 from tests.db_test_utils import TEST_DATABASE_URL
 from tests.public_contract_safety import CLIENT_INVITE_SLOT_KEYS
 
@@ -64,6 +67,10 @@ def test_coach_approves_pending_request_into_scheduled_appointment(
     assert approval_payload["id"] == SEEDED_REQUEST_TOKEN
     assert approval_payload["status"] == "approved"
     assert approval_payload["appointment_id"].startswith("app_")
+    assert _appointment_ids(SEEDED_REQUEST_TOKEN) == [approval_payload["appointment_id"]]
+    coach_ics = api_client.get(f"/api/coach/appointments/{approval_payload['appointment_id']}/calendar.ics")
+    assert coach_ics.status_code == 200
+    assert len(Calendar.from_ical(coach_ics.content).walk("VEVENT")) == 1
 
     schedule = api_client.get("/api/coach/schedule", params={"date": "2026-08-20"})
     assert approval_payload["appointment_id"] in {
@@ -86,6 +93,7 @@ def test_coach_approves_pending_request_into_scheduled_appointment(
     calendar_links = api_client.get(f"/api/public/lesson-requests/{SEEDED_REQUEST_TOKEN}/calendar-links")
     assert calendar_links.status_code == 200
     assert set(calendar_links.json()) == {"google", "apple", "ics", "google_events"}
+    assert len(calendar_links.json()["google_events"]) == 1
 
 
 def test_coach_request_approval_is_idempotent(authenticated_api_client):
@@ -97,6 +105,22 @@ def test_coach_request_approval_is_idempotent(authenticated_api_client):
     assert second.status_code == 200
     assert first.json()["appointment_id"] == second.json()["appointment_id"]
     assert _appointment_count_for_request(SEEDED_REQUEST_TOKEN) == 1
+
+
+def test_confirmation_requires_an_appointment_linked_to_its_request(authenticated_api_client):
+    with db.SessionLocal.begin() as session:
+        other_appointment = session.get(AppointmentDB, "app_101")
+        other_appointment.idempotency_key = f"lesson-request-confirm:{SEEDED_REQUEST_TOKEN}:0"
+
+    response = authenticated_api_client.post(
+        f"/api/coach/lesson-requests/{SEEDED_REQUEST_TOKEN}/confirm", json={},
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "SCHEDULING_CONFLICT"
+    assert _request_status(SEEDED_REQUEST_TOKEN) == "pending"
+    assert _appointment_count_for_request(SEEDED_REQUEST_TOKEN) == 0
+    assert _notification_count(SEEDED_REQUEST_TOKEN) == 0
 
 
 def test_canonical_confirm_returns_confirmed_with_ordered_appointment_ids(authenticated_api_client):
@@ -119,12 +143,18 @@ def test_canonical_confirm_returns_confirmed_with_ordered_appointment_ids(authen
     assert _appointment_times(SEEDED_REQUEST_TOKEN) == [
         (before["slot_start"], before["slot_end"])
     ]
+    with db.SessionLocal() as session:
+        appointment = session.get(AppointmentDB, payload["appointment_id"])
+        assert appointment.idempotency_key == f"lesson-request-confirm:{appointment.request_id}:0"
 
     handoff = api_client.get(
         f"/api/coach/appointments/{payload['appointment_id']}/calendar-links"
     )
     assert handoff.status_code == 200
     assert handoff.json() == payload["calendar_links"]
+    coach_ics = api_client.get(payload["calendar_links"]["ics"])
+    assert coach_ics.status_code == 200
+    assert len(Calendar.from_ical(coach_ics.content).walk("VEVENT")) == 1
 
 
 def test_confirmation_persistence_survives_handoff_generation_failure(
@@ -425,13 +455,13 @@ def test_competing_client_selections_have_one_winner_and_replay_is_read_only(aut
     )
     barrier = Barrier(2)
     validation_barrier = Barrier(2)
-    validate = client_invites._validate_offer_occurrences
+    validate = client_invites._validate_offer_start
 
     def wait_for_both_checks(*args, **kwargs):
         validation_barrier.wait(timeout=5)
         return validate(*args, **kwargs)
 
-    monkeypatch.setattr(client_invites, "_validate_offer_occurrences", wait_for_both_checks)
+    monkeypatch.setattr(client_invites, "_validate_offer_start", wait_for_both_checks)
 
     def select(slot):
         barrier.wait()
@@ -454,7 +484,7 @@ def test_competing_client_selections_have_one_winner_and_replay_is_read_only(aut
     def reject_revalidation(*args, **kwargs):
         pytest.fail("Replaying an accepted choice should not revalidate the slot.")
 
-    monkeypatch.setattr(client_invites, "_validate_offer_occurrences", reject_revalidation)
+    monkeypatch.setattr(client_invites, "_validate_offer_start", reject_revalidation)
     replay = authenticated_api_client.post(
         f"/api/public/lesson-requests/{request_token}/select-alternative",
         json={"slot_id": winner, "idempotency_key": f"selection:{winner}"},
@@ -846,6 +876,10 @@ def test_invalid_explicit_offer_classes_share_one_non_disclosing_error(
     unbound_id = alternatives[1]["id"]
     _expire_offer(expired_id)
     _unbind_offer(unbound_id)
+    with db.SessionLocal.begin() as session:
+        foreign_offer = session.get(InviteSlotOfferDB, foreign_alternatives[0]["id"])
+        foreign_offer.recurrence = "weekly"
+        foreign_offer.recurrence_count = 2
     before = _request_slot_state(request_token)
     expected_error = {
         "error": {
@@ -1058,77 +1092,95 @@ def test_selection_after_confirmation_cannot_reopen_request(authenticated_api_cl
     assert _appointment_count_for_request(request_token) == 1
 
 
-def test_later_blocked_occurrence_hides_the_weekly_alternative(authenticated_api_client):
+def test_weekly_request_cannot_search_for_or_publish_alternatives(authenticated_api_client, monkeypatch):
+    with db.SessionLocal.begin() as session:
+        request = session.get(LessonRequestDB, SEEDED_REQUEST_TOKEN)
+        request.recurrence = "weekly"
+        request.recurrence_count = 2
+    build_source = Mock(side_effect=AssertionError("A weekly request reached the external calendar"))
+    monkeypatch.setattr(coach_routes, "_google_calendar_availability_source", build_source)
+    path = f"/api/coach/lesson-requests/{SEEDED_REQUEST_TOKEN}/alternatives"
+
+    searched = authenticated_api_client.post(f"{path}/search")
+    published = authenticated_api_client.post(path, json={"slot_ids": ["slot_unused"]})
+
+    for response in (searched, published):
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["code"] == "UNSUPPORTED_RECURRENCE"
+    build_source.assert_not_called()
+    with db.SessionLocal() as session:
+        request = session.get(LessonRequestDB, SEEDED_REQUEST_TOKEN)
+        assert request.status == "pending"
+        assert not session.query(InviteSlotOfferDB).filter_by(lesson_request_id=request.id).count()
+
+
+@pytest.mark.parametrize("request_bound", [False, True], ids=["legacy", "request-bound"])
+def test_weekly_candidate_cannot_replace_the_current_batch(authenticated_api_client, monkeypatch, request_bound):
     client = authenticated_api_client
-    token, _, alternatives = _create_request_with_alternatives(
-        client, requested_date=UPCOMING_FRIDAY, recurrence="weekly", alternative_count=1,
+    token, _, previous = _create_request_with_alternatives(client, alternative_count=1)
+    single_id, weekly_id = _create_offer_ids(client)[1:3]
+    with db.SessionLocal.begin() as session:
+        offer = session.get(InviteSlotOfferDB, weekly_id)
+        offer.recurrence = "weekly"
+        offer.recurrence_count = 2
+        if request_bound:
+            request = session.query(LessonRequestDB).filter_by(request_token=token).one()
+            offer.lesson_request_id = request.id
+            offer.client_availability_windows = request.client_availability_windows
+        original_expiry = offer.expires_at
+    build_source = Mock(side_effect=AssertionError("A weekly candidate reached the external calendar"))
+    monkeypatch.setattr(coach_routes, "_google_calendar_availability_source", build_source)
+    validate = Mock(side_effect=AssertionError("An invalid batch reached slot validation"))
+    monkeypatch.setattr(api_services, "_validate_alternative_offer", validate)
+
+    response = client.post(
+        f"/api/coach/lesson-requests/{token}/alternatives", json={"slot_ids": [single_id, weekly_id]},
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["code"] == "UNSUPPORTED_RECURRENCE"
+    build_source.assert_not_called()
+    validate.assert_not_called()
+    assert _alternative_count(token) == len(previous)
+    assert client.get(f"/api/public/lesson-requests/{token}").json()["alternative_slots"] == previous
+    with db.SessionLocal() as session:
+        assert session.get(InviteSlotOfferDB, weekly_id).expires_at == original_expiry
+
+
+@pytest.mark.parametrize("action, explicit", [("confirm", True), ("confirm", False), ("approve", False)])
+def test_weekly_alternative_cannot_be_confirmed(
+    authenticated_api_client, monkeypatch, action, explicit,
+):
+    client = authenticated_api_client
+    request_token, _, alternatives = _create_request_with_alternatives(
+        client, alternative_count=1,
     )
     slot_id = alternatives[0]["id"]
-    blocker_id = "weekly-alternative-second-occurrence"
+    if not explicit:
+        saved = client.post(
+            f"/api/public/lesson-requests/{request_token}/select-alternative", json={"slot_id": slot_id},
+        )
+        assert saved.status_code == 200, saved.text
     with db.SessionLocal.begin() as session:
         offer = session.get(InviteSlotOfferDB, slot_id)
-        timezone_name = session.get(InstructorDB, offer.instructor_id).timezone
-        first_local = timezones.storage_to_local(offer.slot_start, timezone_name).replace(tzinfo=None)
-        second_local = timezones.validate_local_datetime(first_local + dt.timedelta(weeks=1), timezone_name)
-        start = timezones.to_utc_storage(second_local)
-        session.add(AppointmentDB(
-            id=blocker_id, instructor_id=offer.instructor_id, title="Unavailable",
-            start_time=start, end_time=start + dt.timedelta(minutes=offer.duration_mins),
-            event_type="block", blocker_kind="unavailable", status="scheduled", is_break=False,
-        ))
+        offer.recurrence = "weekly"
+        offer.recurrence_count = 2
+    build_source = Mock(side_effect=AssertionError("A weekly alternative reached the external calendar"))
+    monkeypatch.setattr(coach_routes, "_google_calendar_availability_source", build_source)
+    before = _request_slot_state(request_token)
+    prior_status = _request_status(request_token)
 
-    path = f"/api/public/lesson-requests/{token}"
-    status = client.get(path).json()
-    assert status["status"] == "awaiting_alternatives"
-    assert status["alternative_slots"] == []
-    assert client.get(f"/api/public/requests/{token}").json()["status"] == "awaiting_alternatives"
+    kwargs = {"json": {"slot_id": slot_id}} if explicit else {}
+    response = client.post(f"/api/coach/lesson-requests/{request_token}/{action}", **kwargs)
 
-    with db.SessionLocal.begin() as session:
-        session.get(AppointmentDB, blocker_id).status = "cancelled"
-    assert client.get(path).json()["alternative_slots"] == alternatives
-    assert client.post(f"{path}/select-alternative", json={"slot_id": slot_id}).status_code == 200
-
-
-def test_weekly_selected_alternative_has_ordered_coach_and_public_occurrences(
-    authenticated_api_client,
-):
-    request_token, _, alternatives = _create_request_with_alternatives(
-        authenticated_api_client,
-        requested_date=UPCOMING_FRIDAY,
-        recurrence="weekly",
-        alternative_count=1,
-    )
-    selected = alternatives[0]
-    selection = authenticated_api_client.post(
-        f"/api/public/lesson-requests/{request_token}/select-alternative",
-        json={"slot_id": selected["id"]},
-    )
-    assert selection.status_code == 200, selection.text
-
-    confirmation = authenticated_api_client.post(
-        f"/api/coach/lesson-requests/{request_token}/confirm",
-        json={"slot_id": selected["id"]},
-    )
-    assert confirmation.status_code == 200, confirmation.text
-    coach_events = confirmation.json()["calendar_links"]["google_events"]
-    coach_occurrences = [
-        (_storage_time(event["start_iso"]), _storage_time(event["end_iso"]))
-        for event in coach_events
-    ]
-    assert len(coach_occurrences) == 4
-    assert coach_occurrences == sorted(coach_occurrences)
-    assert _appointment_times(request_token) == coach_occurrences
-
-    public_status = authenticated_api_client.get(
-        f"/api/public/lesson-requests/{request_token}"
-    ).json()
-    public_occurrences = [
-        (_storage_time(event["start_iso"]), _storage_time(event["end_iso"]))
-        for event in public_status["confirmation"]["calendar_links"]["google_events"]
-    ]
-    assert public_occurrences == coach_occurrences
-    assert _storage_time(public_status["slot"]["start_iso"]) == coach_occurrences[0][0]
-    assert _storage_time(public_status["slot"]["end_iso"]) == coach_occurrences[0][1]
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["code"] == "UNSUPPORTED_RECURRENCE"
+    build_source.assert_not_called()
+    assert _request_slot_state(request_token) == before
+    assert _request_status(request_token) == prior_status
+    assert _validation_failure_code(request_token) is None
+    assert _appointment_count_for_request(request_token) == 0
+    assert _notification_count(request_token) == 0
 
 
 def test_alternative_promotion_rejects_mismatched_context(authenticated_api_client):
@@ -1152,27 +1204,88 @@ def test_alternative_promotion_rejects_mismatched_context(authenticated_api_clie
     assert _alternative_count(request_token) == 0
 
 
-def test_weekly_confirm_creates_multiple_appointments_and_ics_events(authenticated_api_client):
-    api_client = authenticated_api_client
-    slot_id = _create_weekly_offer_id(api_client)
-    request = api_client.post(
-        "/api/public/client-invites/invite_sofia_0826/lesson-requests",
-        json={"slot_id": slot_id},
-    )
-    request_token = request.json()["id"]
+@pytest.fixture()
+def confirmed_weekly_series(migrated_postgres_db):
+    # The second appointment was saved in the later fold of 01:30 in New York.
+    starts = [dt.datetime(2026, 10, 25, 5, 30), dt.datetime(2026, 11, 1, 6, 30)]
+    times = [(start, start + dt.timedelta(minutes=45)) for start in starts]
+    ids = [f"app_historical_weekly_{index}" for index in range(len(times))]
+    uids = [f"historical-weekly-{index}" for index in range(len(times))]
+    with db.SessionLocal.begin() as session:
+        request = session.get(LessonRequestDB, SEEDED_REQUEST_TOKEN)
+        request.instructor.timezone = "America/New_York"
+        request.recurrence = "weekly"
+        request.recurrence_count = len(times)
+        request.status = "confirmed"
+        request.confirmed_at = dt.datetime(2026, 10, 24)
+        request.expires_at = dt.datetime(2026, 10, 25)
+        request.requested_date = starts[0].date()
+        request.slot_start, request.slot_end = times[0]
+        appointments = [
+            AppointmentDB(
+                id=appointment_id,
+                calendar_uid=uid,
+                instructor_id=request.instructor_id,
+                client_id=request.client_id,
+                request_id=request.id,
+                title="Historical lesson",
+                start_time=start,
+                end_time=end,
+                location_address=request.client_address,
+                lat=request.lat,
+                lng=request.lng,
+                created_at=request.confirmed_at,
+                idempotency_key=f"lesson-request-confirm:{request.id}:{index}",
+            )
+            for index, (appointment_id, uid, (start, end)) in enumerate(zip(ids, uids, times))
+        ]
+        session.add_all(reversed(appointments))
+    return ids, uids, times
 
-    confirmation = api_client.post(f"/api/coach/lesson-requests/{request_token}/confirm", json={})
 
-    assert confirmation.status_code == 200
-    assert len(confirmation.json()["appointment_ids"]) == 4
-    assert len(confirmation.json()["calendar_links"]["google_events"]) == 4
-    coach_ics = api_client.get(confirmation.json()["calendar_links"]["ics"])
-    assert coach_ics.status_code == 200
-    assert coach_ics.text.count("BEGIN:VEVENT") == 4
-    status = api_client.get(f"/api/public/lesson-requests/{request_token}")
-    ics = api_client.get(status.json()["confirmation"]["calendar_links"]["ics"])
-    assert ics.status_code == 200
-    assert ics.text.count("BEGIN:VEVENT") == 4
+def test_confirmation_replay_reads_persisted_weekly_series(
+    authenticated_api_client, confirmed_weekly_series, monkeypatch,
+):
+    client = authenticated_api_client
+    ids, uids, times = confirmed_weekly_series
+    build_source = Mock(side_effect=AssertionError("A historical replay reached the external calendar"))
+    monkeypatch.setattr(coach_routes, "_google_calendar_availability_source", build_source)
+    path = f"/api/coach/lesson-requests/{SEEDED_REQUEST_TOKEN}"
+
+    approved = client.post(f"{path}/approve")
+    confirmed = client.post(f"{path}/confirm", json={})
+
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["status"] == "approved"
+    assert approved.json()["appointment_id"] == ids[0]
+    assert confirmed.status_code == 200, confirmed.text
+    assert confirmed.json()["appointment_ids"] == ids
+    build_source.assert_not_called()
+    coach_links = confirmed.json()["calendar_links"]
+    assert client.get(f"/api/coach/appointments/{ids[0]}/calendar-links").json() == coach_links
+
+    status = client.get(f"/api/public/lesson-requests/{SEEDED_REQUEST_TOKEN}")
+    assert status.status_code == 200, status.text
+    public = status.json()
+    assert public["status"] == "confirmed"
+    assert (_storage_time(public["slot"]["start_iso"]), _storage_time(public["slot"]["end_iso"])) == times[0]
+    assert client.get(f"/api/public/requests/{SEEDED_REQUEST_TOKEN}").json()["status"] == "confirmed"
+    for links in (coach_links, public["confirmation"]["calendar_links"]):
+        assert [
+            (_storage_time(event["start_iso"]), _storage_time(event["end_iso"]))
+            for event in links["google_events"]
+        ] == times
+        ics = client.get(links["ics"])
+        assert ics.status_code == 200, ics.text
+        events = Calendar.from_ical(ics.content).walk("VEVENT")
+        assert [str(event["UID"]) for event in events] == uids
+        assert [
+            (timezones.to_utc_storage(event.decoded("DTSTART")), timezones.to_utc_storage(event.decoded("DTEND")))
+            for event in events
+        ] == times
+    assert _appointment_ids(SEEDED_REQUEST_TOKEN) == ids
+    assert _appointment_times(SEEDED_REQUEST_TOKEN) == times
+    assert _notification_count(SEEDED_REQUEST_TOKEN) == 0
 
 
 def test_coach_can_decline_request_without_exposing_private_schedule(
@@ -1263,7 +1376,7 @@ def test_confirmation_cannot_commit_after_its_deadline(authenticated_api_client,
         request_id, prior_status = request.id, request.status
 
     validated = False
-    validate_occurrences = api_services._validate_occurrences
+    validate_slot = api_services._validate_confirmation_slot
 
     class ConfirmationClock(dt.datetime):
         @classmethod
@@ -1272,12 +1385,12 @@ def test_confirmation_cannot_commit_after_its_deadline(authenticated_api_client,
 
     def validate_and_advance(*args, **kwargs):
         nonlocal validated
-        result = validate_occurrences(*args, **kwargs)
+        result = validate_slot(*args, **kwargs)
         validated = True
         return result
 
     monkeypatch.setattr(api_services, "datetime", ConfirmationClock)
-    monkeypatch.setattr(api_services, "_validate_occurrences", validate_and_advance)
+    monkeypatch.setattr(api_services, "_validate_confirmation_slot", validate_and_advance)
     payload = {"slot_id": slot_id} if slot_id else {}
     response = client.post(f"/api/coach/lesson-requests/{token}/confirm", json=payload)
 
@@ -1374,6 +1487,9 @@ def test_coach_lesson_request_action_routes_require_coach_dependency(migrated_po
 
     app.dependency_overrides.clear()
     with db.SessionLocal() as session:
+        request = session.get(LessonRequestDB, SEEDED_REQUEST_TOKEN)
+        request.recurrence = "weekly"
+        request.recurrence_count = 2
         session.add(
             InstructorDB(
                 id="inst_not_owner",
@@ -1454,9 +1570,6 @@ def _expire_request(request_token: str) -> None:
 def _create_search_offer_ids(api_client) -> list[str]:
     return _create_offer_ids(api_client, minimum=2)
 
-def _create_weekly_offer_id(api_client) -> str:
-    return _create_offer_ids(api_client, requested_date=UPCOMING_FRIDAY, recurrence="weekly", minimum=1)[0]
-
 
 def _change_offer_duration(slot_id: str, *, duration_mins: int) -> None:
     session = db.SessionLocal()
@@ -1509,7 +1622,6 @@ def _create_offer_ids(
     api_client,
     *,
     requested_date: str = UPCOMING_THURSDAY,
-    recurrence: str = "single",
     minimum: int = 3,
 ) -> list[str]:
     day = dt.date.fromisoformat(requested_date).strftime("%a")
@@ -1525,7 +1637,6 @@ def _create_offer_ids(
             },
             "requested_date": requested_date,
             "duration_mins": 45,
-            "recurrence": "single",
             "windows": [
                 {
                     "id": "all_day",
@@ -1539,12 +1650,6 @@ def _create_offer_ids(
     assert response.status_code == 200, response.text
     slot_ids = [slot["id"] for slot in response.json()["slots"]]
     assert len(slot_ids) >= minimum
-    if recurrence == "weekly":
-        with db.SessionLocal.begin() as session:
-            for slot_id in slot_ids:
-                offer = session.get(InviteSlotOfferDB, slot_id)
-                offer.recurrence = "weekly"
-                offer.recurrence_count = 4
     return slot_ids
 
 
@@ -1552,13 +1657,11 @@ def _create_request_with_alternatives(
     api_client,
     *,
     requested_date: str = UPCOMING_THURSDAY,
-    recurrence: str = "single",
     alternative_count: int,
 ) -> tuple[str, str, list[dict]]:
     slot_ids = _create_offer_ids(
         api_client,
         requested_date=requested_date,
-        recurrence=recurrence,
         minimum=alternative_count + 1,
     )
     created = api_client.post(

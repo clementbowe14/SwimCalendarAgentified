@@ -166,14 +166,18 @@ test("Request management carries action data only for the selected request-bound
   assert.equal((html.match(/data-confirm-slot-id=/g) ?? []).length, 1);
 });
 
-test("API adapter confirms a request and returns its persisted calendar handoff", async () => {
+test("Mock confirmation returns one appointment and its single-event calendar handoff", async () => {
   const api = new MockInstructorCommandApi();
   const confirmed = await api.confirmRequest("req_sofia_0827");
   const updated = await api.getSnapshot(snapshot.instructor.id, snapshot.date);
 
   assert.equal(confirmed.status, "confirmed");
-  assert.equal(confirmed.appointment_ids.length, 2);
-  assert.equal(confirmed.calendar_links?.google_events.length, 2);
+  assert.equal(confirmed.appointment_id, "appt_req_sofia_0827_1");
+  assert.deepEqual(confirmed.appointment_ids, [confirmed.appointment_id]);
+  assert.deepEqual(confirmed.calendar_links?.google_events.map(({ start_iso, end_iso }) => [start_iso, end_iso]), [
+    ["2026-08-27T18:00:00.000Z", "2026-08-27T18:45:00.000Z"],
+  ]);
+  assert.deepEqual(await api.getAppointmentCalendarLinks(confirmed.appointment_ids[0]), confirmed.calendar_links);
   assert.equal(confirmed.email_delivery?.status, "queued");
   assert.equal(updated.requests.find((request) => request.id === "req_sofia_0827")?.status, "approved");
   assert.equal(candidateSlots[0].start_time, "2026-08-27T18:00:00");
@@ -192,7 +196,10 @@ test("Mock confirmation persists a selected alternative and enforces determinist
   assert.equal(updatedRequest?.status, "approved");
   assert.equal(updatedRequest?.requested_slot.id, selectedAlternative.id);
   assert.equal(updatedRequest?.requested_slot.start_time, selectedAlternative.start_time);
-  assert.equal(confirmed.calendar_links?.google_events[0].start_iso, "2026-08-27T18:45:00.000Z");
+  assert.deepEqual(confirmed.appointment_ids, [confirmed.appointment_id]);
+  assert.deepEqual(confirmed.calendar_links?.google_events.map(({ start_iso, end_iso }) => [start_iso, end_iso]), [
+    ["2026-08-27T18:45:00.000Z", "2026-08-27T19:30:00.000Z"],
+  ]);
   assert.deepEqual(explicitReplay, confirmed);
   assert.deepEqual(omittedReplay, confirmed);
   assert.equal(

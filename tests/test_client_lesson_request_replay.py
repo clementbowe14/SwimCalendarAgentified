@@ -137,7 +137,7 @@ def test_replay_requires_active_invite_through_response_read(api_client, monkeyp
 
 def test_concurrent_same_payload_returns_one_request(api_client, monkeypatch):
     payload = {"slot_id": _search_future_slots(api_client)[0]["id"], "idempotency_key": KEY}
-    validate = client_invites._validate_offer_occurrences
+    validate = client_invites._validate_offer_start
     checked = Barrier(2)
 
     def validate_together(*args):
@@ -145,7 +145,7 @@ def test_concurrent_same_payload_returns_one_request(api_client, monkeypatch):
         checked.wait(timeout=10)
         return location
 
-    monkeypatch.setattr(client_invites, "_validate_offer_occurrences", validate_together)
+    monkeypatch.setattr(client_invites, "_validate_offer_start", validate_together)
     with ThreadPoolExecutor(max_workers=2) as pool:
         responses = list(pool.map(lambda _: api_client.post(CREATE_PATH, json=payload), range(2)))
 
@@ -172,14 +172,14 @@ def test_concurrent_replay_after_provider_replacement_and_offer_removal(
             assert proceed.wait(timeout=10)
 
     if pause_during == "validation":
-        validate = client_invites._validate_offer_occurrences
+        validate = client_invites._validate_offer_start
 
         def pause_after_validation(*args):
             location = validate(*args)
             pause_first_submission()
             return location
 
-        monkeypatch.setattr(client_invites, "_validate_offer_occurrences", pause_after_validation)
+        monkeypatch.setattr(client_invites, "_validate_offer_start", pause_after_validation)
     else:
         load_offer = client_invites.require_active_search_offer
 
