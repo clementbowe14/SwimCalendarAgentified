@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type {
   AvailabilitySearchResponse,
   ClientIntake,
@@ -29,13 +29,15 @@ type AppProps = {
   api: ClientInviteApi;
   dataMode: ClientInviteDataMode["mode"];
   inviteToken: string | null;
+  requestToken: string | null;
   showMockBadge: boolean;
 };
 
 type InactiveInviteStatus = "invite-expired" | "invite-unavailable";
 type BootstrapStatus = InactiveInviteStatus | "loading" | "ready" | "error" | "missing-token" | "request-unavailable";
 
-export default function App({ api, dataMode, inviteToken, showMockBadge }: AppProps) {
+export default function App({ api, dataMode, inviteToken, requestToken, showMockBadge }: AppProps) {
+  const directStatus = requestToken !== null;
   const initialEnvelope = dataMode === "mock" ? createMockEnvelope(inviteToken ?? inviteEnvelope.invite_token) : null;
   const [envelope, setEnvelope] = useState<ClientInviteEnvelope | null>(initialEnvelope);
   const [intake, setIntake] = useState<ClientIntake | null>(initialEnvelope?.intake ?? null);
@@ -44,9 +46,11 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
   const [lessonRequest, setLessonRequest] = useState<LessonRequest | null>(null);
   const [loading, setLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [bootstrapStatus, setBootstrapStatus] = useState<BootstrapStatus>(
-    dataMode === "mock" ? "ready" : inviteToken ? "loading" : "missing-token",
-  );
+  const [bootstrapStatus, setBootstrapStatus] = useState<BootstrapStatus>(() => {
+    if (dataMode === "mock") return "ready";
+    if (directStatus && !requestToken) return "request-unavailable";
+    return inviteToken || requestToken ? "loading" : "missing-token";
+  });
   const [bootstrapError, setBootstrapError] = useState("");
   const [bootstrapAttempt, setBootstrapAttempt] = useState(0);
   const inviteExpiry = dataMode === "http" ? envelope?.expiresAt ?? envelope?.expires_at_iso : undefined;
@@ -63,9 +67,17 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
   const intakeActionInFlight = useRef(false);
   const requestUpdateInFlight = useRef(false);
   const rejectedAlternatives = useRef(new Set<string>());
+  const entryMounted = useRef(false);
+
+  useLayoutEffect(() => {
+    entryMounted.current = true;
+    return () => {
+      entryMounted.current = false;
+    };
+  }, []);
 
   useEffect(() => {
-    if (dataMode !== "http" || !inviteToken) return;
+    if (dataMode !== "http" || (!requestToken && !inviteToken)) return;
 
     let active = true;
     setBootstrapStatus("loading");
@@ -76,26 +88,43 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
     setLessonRequest(null);
     setFlow(createFlow(null));
 
-    api
-      .getInvite(inviteToken)
-      .then((nextEnvelope) => {
+    async function loadLink() {
+      if (requestToken) {
+        const request = await api.getLessonRequestStatus(requestToken);
         if (!active) return;
-        setEnvelope(nextEnvelope);
-        setIntake(nextEnvelope.intake);
-        setFlow(createFlow(nextEnvelope));
-        setBootstrapStatus("ready");
-      })
-      .catch((error: unknown) => {
+        if (request.id !== requestToken) throw new Error("Request status mismatch");
+        setLessonRequest(normalizeLessonRequest(request));
+        setFlow({ ...createFlow(null), step: "request" });
+      } else if (inviteToken) {
+        const invite = await api.getInvite(inviteToken);
         if (!active) return;
-        const inactive = getInactiveInviteStatus(error);
-        if (!inactive) setBootstrapError(readApiError(error));
-        setBootstrapStatus(inactive ?? "error");
-      });
+        setEnvelope(invite);
+        setIntake(invite.intake);
+        setFlow(createFlow(invite));
+      }
+      setBootstrapStatus("ready");
+    }
+
+    void loadLink().catch((error: unknown) => {
+      if (!active) return;
+      if (directStatus) {
+        if (error instanceof ClientInviteApiError && error.status === 404) {
+          setBootstrapStatus("request-unavailable");
+        } else {
+          setBootstrapError("Try loading your appointment request again.");
+          setBootstrapStatus("error");
+        }
+        return;
+      }
+      const inactive = getInactiveInviteStatus(error);
+      if (!inactive) setBootstrapError(readApiError(error));
+      setBootstrapStatus(inactive ?? "error");
+    });
 
     return () => {
       active = false;
     };
-  }, [api, bootstrapAttempt, dataMode, inviteToken]);
+  }, [api, bootstrapAttempt, dataMode, directStatus, inviteToken, requestToken]);
 
   useEffect(() => {
     const didStepChange = previousStepRef.current !== flow.step;
@@ -114,14 +143,9 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
 
   const goToStep = (step: InviteStep) => setFlow((current) => ({ ...current, step }));
   const applyLessonRequest = useCallback((request: LessonRequest) => {
-    const status = request.status === "needs_new_times" && request.alternative_slots.length === 0
-      ? "awaiting_alternatives"
-      : request.status;
-    const confirmation = status === "confirmed" && request.confirmation?.calendar_links
-      ? request.confirmation
-      : null;
-    setLessonRequest({ ...request, status, confirmation });
-    if (!confirmation) {
+    const next = normalizeLessonRequest(request);
+    setLessonRequest(next);
+    if (!next.confirmation) {
       setFlow((current) => current.step === "calendar" ? { ...current, step: "request" } : current);
     }
   }, []);
@@ -231,6 +255,7 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
 
   const requestSelectedSlot = async () => {
     if (!envelope || !flow.selectedSlotId || loading) return;
+    const entryUrl = window.location.href;
     setLoading(true);
     setErrorMessage(null);
     try {
@@ -239,6 +264,11 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
         ? `invite-request-retry:${restartId}:${flow.selectedSlotId}`
         : `invite-request:${envelope.invite_token}:${flow.selectedSlotId}`;
       const request = await api.requestLessonSlot(envelope.invite_token, flow.selectedSlotId, idempotencyKey);
+      if (!entryMounted.current || window.location.href !== entryUrl) return;
+      if (dataMode === "http") {
+        const statusFragment = new URLSearchParams({ request_token: request.id });
+        window.history.replaceState(window.history.state, "", `/#${statusFragment}`);
+      }
       rejectedAlternatives.current.clear();
       applyLessonRequest(request);
       setFlow((current) => ({ ...current, step: "request" }));
@@ -298,7 +328,7 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
         return;
       }
       setErrorMessage(slotId === undefined
-        ? readApiError(error)
+        ? "We couldn’t refresh your request status. Try again."
         : "We couldn’t select that time or refresh your request status. Please refresh status to try again.");
     } finally {
       requestUpdateInFlight.current = false;
@@ -318,13 +348,20 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
 
   const findAnotherTime = async () => {
     if (!envelope || !lessonRequest || requestUpdateInFlight.current) return;
+    const entryUrl = window.location.href;
     requestUpdateInFlight.current = true;
     setLoading(true);
     setErrorMessage(null);
     try {
       const latestInvite = await api.getInvite(envelope.invite_token);
-      // Keep retries tied to this restart across reloads of the same invite.
-      window.history.replaceState({ ...window.history.state, clientInviteRestartId: crypto.randomUUID() }, "");
+      if (!entryMounted.current || window.location.href !== entryUrl) return;
+      // Return to the invite URL and keep retries tied to this restart after reload.
+      const inviteQuery = new URLSearchParams({ invite_token: envelope.invite_token });
+      window.history.replaceState(
+        { ...window.history.state, clientInviteRestartId: crypto.randomUUID() },
+        "",
+        dataMode === "http" ? `/?${inviteQuery}` : undefined,
+      );
       setEnvelope(latestInvite);
       setIntake(latestInvite.intake);
       setSlotResponse(null);
@@ -349,17 +386,19 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
   const screenStatus = bootstrapStatus === "ready" && inviteExpired && !lessonRequest
     ? "invite-expired"
     : bootstrapStatus;
-  if (screenStatus !== "ready" || !envelope || !intake) {
+  const onRequestStep = flow.step === "request" || flow.step === "calendar";
+  if (screenStatus !== "ready" || (onRequestStep ? !lessonRequest : !envelope || !intake)) {
     return (
       <BootstrapScreen
         status={screenStatus}
+        directStatus={directStatus}
         error={bootstrapError}
         onRetry={() => setBootstrapAttempt((attempt) => attempt + 1)}
       />
     );
   }
 
-  const heroContent = getHeroContent(flow.step, envelope.instructor_name, lessonRequest);
+  const heroContent = getHeroContent(flow.step, envelope?.instructor_name ?? "your provider", lessonRequest);
   return (
     <main className="client-page">
       {showMockBadge ? <div className="mock-data-badge">Mock data</div> : null}
@@ -367,18 +406,18 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
         eyebrow={heroContent.eyebrow}
         title={heroContent.title}
         copy={heroContent.copy}
-        businessName={envelope.business_name}
-        showAvailabilityProof={flow.step !== "request" && flow.step !== "calendar"}
+        businessName={envelope?.business_name}
+        showAvailabilityProof={!onRequestStep}
         titleRef={stepTitleRef}
       />
-      <FlowProgress currentStep={flow.step} />
+      {directStatus ? null : <FlowProgress currentStep={flow.step} />}
       {errorMessage && flow.step !== "intake" && flow.step !== "preferences" ? (
         <div className="error-strip" role="alert">
           {errorMessage}
         </div>
       ) : null}
 
-      {flow.step === "intake" ? (
+      {flow.step === "intake" && envelope && intake ? (
         <InviteLandingScreen
           intake={intake}
           instructorName={envelope.instructor_name}
@@ -391,7 +430,7 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
         />
       ) : null}
 
-      {flow.step === "preferences" ? (
+      {flow.step === "preferences" && envelope ? (
         <AvailabilityPreferencesScreen
           durationMins={flow.duration_mins}
           allowedDurationsMins={envelope.allowed_durations_mins}
@@ -406,7 +445,7 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
         />
       ) : null}
 
-      {flow.step === "results" && slotResponse ? (
+      {flow.step === "results" && envelope && slotResponse ? (
         <SlotResultsScreen
           response={slotResponse}
           instructorName={envelope.instructor_name}
@@ -432,10 +471,10 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
       {flow.step === "request" && lessonRequest && !requestDeadlineReached ? (
         <LessonRequestStatusScreen
           lessonRequest={lessonRequest}
-          instructorName={envelope.instructor_name}
+          instructorName={envelope?.instructor_name}
           onRefreshStatus={refreshStatus}
           onSelectAlternative={updateLessonRequest}
-          onFindNewTimes={findAnotherTime}
+          onFindNewTimes={envelope ? findAnotherTime : undefined}
           onCalendar={() => void updateLessonRequest(undefined, true)}
           checkingStatus={loading}
         />
@@ -455,10 +494,12 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
 
 function BootstrapScreen({
   status,
+  directStatus,
   error,
   onRetry,
 }: {
   status: BootstrapStatus;
+  directStatus: boolean;
   error: string;
   onRetry: () => void;
 }) {
@@ -479,7 +520,7 @@ function BootstrapScreen({
     return (
       <main className="client-page bootstrap-page">
         <section className="bootstrap-card" role="status">
-          <p className="eyebrow">Client invitation</p>
+          <p className="eyebrow">Appointment request</p>
           <h1>Request unavailable</h1>
           <p>This request is no longer available. Ask your service provider for a new scheduling link.</p>
         </section>
@@ -491,8 +532,8 @@ function BootstrapScreen({
     return (
       <main className="client-page bootstrap-page">
         <section className="bootstrap-card" role="status" aria-live="polite">
-          <p className="eyebrow">Client invitation</p>
-          <h1>Loading your invitation</h1>
+          <p className="eyebrow">{directStatus ? "Appointment request" : "Client invitation"}</p>
+          <h1>{directStatus ? "Loading your request" : "Loading your invitation"}</h1>
           <p>We’re securely retrieving the appointment details from your scheduling link.</p>
           <div className="bootstrap-skeleton" aria-hidden="true"><span /><span /><span /></div>
         </section>
@@ -515,13 +556,23 @@ function BootstrapScreen({
   return (
     <main className="client-page bootstrap-page">
       <section className="bootstrap-card" role="alert">
-        <p className="eyebrow">Client invitation</p>
-        <h1>We couldn’t load this invitation</h1>
+        <p className="eyebrow">{directStatus ? "Appointment request" : "Client invitation"}</p>
+        <h1>{directStatus ? "We couldn’t load this request" : "We couldn’t load this invitation"}</h1>
         <p>{error || "The scheduling service is unavailable right now."}</p>
         <button className="primary-button" type="button" onClick={onRetry}>Try again</button>
       </section>
     </main>
   );
+}
+
+function normalizeLessonRequest(request: LessonRequest): LessonRequest {
+  const status = request.status === "needs_new_times" && request.alternative_slots.length === 0
+    ? "awaiting_alternatives"
+    : request.status;
+  const confirmation = status === "confirmed" && request.confirmation?.calendar_links
+    ? request.confirmation
+    : null;
+  return { ...request, status, confirmation };
 }
 
 function useDeadline(deadline: string | number | null | undefined): boolean {

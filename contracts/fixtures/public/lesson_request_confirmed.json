@@ -17,7 +17,6 @@
     "message": "Your appointment is confirmed for Sat, Aug 29 at 12:30 PM."
   },
   "id": "req_contract_confirmed",
-  "invite_token": "invite_sofia_0826",
   "notifications": [
     {
       "channel": "sms",

@@ -1263,13 +1263,18 @@ ClientInviteRequestStatus = Literal[
 ]
 
 
+class ClientInviteExpiredSlot(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    display: str
+
+
 class ClientInviteLessonRequestResponse(BaseModel):
     notifications: list[NotificationStatus] = Field(default_factory=list)
     id: str
-    invite_token: str
-    slot: ClientInviteSlot
+    slot: ClientInviteSlot | ClientInviteExpiredSlot
     status: ClientInviteRequestStatus
-    requested_at_iso: datetime
+    requested_at_iso: datetime | None
     refresh_in_ms: int | None = None
     alternative_slots: list[ClientInviteSlot] = Field(default_factory=list)
     confirmation: Optional[ClientInviteLessonConfirmation] = None

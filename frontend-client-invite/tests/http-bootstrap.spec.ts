@@ -186,7 +186,7 @@ test.describe("one-time availability search", () => {
 
   test("completes intake before searching and requests the selected later-day offer", async ({ page }) => {
     const laterSlot = rangeResponse.slots[1];
-    const requested = { ...createRequestedLesson(laterSlot), invite_token: serverEnvelope.invite_token };
+    const requested = createRequestedLesson(laterSlot);
     let releaseSearch = () => {};
     let releaseCompletion = () => {};
     const searchGate = new Promise<void>((resolve) => { releaseSearch = resolve; });
@@ -281,6 +281,64 @@ test.describe("one-time availability search", () => {
     await expect(alternative).toContainText("30 min · 42 Server Lane");
     await expect(alternative).not.toContainText(/travel|buffer|distance|weekly/i);
   });
+
+  for (const action of ["submission", "recovery"] as const) {
+    test(`keeps the open request URL when an earlier ${action} finishes`, async ({ page }) => {
+      const apiBase = "http://127.0.0.1:3109/api/public";
+      const invitePath = `${apiBase}/client-invites/${serverEnvelope.invite_token}`;
+      const pendingPath = action === "submission" ? `${invitePath}/lesson-requests` : invitePath;
+      const declined = { ...createRequestedLesson(rangeResponse.slots[0]), status: "declined" };
+      const completed = {
+        ...serverEnvelope,
+        completed_preferences: { duration_mins: 30, windows: [] },
+      };
+      let delayAction = false;
+      let releaseAction = () => {};
+      const actionGate = new Promise<void>((resolve) => { releaseAction = resolve; });
+      await page.route(apiPattern, async (route) => {
+        const url = route.request().url();
+        if (delayAction && url === pendingPath) await actionGate;
+        if (url.endsWith("/availability/search")) return route.fulfill({ json: rangeResponse });
+        if (url.endsWith("/lesson-requests")) return route.fulfill({ json: declined });
+        return route.fulfill({ json: completed });
+      });
+      await page.route(`${apiBase}/lesson-requests/another-request`, (route) =>
+        route.fulfill({ json: { ...declined, id: "another-request", status: "cancelled" } }),
+      );
+
+      await page.goto("/?invite_token=server-invite-token");
+      await page.getByRole("button", { name: "Show available times" }).click();
+      if (action === "recovery") {
+        await page.getByRole("button", { name: "Request this time" }).click();
+        await expect(page.getByRole("heading", { name: "Request declined" })).toBeVisible();
+      }
+
+      const actionStarted = page.waitForRequest((request) => request.url() === pendingPath);
+      const actionFinished = page.waitForEvent("requestfinished", {
+        predicate: (request) => request.url() === pendingPath,
+      });
+      const activeRequestUrl = "/#request_token=another-request";
+      try {
+        delayAction = true;
+        await page.getByRole("button", {
+          name: action === "submission" ? "Request this time" : "Request a different time",
+        }).click();
+        await actionStarted;
+        // Change only the fragment so the earlier response still reaches this tab.
+        await page.evaluate(() => { window.location.hash = "request_token=another-request"; });
+        await expect(page.getByRole("heading", { name: "Appointment cancelled" })).toBeVisible();
+      } finally {
+        releaseAction();
+      }
+
+      await actionFinished;
+      await page.evaluate(() => new Promise<void>((resolve) => {
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+      }));
+      await expect(page).toHaveURL(activeRequestUrl);
+      await expect(page.getByRole("heading", { name: "Appointment cancelled" })).toBeVisible();
+    });
+  }
 
   test("hides saved intake when an idle invitation expires", async ({ page }) => {
     await page.clock.install({ time: new Date("2026-08-27T12:00:00Z") });

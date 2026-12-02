@@ -1336,9 +1336,16 @@ def test_public_open_request_expires_at_either_deadline(api_client, expire_invit
 
     response = api_client.get(path)
     assert response.status_code == 200, response.text
-    assert response.json()["status"] == "expired"
-    assert response.json()["alternative_slots"] == []
-    assert response.json()["confirmation"] is None
+    assert response.json() == {
+        "id": token,
+        "status": "expired",
+        "requested_at_iso": None,
+        "refresh_in_ms": None,
+        "slot": {"display": "Time unavailable"},
+        "alternative_slots": [],
+        "notifications": [],
+        "confirmation": None,
+    }
     assert api_client.get(legacy_path).json()["status"] == "expired"
 
 

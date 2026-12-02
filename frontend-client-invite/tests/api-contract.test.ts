@@ -90,7 +90,6 @@ test("client invite intake and request creation use the public invite routes", a
     if ("slot_id" in body) {
       return jsonResponse({
         id: "req_contract_pending",
-        invite_token: "invite_sofia_0826",
         slot: {
           id: body.slot_id,
           start_iso: "2026-08-29T12:30:00",
@@ -119,6 +118,7 @@ test("client invite intake and request creation use the public invite routes", a
   assert.equal(calls[1].init?.credentials, "omit");
   assert.equal(calls[0].init?.redirect, "error");
   assert.equal(calls[1].init?.redirect, "error");
+  assert.equal(calls[1].init?.cache, "no-store");
   assert.deepEqual(JSON.parse(String(calls[0].init?.body)), {
     ...intake, guardian_phone: intake.phone, guardian_email: intake.email,
   });

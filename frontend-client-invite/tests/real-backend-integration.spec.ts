@@ -10,7 +10,7 @@ if (!apiBase) {
 const backend = new URL(apiBase).origin;
 
 test.describe("live backend calendar and notification handoff", () => {
-  test("one-time booking, canonical coach confirmation, notification refresh and parsed calendar download", async ({ page, request, context }, testInfo) => {
+  test("one-time booking, canonical coach confirmation, notification refresh and parsed calendar download", async ({ browser, page, request, context }, testInfo) => {
     const backendUrl = new URL(backend);
     const token = await mintClientInvite();
     const name = "Calendar Test Client";
@@ -67,11 +67,17 @@ test.describe("live backend calendar and notification handoff", () => {
     expect(createdResponse.ok()).toBeTruthy();
     const created = await createdResponse.json() as LessonRequest;
     expect(created.notifications).toEqual([]);
-    expect(created.slot.duration_mins).toBe(45);
-    expect(Object.keys(created.slot).sort()).toEqual(
+    expect(created).not.toHaveProperty("invite_token");
+    expect(created.slot!.duration_mins).toBe(45);
+    expect(Object.keys(created.slot!).sort()).toEqual(
       ["display", "duration_mins", "end_iso", "id", "location_address", "start_iso"],
     );
-    const selectedOccurrence = eventInstants(created.slot);
+    const selectedOccurrence = eventInstants(created.slot!);
+    await expect(page).toHaveURL((url) =>
+      !url.search && new URLSearchParams(url.hash.slice(1)).get("request_token") === created.id,
+    );
+    await page.reload();
+    await expect(page.getByRole("button", { name: "Check confirmation" })).toBeEnabled();
     const persistedResponse = await request.get(
       `${apiBase}/lesson-requests/${encodeURIComponent(created.id)}`,
     );
@@ -79,16 +85,28 @@ test.describe("live backend calendar and notification handoff", () => {
     const persisted = await persistedResponse.json() as LessonRequest;
     expect(persisted.id).toBe(created.id);
     expect(persisted.status).toBe("requested");
-    expect(eventInstants(persisted.slot)).toEqual(selectedOccurrence);
+    expect(eventInstants(persisted.slot!)).toEqual(selectedOccurrence);
     const coachConfirmation = await confirmWithIsolatedCoachSession(created.id);
     expect(coachConfirmation.status).toBe("confirmed");
     expect(coachConfirmation.appointment_ids).toHaveLength(1);
     expect(coachConfirmation.calendar_links).not.toBeNull();
+
+    const freshPage = await browser.newPage();
+    try {
+      await freshPage.goto(page.url());
+      await expect(freshPage.getByRole("heading", { name: "Appointment confirmed", level: 1 })).toBeVisible();
+      await freshPage.getByRole("button", { name: "Add to calendar" }).click();
+      await expect(freshPage.getByRole("link", { name: "Google Calendar", exact: true })).toBeEnabled();
+      await expect(freshPage.getByRole("button", { name: "Download .ics", exact: true })).toBeEnabled();
+    } finally {
+      await freshPage.close();
+    }
+
     const refreshedPromise = page.waitForResponse((r) => r.request().method() === "GET" && r.url().endsWith(`/lesson-requests/${created.id}`));
     await page.getByRole("button", { name: "Check confirmation" }).click();
     const confirmed = await (await refreshedPromise).json() as LessonRequest;
     expect(confirmed.status).toBe("confirmed");
-    expect(eventInstants(confirmed.slot)).toEqual(selectedOccurrence);
+    expect(eventInstants(confirmed.slot!)).toEqual(selectedOccurrence);
     expect(confirmed.confirmation).not.toBeNull();
     expect(confirmed.confirmation!.calendar_links.google_events.map(eventInstants)).toEqual(
       coachConfirmation.calendar_links!.google_events.map(eventInstants),

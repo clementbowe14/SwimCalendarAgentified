@@ -14,7 +14,7 @@ from sqlalchemy import and_, or_
 
 from app import db
 from app.api_errors import ApiException, IdempotencyConflict, InviteExpired, InviteLinkUnavailable, InviteNotFound
-from app.client_invite_links import client_invite_origin, client_invite_share_url
+from app.client_invite_links import client_invite_origin, client_invite_share_url, client_request_status_url
 from app.config import demo_data_access_enabled_from_env
 from app.models import (
     AppointmentDB,
@@ -81,9 +81,16 @@ def enqueue_confirmation(session, lesson_request, appointments):
     occurrences = [{"start_iso": a.start_time.replace(tzinfo=timezone.utc).isoformat(),
                     "end_iso": a.end_time.replace(tzinfo=timezone.utc).isoformat()}
                    for a in sorted(appointments, key=lambda a: a.start_time)]
+    context = {"title": "Swim lesson", "address": lesson_request.client_address, "occurrences": occurrences}
+    try:
+        origin = client_invite_origin()
+    except InviteLinkUnavailable:
+        pass
+    else:
+        context["request_status_url"] = client_request_status_url(origin, lesson_request.request_token)
     return _enqueue(session, lesson_request.invite_token, lesson_request.instructor_id,
                     "confirmation", f"confirmation:{lesson_request.id}",
-                    {"title": "Swim lesson", "address": lesson_request.client_address, "occurrences": occurrences}, lesson_request.id)
+                    context, lesson_request.id)
 
 
 def _statuses(events):

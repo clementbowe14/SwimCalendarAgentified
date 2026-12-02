@@ -26,7 +26,7 @@ export function CalendarHandoffScreen({
           <div className="confirmed-message">
             <span>Appointment confirmed</span>
             <ConfirmedOccurrences confirmation={confirmation} />
-            {confirmation ? <small>{lessonRequest.slot.location_address}</small> : <p role="status">Calendar links are no longer available.</p>}
+            {confirmation ? <small>{lessonRequest.slot?.location_address}</small> : <p role="status">Calendar links are no longer available.</p>}
           </div>
           {confirmation && <CalendarActions
             confirmation={confirmation}

@@ -66,7 +66,6 @@ export const slotResponse: AvailabilitySearchResponse = {
 
 export const createRequestedLesson = (slot: AvailabilitySlot): LessonRequest => ({
   id: "request_sofia_001",
-  invite_token: inviteEnvelope.invite_token,
   slot,
   status: "requested",
   requested_at_iso: "2026-08-27T13:30:00-05:00",

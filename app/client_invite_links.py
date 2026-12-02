@@ -1,4 +1,4 @@
-"""Build client invitation links from the deployment's public origin."""
+"""Build client links from the deployment's public origin."""
 
 import os
 from urllib.parse import urlencode, urlsplit, urlunsplit
@@ -39,3 +39,7 @@ def client_invite_origin() -> str:
 
 def client_invite_share_url(origin: str, token: str) -> str:
     return origin + "/?" + urlencode({"invite_token": token})
+
+
+def client_request_status_url(origin: str, token: str) -> str:
+    return origin + "/#" + urlencode({"request_token": token})
