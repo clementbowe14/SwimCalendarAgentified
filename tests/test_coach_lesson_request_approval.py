@@ -1058,6 +1058,37 @@ def test_selection_after_confirmation_cannot_reopen_request(authenticated_api_cl
     assert _appointment_count_for_request(request_token) == 1
 
 
+def test_later_blocked_occurrence_hides_the_weekly_alternative(authenticated_api_client):
+    client = authenticated_api_client
+    token, _, alternatives = _create_request_with_alternatives(
+        client, requested_date=UPCOMING_FRIDAY, recurrence="weekly", alternative_count=1,
+    )
+    slot_id = alternatives[0]["id"]
+    blocker_id = "weekly-alternative-second-occurrence"
+    with db.SessionLocal.begin() as session:
+        offer = session.get(InviteSlotOfferDB, slot_id)
+        timezone_name = session.get(InstructorDB, offer.instructor_id).timezone
+        first_local = timezones.storage_to_local(offer.slot_start, timezone_name).replace(tzinfo=None)
+        second_local = timezones.validate_local_datetime(first_local + dt.timedelta(weeks=1), timezone_name)
+        start = timezones.to_utc_storage(second_local)
+        session.add(AppointmentDB(
+            id=blocker_id, instructor_id=offer.instructor_id, title="Unavailable",
+            start_time=start, end_time=start + dt.timedelta(minutes=offer.duration_mins),
+            event_type="block", blocker_kind="unavailable", status="scheduled", is_break=False,
+        ))
+
+    path = f"/api/public/lesson-requests/{token}"
+    status = client.get(path).json()
+    assert status["status"] == "awaiting_alternatives"
+    assert status["alternative_slots"] == []
+    assert client.get(f"/api/public/requests/{token}").json()["status"] == "awaiting_alternatives"
+
+    with db.SessionLocal.begin() as session:
+        session.get(AppointmentDB, blocker_id).status = "cancelled"
+    assert client.get(path).json()["alternative_slots"] == alternatives
+    assert client.post(f"{path}/select-alternative", json={"slot_id": slot_id}).status_code == 200
+
+
 def test_weekly_selected_alternative_has_ordered_coach_and_public_occurrences(
     authenticated_api_client,
 ):
@@ -1205,6 +1236,45 @@ def test_public_cancelled_request_disables_calendar_after_confirmation(
     legacy = client.get(f"/api/public/requests/{token}")
     assert legacy.json()["status"] == "cancelled"
     assert "cancelled" in legacy.json()["message"]
+
+
+@pytest.mark.parametrize("expire_invite", [False, True])
+def test_confirmation_cannot_commit_after_its_deadline(authenticated_api_client, monkeypatch, expire_invite):
+    token = SEEDED_REQUEST_TOKEN
+    deadline = dt.datetime.utcnow() + dt.timedelta(minutes=10)
+    with db.SessionLocal.begin() as session:
+        request = session.query(LessonRequestDB).filter_by(request_token=token).one()
+        if expire_invite:
+            request.invite.expires_at = deadline
+        else:
+            request.expires_at = deadline
+        request_id = request.id
+
+    validated = False
+    validate_occurrences = api_services._validate_occurrences
+
+    class ConfirmationClock(dt.datetime):
+        @classmethod
+        def utcnow(cls):
+            return deadline if validated else dt.datetime.utcnow()
+
+    def validate_and_advance(*args, **kwargs):
+        nonlocal validated
+        result = validate_occurrences(*args, **kwargs)
+        validated = True
+        return result
+
+    monkeypatch.setattr(api_services, "datetime", ConfirmationClock)
+    monkeypatch.setattr(api_services, "_validate_occurrences", validate_and_advance)
+    response = authenticated_api_client.post(f"/api/coach/lesson-requests/{token}/confirm", json={})
+
+    assert validated
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "LESSON_REQUEST_EXPIRED"
+    with db.SessionLocal() as session:
+        assert session.get(LessonRequestDB, request_id).status == "pending"
+        assert not session.query(AppointmentDB).filter_by(request_id=request_id).count()
+        assert not session.query(NotificationEventDB).filter_by(request_id=request_id).count()
 
 
 @pytest.mark.parametrize("expire_invite", [False, True])

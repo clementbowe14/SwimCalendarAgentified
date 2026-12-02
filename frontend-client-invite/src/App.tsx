@@ -7,7 +7,7 @@ import type {
   LessonRequest,
   RequestStatus,
 } from "./api/types";
-import { ClientInviteApiError } from "./api/clientInviteApi";
+import { ClientInviteApiError, parseUtcTimestamp } from "./api/clientInviteApi";
 import type { ClientInviteDataMode } from "./api/dataMode";
 import { BrandHeader } from "./components/BrandHeader";
 import { FlowProgress } from "./components/FlowProgress";
@@ -49,7 +49,7 @@ export default function App({ api, dataMode, inviteToken, showMockBadge }: AppPr
   );
   const [bootstrapError, setBootstrapError] = useState("");
   const [bootstrapAttempt, setBootstrapAttempt] = useState(0);
-  const inviteExpiry = dataMode === "http" ? envelope?.expires_at_iso : undefined;
+  const inviteExpiry = dataMode === "http" ? envelope?.expiresAt ?? envelope?.expires_at_iso : undefined;
   const inviteExpired = useDeadline(inviteExpiry);
   const openRequest = lessonRequest && ["requested", "needs_new_times", "awaiting_alternatives"].includes(lessonRequest.status);
   const requestDeadline = dataMode === "http" && openRequest
@@ -532,7 +532,7 @@ function useDeadline(deadline: string | number | null | undefined): boolean {
     // Request deadlines use the monotonic clock. Older invite deadlines are absolute UTC timestamps.
     const expiresAt = serverRelative
       ? deadline
-      : Date.parse(/(?:Z|[+-]\d{2}:\d{2})$/i.test(deadline) ? deadline : deadline + "Z");
+      : parseUtcTimestamp(deadline);
     if (!Number.isFinite(expiresAt)) return;
 
     let timer: number | undefined;
@@ -553,7 +553,7 @@ function useDeadline(deadline: string | number | null | undefined): boolean {
     };
   }, [deadline]);
 
-  return deadline != null && reachedAt === deadline;
+  return deadline != null && (reachedAt === deadline || (typeof deadline === "number" && deadline <= performance.now()));
 }
 
 function createFlow(envelope: ClientInviteEnvelope | null): InviteFlowState {

@@ -104,6 +104,7 @@ export type ClientInviteEnvelope = {
   service_name: string | null;
   service_location: { address: string } | null;
   expires_at_iso: string;
+  expiresAt?: number;
   intake: ClientIntake;
   completed_preferences: { duration_mins: number; windows: AvailabilityWindowInput[] } | null;
   preferred_duration_mins: number;

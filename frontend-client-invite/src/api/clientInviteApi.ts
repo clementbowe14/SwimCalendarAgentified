@@ -24,6 +24,10 @@ import {
 
 const wait = (ms: number) => new Promise((resolve) => globalThis.setTimeout(resolve, ms));
 
+export function parseUtcTimestamp(value: string): number {
+  return Date.parse(/(?:Z|[+-]\d{2}:\d{2})$/i.test(value) ? value : value + "Z");
+}
+
 type ApiErrorResponse = {
   error?: {
     code?: string;
@@ -225,20 +229,25 @@ export class FetchClientInviteApi implements ClientInviteApi {
   }
 
   private async fetchLessonRequest(path: string, init?: RequestInit): Promise<LessonRequest> {
+    const startedAt = performance.now();
     const { refresh_in_ms: delay, ...request } = await this.fetchJson<LessonRequest & {
       refresh_in_ms?: number | null;
     }>(path, init);
-    // Capture a new deadline for every server response without relying on the device clock.
+    // Count response time against the server budget so a delayed response cannot restore an expired choice.
     return typeof delay === "number" && Number.isFinite(delay)
-      ? { ...request, refreshAt: performance.now() + Math.max(1, delay) }
+      ? { ...request, refreshAt: startedAt + Math.max(1, delay) }
       : request;
   }
 
   private async fetchInvite(path: string, init?: RequestInit): Promise<ClientInviteEnvelope> {
-    const envelope = await this.fetchJson<InviteEnvelopeResponse>(path, init);
+    const startedAt = performance.now();
+    const response = await this.fetchResponse(path, init);
+    const envelope: InviteEnvelopeResponse = await response.json();
+    const delay = parseUtcTimestamp(envelope.expires_at_iso) - Date.parse(response.headers.get("Date") ?? "");
     const { guardian_phone, guardian_email, ...intake } = envelope.intake;
     return {
       ...envelope,
+      ...(Number.isFinite(delay) ? { expiresAt: startedAt + Math.max(1, delay) } : {}),
       completed_preferences: envelope.completed_preferences ?? null,
       intake: {
         ...intake,
@@ -248,7 +257,11 @@ export class FetchClientInviteApi implements ClientInviteApi {
     };
   }
 
-  private async fetchJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+  private async fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
+    return (await this.fetchResponse(path, init)).json() as Promise<T>;
+  }
+
+  private async fetchResponse(path: string, init: RequestInit = {}): Promise<Response> {
     const response = await fetch(`${this.baseUrl}${path}`, {
       ...init,
       credentials: "omit",
@@ -264,7 +277,7 @@ export class FetchClientInviteApi implements ClientInviteApi {
       throw await toApiError(response);
     }
 
-    return response.json() as Promise<T>;
+    return response;
   }
 }
 

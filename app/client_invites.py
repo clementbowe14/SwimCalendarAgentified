@@ -2,15 +2,16 @@ import asyncio
 import datetime
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from math import ceil
 from threading import BoundedSemaphore
 from typing import Optional
 from uuid import uuid4
 
 from pydantic import ValidationError
+from sqlalchemy import and_, or_
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Query, Session
 
 from app import db, timezones, tools
 from app.calendar_handoff import calendar_ics, calendar_links
@@ -975,30 +976,13 @@ def _validate_offer_occurrences(
     buffer_policy: BufferPolicy,
     provider: ProviderConfiguration,
 ) -> LocationInfo:
-    timezone_name = provider.timezone
-    base_local = timezones.storage_to_local(offer.slot_start, timezone_name)
-    count = offer.recurrence_count if offer.recurrence == "weekly" else 1
-    if base_local.date() != offer.requested_date:
-        raise InvalidSchedulingRequest("The selected lesson time is no longer available.")
     at_facility = offer.location_type == "facility"
     location = None
     if at_facility or is_range_slot_offer(offer.id):
         location = LocationInfo(
             address=offer.location_address, lat=offer.lat, lng=offer.lng, is_instructor_facility=at_facility,
         )
-    for index in range(count):
-        occurrence = base_local
-        if offer.recurrence == "weekly":
-            local_label = base_local.replace(tzinfo=None) + datetime.timedelta(days=7 * index)
-            try:
-                occurrence = timezones.validate_local_datetime(local_label, timezone_name)
-            except (
-                timezones.AmbiguousLocalTimeError,
-                timezones.NonexistentLocalTimeError,
-            ) as exc:
-                raise InvalidSchedulingRequest(
-                    "The selected lesson time is no longer available."
-                ) from exc
+    for occurrence in _offer_occurrence_starts(offer, provider.timezone):
         location, slot = _revalidate_requested_start(
             provider, occurrence, offer.duration_mins, buffer_policy,
             address=offer.location_address, at_facility=at_facility, location=location,
@@ -1007,6 +991,24 @@ def _validate_offer_occurrences(
             raise InvalidSchedulingRequest("The selected lesson time is no longer available.")
     assert location is not None
     return location
+
+
+def _offer_occurrence_starts(
+    offer: InviteSlotOfferDB, timezone_name: str,
+) -> Iterator[datetime.datetime]:
+    base_local = timezones.storage_to_local(offer.slot_start, timezone_name)
+    if base_local.date() != offer.requested_date:
+        raise InvalidSchedulingRequest("The selected lesson time is no longer available.")
+    if offer.recurrence != "weekly":
+        yield base_local
+        return
+
+    for index in range(offer.recurrence_count):
+        local_label = base_local.replace(tzinfo=None) + datetime.timedelta(weeks=index)
+        try:
+            yield timezones.validate_local_datetime(local_label, timezone_name)
+        except (timezones.AmbiguousLocalTimeError, timezones.NonexistentLocalTimeError) as exc:
+            raise InvalidSchedulingRequest("The selected lesson time is no longer available.") from exc
 
 
 def _validate_current_facility_offer(
@@ -1287,6 +1289,7 @@ def _lesson_request_response(
 
 def _load_request_and_appointments(request_token: str) -> tuple[LessonRequestDB, list[AppointmentDB]]:
     with db.SessionLocal() as session:
+        session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
         request = require_public_lesson_request(session, request_token)
         return request, _active_request_occurrences(_request_occurrences(session, request))
 
@@ -1469,14 +1472,16 @@ def _current_alternative_offers(
         or request.invite.expires_at <= now
     ):
         return []
-    overlapping_appointment = session.query(AppointmentDB.id).filter(
-        AppointmentDB.instructor_id == InviteSlotOfferDB.instructor_id,
+    active_appointments = session.query(AppointmentDB.id).filter(
+        AppointmentDB.instructor_id == request.instructor_id,
         AppointmentDB.status.in_(db.ACTIVE_APPOINTMENT_STATUSES),
         AppointmentDB.cancelled_at.is_(None),
+    )
+    overlapping_appointment = active_appointments.filter(
         AppointmentDB.start_time < InviteSlotOfferDB.slot_end,
         AppointmentDB.end_time > InviteSlotOfferDB.slot_start,
     ).exists()
-    return (
+    offers = (
         session.query(InviteSlotOfferDB)
         .filter_by(
             lesson_request_id=request.id,
@@ -1493,6 +1498,30 @@ def _current_alternative_offers(
         .order_by(InviteSlotOfferDB.slot_start.asc())
         .all()
     )
+    if not any(offer.recurrence == "weekly" for offer in offers):
+        return offers
+
+    timezone_name = request.invite.instructor.timezone
+    return [
+        offer for offer in offers
+        if offer.recurrence != "weekly" or _weekly_offer_has_open_occurrences(offer, timezone_name, active_appointments)
+    ]
+
+
+def _weekly_offer_has_open_occurrences(
+    offer: InviteSlotOfferDB, timezone_name: str | None, active_appointments: Query,
+) -> bool:
+    if not timezone_name:
+        return False
+    try:
+        starts = [timezones.to_utc_storage(start) for start in _offer_occurrence_starts(offer, timezone_name)]
+    except (InvalidSchedulingRequest, timezones.InvalidTimezoneError):
+        return False
+
+    duration = datetime.timedelta(minutes=offer.duration_mins)
+    return bool(starts) and active_appointments.filter(
+        or_(*(and_(AppointmentDB.start_time < start + duration, AppointmentDB.end_time > start) for start in starts))
+    ).first() is None
 
 
 def _offer_slot_response(

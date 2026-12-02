@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 from icalendar import Calendar
 import pytest
 
-from app import db
+from app import client_invites, db
 from app.api_errors import CalendarLinksUnavailable
 from app.calendar_handoff import calendar_ics, calendar_links
 from app.models import AppointmentDB, InstructorDB, InviteTokenDB, LessonRequestDB, NotificationEventDB
@@ -283,6 +283,32 @@ def test_google_handoff_rechecks_the_exact_occurrence(api_client, booked):
     assert unknown.status_code == 404
     assert "location" not in unknown.headers
     assert_private(unknown)
+
+
+def test_calendar_handoff_reads_request_and_occurrences_from_one_snapshot(api_client, booked, monkeypatch):
+    token, request_id, _, ids = booked
+    path = f"/api/public/lesson-requests/{token}"
+    event = api_client.get(f"{path}/calendar-links").json()["google_events"][0]
+    dates = parse_qs(urlsplit(event["url"]).query)["dates"][0]
+    handoff = f"{path}/calendar/google?{urlencode({'dates': dates})}"
+    read_request = client_invites.require_public_lesson_request
+
+    def read_then_cancel(*args, **kwargs):
+        request = read_request(*args, **kwargs)
+        if request.status == "confirmed":
+            with db.SessionLocal.begin() as session:
+                session.get(LessonRequestDB, request_id).status = "cancelled"
+                session.get(AppointmentDB, ids[0]).location_address = "Updated appointment location"
+        return request
+
+    monkeypatch.setattr(client_invites, "require_public_lesson_request", read_then_cancel)
+    redirect = api_client.get(handoff, follow_redirects=False)
+    assert redirect.status_code == 303, redirect.text
+    assert redirect.headers["location"] == event["url"]
+
+    after_cancellation = api_client.get(handoff, follow_redirects=False)
+    assert after_cancellation.status_code == 409
+    assert "location" not in after_cancellation.headers
 
 
 @pytest.mark.parametrize("status", ["pending", "alternatives_sent", "declined", "cancelled"])

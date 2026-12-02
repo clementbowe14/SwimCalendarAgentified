@@ -198,6 +198,39 @@ for (const { status, code, latest, heading } of [
   });
 }
 
+test("rechecks a delayed response before enabling an expired choice", async ({ page }) => {
+  await page.clock.install({ time: new Date("2026-08-27T12:00:00Z") });
+  let reads = 0;
+  let releaseStaleRead = () => {};
+  let releaseCurrentRead = () => {};
+  const staleGate = new Promise<void>((resolve) => { releaseStaleRead = resolve; });
+  const currentGate = new Promise<void>((resolve) => { releaseCurrentRead = resolve; });
+  await page.route(statusUrl, async (route) => {
+    if (++reads === 1) {
+      await staleGate;
+      return route.fulfill({ json: { ...alternatives(staleSlot), refresh_in_ms: 60_000 } });
+    }
+    await currentGate;
+    return route.fulfill({ json: { ...pending, status: "awaiting_alternatives" } });
+  });
+
+  await openPendingRequest(page);
+  try {
+    await page.getByRole("button", { name: "Check confirmation" }).click();
+    await expect.poll(() => reads).toBe(1);
+    await page.clock.fastForward(61_000);
+    releaseStaleRead();
+
+    await expect.poll(() => reads).toBe(2);
+    await expect(alternativeButton(page, staleSlot)).toHaveCount(0);
+    await expect(page.getByRole("status")).toContainText("Checking your request status");
+  } finally {
+    releaseStaleRead();
+    releaseCurrentRead();
+  }
+  await expect(page.getByRole("heading", { name: "Waiting for new times" })).toBeVisible();
+});
+
 test("hides choices when the alternative request becomes unavailable", async ({ page }) => {
   await page.route(statusUrl, (route) => route.fulfill({ json: alternatives(staleSlot) }));
   await page.route(selectionUrl, (route) => route.fulfill(apiError(404, "LESSON_REQUEST_NOT_FOUND")));
@@ -257,6 +290,27 @@ for (const { requestStatus, action, status, code, heading } of [
     await expect(page.getByText(completedInvite.intake.client_name, { exact: true })).toHaveCount(0);
   });
 }
+
+test("reopens an active invitation when the device clock moves past the displayed expiry", async ({ page }) => {
+  await page.clock.install({ time: new Date("2026-08-27T12:00:00Z") });
+  await page.route(statusUrl, (route) => route.fulfill({ json: { ...pending, status: "declined" } }));
+  await openPendingRequest(page);
+  await page.getByRole("button", { name: "Check confirmation" }).click();
+  await expect(page.getByRole("heading", { name: "Request declined" })).toBeVisible();
+
+  await page.route(inviteUrl, (route) => route.fulfill({
+    headers: {
+      "date": "Thu, 27 Aug 2026 12:01:00 GMT",
+      "access-control-expose-headers": "Date",
+    },
+    json: { ...completedInvite, expires_at_iso: "2026-08-27T12:10:00" },
+  }));
+  await page.clock.setSystemTime(new Date("2026-08-27T14:00:00Z"));
+  await page.getByRole("button", { name: "Request a different time" }).click();
+  await expect(page.getByRole("heading", { name: "Saved details" })).toBeVisible();
+  await page.clock.fastForward(9 * 60_000 + 1_000);
+  await expect(page.getByRole("heading", { name: "Invitation expired" })).toBeVisible();
+});
 
 test("uses the current invite duration when restarting an expired request", async ({ page }) => {
   await page.route(statusUrl, (route) => route.fulfill({ json: { ...pending, status: "expired" } }));

@@ -1471,6 +1471,9 @@ def confirm_coach_lesson_request(
             instructor_id,
             lesson_request.id,
         )
+        invite = require_active_lesson_request_invite(session, lesson_request, lock=True)
+        if min(lesson_request.expires_at, invite.expires_at) <= datetime.utcnow():
+            raise LessonRequestExpired()
         session.commit()
         appointment_ids = [appointment.id for appointment in appointments]
         return _lesson_request_confirmation_response(
