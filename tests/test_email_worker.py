@@ -17,6 +17,7 @@ def local_configuration(monkeypatch):
     monkeypatch.setenv("SWIM_RESEND_API_KEY", "re_synthetic_worker")
     monkeypatch.setenv("SWIM_EMAIL_FROM", "Dayweave <swim@example.com>")
     monkeypatch.setenv("SWIM_CLIENT_INVITE_ORIGIN", "https://schedule.example.com")
+    monkeypatch.setenv("SWIM_DATABASE_URL", "postgresql+psycopg://127.0.0.1/email_worker_test")
     monkeypatch.setattr(httpx, "AsyncClient", Mock(side_effect=AssertionError("Transport opened")))
 
 
@@ -48,6 +49,8 @@ def test_check_validates_configuration_only(monkeypatch, worker_calls, capsys):
         ("SWIM_EMAIL_FROM", "Synthetic\r\n <swim@example.com>"),
         ("SWIM_CLIENT_INVITE_ORIGIN", "https://synthetic:secret@schedule.example.com"),
         ("SWIM_CLIENT_INVITE_ORIGIN", "http://schedule.example.com"),
+        ("SWIM_DATABASE_URL", None),
+        ("SWIM_DATABASE_URL", " "),
     ],
 )
 def test_configuration_errors_are_redacted(monkeypatch, worker_calls, capsys, variable, value):
@@ -58,7 +61,7 @@ def test_configuration_errors_are_redacted(monkeypatch, worker_calls, capsys, va
     assert email_worker.main(["--check"]) == 1
     stderr = capsys.readouterr().err
     assert variable in stderr
-    if value is not None:
+    if value is not None and value.strip():
         assert value not in stderr
     assert worker_calls.mock_calls == []
     httpx.AsyncClient.assert_not_called()
@@ -82,6 +85,14 @@ def test_sending_refuses_demo_flags(monkeypatch, worker_calls, capsys, variable)
     assert email_worker.main(["--once"]) == 1
     assert variable in capsys.readouterr().err
     assert worker_calls.mock_calls == []
+
+
+def test_sending_requires_an_explicit_database(monkeypatch, worker_calls, capsys):
+    monkeypatch.delenv("SWIM_DATABASE_URL")
+    assert email_worker.main(["--once"]) == 1
+    assert "SWIM_DATABASE_URL" in capsys.readouterr().err
+    assert worker_calls.mock_calls == []
+    httpx.AsyncClient.assert_not_called()
 
 
 def test_sending_refuses_an_unknown_environment(monkeypatch, worker_calls, capsys):

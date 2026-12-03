@@ -106,6 +106,28 @@ def test_email_worker_claims_only_email_and_releases_locks_before_send(migrated_
         assert (email.status, email.attempt_count) == ("accepted", 1)
 
 
+def test_worker_skips_queued_email_when_the_invite_contact_changes(api_client):
+    instructor = prepare(email="former-contact@example.com")
+    n.enqueue_invite(instructor, INVITE, "old-contact")
+    updated = api_client.post(f"/api/public/client-invites/{INVITE}/intake", json={
+        "client_name": "Synthetic client",
+        "email": "new-contact@example.com",
+        "location": {"address": "820 Lakeview Dr, Austin, TX"},
+    })
+    assert updated.status_code == 200, updated.text
+    provider = Provider()
+    assert not n.process_one(provider, channel="email")
+    assert not provider.calls
+    with db.SessionLocal() as session:
+        former = session.query(NotificationEventDB).filter_by(channel="email").one()
+        assert (former.recipient, former.status, former.attempt_count) == ("former-contact@example.com", "skipped", 0)
+
+    n.enqueue_invite(instructor, INVITE, "new-contact")
+    assert n.process_one(provider, channel="email")
+    (message, _), = provider.calls
+    assert message.recipient == "new-contact@example.com"
+
+
 @pytest.mark.parametrize("inactive", ["revoked", "expired"])
 def test_inactive_invite_is_skipped_without_consuming_an_attempt(migrated_postgres_db, inactive):
     instructor = prepare()

@@ -40,6 +40,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    if not os.getenv("SWIM_DATABASE_URL", "").strip():
+        print("Set SWIM_DATABASE_URL to the database used by the API.", file=sys.stderr)
+        return 1
+
     if args.check:
         print("Email worker configuration syntax is valid.")
         return 0

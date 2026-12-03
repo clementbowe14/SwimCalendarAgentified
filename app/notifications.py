@@ -552,6 +552,14 @@ def _delivery_conflict() -> ApiException:
     )
 
 
+def _email_recipient_is_current(event: NotificationEventDB, graph: _DeliverySourceGraph) -> bool:
+    return (
+        bool(event.recipient)
+        and graph.intake is not None
+        and _recipient("email", graph.intake.guardian_email) == event.recipient
+    )
+
+
 @dataclass(frozen=True)
 class NotificationMessage:
     kind: str
@@ -621,7 +629,10 @@ def claim_due(session_factory, provider, now=None, *, channel: Literal["email", 
         if channel == "email":
             graph = _load_source_graph(session, event, for_update=True)
             claimed_at = now or utcnow()
-            if _source_state(event, graph, now=claimed_at) != "active" or not graph.client_link_valid:
+            if (
+                _source_state(event, graph, now=claimed_at) != "active" or not graph.client_link_valid
+                or not _email_recipient_is_current(event, graph)
+            ):
                 # Retain uncertainty about any earlier provider call.
                 if event.failure_code == "outcome_unknown":
                     event.status = "failed"
