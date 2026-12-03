@@ -33,6 +33,17 @@ test("uncertain queued and failed states say the email may have sent and never i
   assert.match(failed.detail, /do not resend/i);
 });
 
+test("pending invite email reflects an inactive source and retains ambiguous delivery status", () => {
+  const inactive = { kind: "invite", source_state: "invite_inactive" } as const;
+  assert.equal(emailDeliveryPresentation(delivery({ ...inactive, status: "queued" })).label, "Invite inactive");
+  assert.equal(emailDeliveryPresentation(delivery({ ...inactive, status: "processing" })).label, "Invite inactive");
+  assert.equal(emailDeliveryPresentation(delivery({ ...inactive, status: "accepted" })).label, "Accepted by email service");
+  assert.equal(
+    emailDeliveryPresentation(delivery({ ...inactive, status: "queued", issue: "delivery_uncertain" })).label,
+    "Delivery status uncertain",
+  );
+});
+
 test("temporary failure only promises a safe resend when the server permits one", () => {
   const failed = delivery({ issue: "temporary_failure" });
   assert.doesNotMatch(emailDeliveryPresentation(failed).detail, /safely queued again/i);
@@ -129,6 +140,16 @@ test("delivery merge is monotonic by ID and updated_at and preserves omitted las
 
   assert.deepEqual(merged.map((item) => item.id), ["newer", "same"]);
   assert.equal(merged.find((item) => item.id === "same")?.status, "delivered");
+});
+
+test("refresh updates same-timestamp recovery permissions and ignores stale delivery data", () => {
+  const current = delivery({ status: "skipped", can_edit_contact: true });
+  const refreshed = { ...current, source_state: "invite_inactive", can_edit_contact: false } as const;
+  const stale = { ...current, updated_at: "2026-08-27T15:59:59Z" };
+
+  assert.deepEqual(mergeEmailDeliveries([current], [refreshed]), [current]);
+  assert.deepEqual(mergeEmailDeliveries([current], [refreshed, stale], { refreshRecovery: true }), [refreshed]);
+  assert.deepEqual(mergeEmailDeliveries([refreshed], [current]), [refreshed]);
 });
 
 function delivery(overrides: Partial<CoachEmailDelivery> = {}): CoachEmailDelivery {

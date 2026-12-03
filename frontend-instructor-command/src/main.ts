@@ -69,7 +69,7 @@ import { renderSettingsRules } from "./components/SettingsRules.js";
 import { agendaTimeZone, renderTodaySchedule, scheduleItems, type AgendaLoadState } from "./components/TodaySchedule.js";
 import { buildAvailabilityRangeRequest, isEditableAppointment, isScheduleBlocker, type EditableAppointment } from "./domain/screenModels.js";
 import { clientInviteShareUrl, clientInviteStatus } from "./domain/clientInvites.js";
-import { mergeEmailDeliveries } from "./domain/emailDelivery.js";
+import { emailDeliveryPresentation, mergeEmailDeliveries } from "./domain/emailDelivery.js";
 import {
   canOfferRequestAlternatives,
   isValidAlternativeSelection,
@@ -248,7 +248,7 @@ const instructorApiBaseUrl = instructorRuntimeConfig.mode === "http"
   ? instructorRuntimeConfig.apiBaseUrl
   : "";
 let authGeneration = 0;
-let clientInviteWrite: Promise<ClientInvite> | null = null;
+let clientInviteWrite: Promise<unknown> | null = null;
 let clientInviteExpiryTimer: number | undefined;
 const availabilityRequestGate = new MonotonicRequestGate();
 const policyRequestGate = new MonotonicRequestGate();
@@ -819,6 +819,7 @@ function wireClientInviteEvents(): void {
     const invite = state.clientInvites.invites?.[index];
     if (!invite) return;
     if (action === "copy") void copyClientInvite(invite);
+    if (action === "email") void emailClientInvite(invite);
     if (action === "revoke" || action === "cancel") toggleInviteRevocation(invite, index, action === "revoke");
     if (action === "confirm") void saveClientInvite(invite.id);
   });
@@ -967,6 +968,51 @@ async function saveClientInvite(revokeId?: string): Promise<void> {
   }
   view.pending = false;
   render();
+}
+
+async function emailClientInvite(invite: ClientInvite): Promise<void> {
+  const context = clientInviteContext();
+  if (!context || context.view.pending || context.view.confirmingInviteId || context.view.needsRefresh
+    || clientInviteWrite || invite.client_id === null || !clientInviteShareUrl(invite)) return;
+  const { view, generation, instructorId, isCurrent } = context;
+  view.pending = true;
+  view.feedback = { kind: "status", text: "Queuing invite email…", inviteId: invite.id };
+  const request = instructorCommandApi.emailClientInvite(invite.id, instructorId);
+  clientInviteWrite = request;
+  render();
+
+  try {
+    const delivery = await request;
+    if (!isCurrentSignedInGeneration(generation) || state.snapshot?.instructor.id !== instructorId) return;
+    if (delivery) {
+      patchEmailDeliveries([delivery]);
+      if (state.activeScreen === "requests") render();
+    }
+    if (!isCurrent()) return;
+    if (delivery) {
+      const { label, tone } = emailDeliveryPresentation(delivery);
+      view.feedback = {
+        kind: tone === "warning" || tone === "danger" ? "alert" : "status",
+        text: `${label}. ${delivery.can_edit_contact ? "Update the email address in Requests." : "See Email delivery in Requests."}`,
+        inviteId: invite.id,
+      };
+    } else {
+      view.feedback = { kind: "alert", text: "No invite email is on record.", inviteId: invite.id };
+    }
+  } catch (error) {
+    if (!isCurrentSignedInGeneration(generation)
+      || handleAuthFailure(error, undefined, generation)
+      || handleChangedProvider(error, generation)
+      || !isCurrent()) return;
+    view.feedback = { kind: "alert", text: "Couldn’t confirm the invite email. Try again.", inviteId: invite.id };
+  } finally {
+    if (clientInviteWrite === request) clientInviteWrite = null;
+    view.pending = false;
+    if (isCurrent()) {
+      render();
+      focusClientInviteControl("feedback");
+    }
+  }
 }
 
 async function copyClientInvite(invite: ClientInvite): Promise<void> {
@@ -2749,7 +2795,7 @@ async function refreshEmailDeliveries(): Promise<void> {
   try {
     const deliveries = await instructorCommandApi.getEmailDeliveries();
     if (!isCurrentSignedInGeneration(generation)) return;
-    patchEmailDeliveries(deliveries);
+    patchEmailDeliveries(deliveries, { refreshRecovery: true });
     state.deliveryRefreshResult = "Delivery status refreshed.";
   } catch (error) {
     if (!isCurrentGeneration(generation)) return;
@@ -2944,8 +2990,8 @@ function providerLocalToday(): string {
   return dateKeyInTimeZone(new Date(), timeZone);
 }
 
-function patchEmailDeliveries(deliveries: CoachEmailDelivery[]): void {
-  state.emailDeliveries = mergeEmailDeliveries(state.emailDeliveries, deliveries);
+function patchEmailDeliveries(deliveries: CoachEmailDelivery[], options?: { refreshRecovery?: boolean }): void {
+  state.emailDeliveries = mergeEmailDeliveries(state.emailDeliveries, deliveries, options);
   if (state.snapshot) {
     state.snapshot = { ...state.snapshot, email_deliveries: state.emailDeliveries };
   }

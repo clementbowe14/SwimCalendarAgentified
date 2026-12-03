@@ -336,11 +336,6 @@ def test_no_intake_no_history_on_reads_or_canonical_retry(authenticated_api_clie
     assert authenticated_api_client.post(
         f"/api/coach/lesson-requests/{REQUEST}/confirm", json={}).status_code==200
     assert not events()
-    with db.SessionLocal() as s:
-        instructor=s.query(InviteTokenDB).filter_by(token=INVITE).one().instructor_id
-    statuses=n.enqueue_invite(instructor,INVITE,"no-intake")
-    assert [r.status for r in statuses] == ["skipped"]
-    assert all(e.failure_code=="missing_recipient" for e in events())
 
 
 def test_one_time_confirmation_queues_one_email(authenticated_api_client):

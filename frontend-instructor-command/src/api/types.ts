@@ -510,6 +510,7 @@ export type InstructorCommandApi = {
   getFinderClients(expectedInstructorId: Id): Promise<FinderClient[]>;
   listClientInvites(expectedInstructorId: Id): Promise<ClientInvite[]>;
   createClientInvite(clientId: Id | null, expectedInstructorId: Id): Promise<ClientInvite>;
+  emailClientInvite(inviteId: Id, expectedInstructorId: Id): Promise<CoachEmailDelivery | null>;
   revokeClientInvite(inviteId: Id, expectedInstructorId: Id): Promise<ClientInvite>;
   searchAvailability(request: AvailabilityRangeRequest, expectedInstructorId: Id): Promise<AvailabilityRangeResult>;
   bookLesson(payload: BookLessonPayload): Promise<BookLessonResponse>;

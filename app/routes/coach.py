@@ -178,13 +178,20 @@ def revoke_invite(
     return revoke_coach_invite(coach.instructor_id, invite_token)
 
 
-@router.post("/invites/{invite_token}/notifications", response_model=InviteNotificationResponse, status_code=202)
+@router.post(
+    "/invites/{invite_token}/notifications",
+    response_model=InviteNotificationResponse,
+    status_code=202,
+    responses={
+        409: {"model": ErrorResponse, "description": "The replay key conflicts or the signed-in provider changed."},
+    },
+)
 async def send_invite_notification(
     invite_token: str,
     request: Request,
     response: Response,
     idempotency_key: str = Header(min_length=1, max_length=200),
-    coach: CoachContext = Depends(get_current_coach),
+    coach: CoachContext = Depends(get_expected_instructor_coach),
 ) -> InviteNotificationResponse:
     if await request.body():
         raise ApiException("VALIDATION_ERROR", "This endpoint does not accept a request body.", 422)

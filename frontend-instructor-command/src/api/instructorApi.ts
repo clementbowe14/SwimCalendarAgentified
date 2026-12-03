@@ -388,6 +388,32 @@ export class MockInstructorCommandApi implements InstructorCommandApi {
     return clone(invite);
   }
 
+  async emailClientInvite(inviteId: Id, _expectedInstructorId: Id): Promise<CoachEmailDelivery> {
+    const invite = this.clientInvites.find((candidate) => candidate.id === inviteId);
+    const client = this.currentSnapshot.clients.find((candidate) => candidate.id === invite?.client_id);
+    if (!invite || !client || clientInviteStatus(invite) !== "active") {
+      throw new InstructorCommandApiError(404, "NOT_FOUND", "The invite could not be found.");
+    }
+    const id = `invite-email-${inviteId}`;
+    const existing = this.currentSnapshot.email_deliveries.find((delivery) => delivery.id === id);
+    if (existing) return clone(existing);
+    const hasEmail = Boolean(client.email.trim());
+    const delivery: CoachEmailDelivery = {
+      id,
+      kind: "invite",
+      status: hasEmail ? "queued" : "skipped",
+      updated_at: nextMockUpdatedAt(this.currentSnapshot.email_deliveries),
+      client_id: client.id,
+      client_name: client.name,
+      issue: hasEmail ? null : "missing_address",
+      source_state: "active",
+      can_resend: false,
+      can_edit_contact: !hasEmail,
+    };
+    this.currentSnapshot.email_deliveries.unshift(delivery);
+    return clone(delivery);
+  }
+
   async revokeClientInvite(inviteId: Id, _expectedInstructorId: Id): Promise<ClientInvite> {
     const invite = this.clientInvites.find((candidate) => candidate.id === inviteId);
     if (!invite) throw new InstructorCommandApiError(404, "NOT_FOUND", "The invite could not be found.");
@@ -1057,6 +1083,21 @@ export class HttpInstructorCommandApi implements InstructorCommandApi {
     const invite = validateClientInvite(await this.post("/coach/invites", { client_id: clientId }, expectedInstructorId));
     if (invite.client_id !== clientId) throw new Error("Unexpected client on invite.");
     return invite;
+  }
+
+  async emailClientInvite(inviteId: Id, expectedInstructorId: Id): Promise<CoachEmailDelivery | null> {
+    // Reuse the key after a reload without copying the invite token into a header.
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(inviteId));
+    const fingerprint = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    const init = withExpectedInstructor(unsafeNoBodyInit("POST"), expectedInstructorId);
+    const headers = new Headers(init.headers);
+    headers.set("Idempotency-Key", `invite-email-${fingerprint}`);
+    const response = await fetch(`${this.baseUrl}/coach/invites/${encodeURIComponent(inviteId)}/notifications`, {
+      ...init,
+      headers,
+    });
+    const result = await parseResponse<{ email_delivery: CoachEmailDelivery | null }>(response);
+    return result.email_delivery;
   }
 
   async revokeClientInvite(inviteId: Id, expectedInstructorId: Id): Promise<ClientInvite> {

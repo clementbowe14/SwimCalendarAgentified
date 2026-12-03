@@ -324,7 +324,7 @@ Errors use a stable JSON shape:
 ## Notifications and Calendar Handoff
 
 Invitations and lesson confirmations record one email event. Missing or invalid
-invite-intake email addresses produce `skipped` events. Valid addresses produce
+email addresses produce `skipped` events. Valid addresses produce
 `queued` events. Existing SMS rows remain in the delivery ledger for history.
 `accepted` records that the email provider accepted a send request. A separate
 worker sends email through Resend from the existing queue. The API completes a
@@ -361,10 +361,16 @@ appointment or invitation and email address are still current.
 
 Authenticated coaches can explicitly queue invite notifications with
 `POST /api/coach/invites/{invite_token}/notifications` and an `Idempotency-Key`
-header. Reusing the key for the same invite replays the original result; using it
-for a different invite under the same instructor returns a conflict. Contacts
-come only from that invite's persisted intake. An initial invitation before
-intake needs a future coach contact-capture workflow.
+header. Reusing the key for the same invite returns the existing delivery and its
+current status. Using it for a different invite under the same instructor returns
+a conflict.
+
+In **Clients**, providers can use **Email invite** on an active link for a saved
+client. The API uses the saved client's email before intake and the invite's
+intake email when intake exists. Use **Copy link** to share a new-client invite.
+Missing and invalid saved-client addresses can be corrected under **Requests**
+in **Email delivery**. If the profile has since changed, use its current
+contact details to create a fresh invitation.
 
 Set `SWIM_CLIENT_INVITE_ORIGIN` to the trusted HTTPS origin of the client app
 (for example `https://lessons.example.com`). Invitation records snapshot a link

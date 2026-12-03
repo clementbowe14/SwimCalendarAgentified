@@ -14,6 +14,13 @@ export function emailDeliveryPresentation(delivery: CoachEmailDelivery): EmailDe
       tone: "warning",
     };
   }
+  if (delivery.source_state === "invite_inactive" && (delivery.status === "queued" || delivery.status === "processing")) {
+    return {
+      label: "Invite inactive",
+      detail: "Refresh delivery status to check for an earlier send.",
+      tone: "warning",
+    };
+  }
   if (delivery.status === "queued") {
     return {
       label: "Queued to send",
@@ -76,6 +83,7 @@ export function emailDeliveryLifecycleCopy(delivery: CoachEmailDelivery): string
 export function mergeEmailDeliveries(
   current: readonly CoachEmailDelivery[],
   incoming: readonly CoachEmailDelivery[],
+  { refreshRecovery = false }: { refreshRecovery?: boolean } = {},
 ): CoachEmailDelivery[] {
   const merged = new Map(current.map((delivery) => [delivery.id, delivery]));
 
@@ -83,6 +91,14 @@ export function mergeEmailDeliveries(
     const existing = merged.get(delivery.id);
     if (!existing || isNewer(delivery.updated_at, existing.updated_at)) {
       merged.set(delivery.id, delivery);
+    } else if (refreshRecovery && delivery.updated_at === existing.updated_at) {
+      // Source edits can change recovery permissions without touching the delivery row.
+      merged.set(delivery.id, {
+        ...existing,
+        source_state: delivery.source_state,
+        can_resend: delivery.can_resend,
+        can_edit_contact: delivery.can_edit_contact,
+      });
     }
   }
 
