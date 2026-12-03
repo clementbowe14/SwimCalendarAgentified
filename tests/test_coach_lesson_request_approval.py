@@ -687,7 +687,7 @@ def test_selected_alternative_replays_explicit_and_omitted_without_duplicates(
     assert first.json()["appointment_ids"] == same_explicit.json()["appointment_ids"]
     assert first.json()["appointment_ids"] == omitted.json()["appointment_ids"]
     assert _appointment_count_for_request(request_token) == 1
-    assert _notification_count(request_token) == 2
+    assert _notification_count(request_token) == 1
 
 
 def test_selected_alternative_can_confirm_omitted_then_replay_explicit(
@@ -745,7 +745,7 @@ def test_different_explicit_alternative_replay_is_rejected_without_mutation(
     assert conflicting.json()["error"]["code"] == "LESSON_REQUEST_CONFIRM_CONFLICT"
     assert _request_slot_state(request_token) == before
     assert _appointment_ids(request_token) == appointment_ids
-    assert _notification_count(request_token) == 2
+    assert _notification_count(request_token) == 1
 
 
 def test_selected_expired_alternative_remains_confirmable_until_request_expiry(
@@ -1010,7 +1010,7 @@ def test_competing_alternative_confirmations_have_one_winner_on_postgres(
         "LESSON_REQUEST_CONFIRM_CONFLICT"
     )
     assert _appointment_count_for_request(request_token) == 1
-    assert _notification_count(request_token) == 2
+    assert _notification_count(request_token) == 1
 
 
 def test_selection_and_confirmation_race_leaves_one_consistent_terminal_state(

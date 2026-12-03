@@ -14,12 +14,6 @@
   },
   "notifications": [
     {
-      "channel": "sms",
-      "kind": "invite",
-      "status": "skipped",
-      "updated_at": "2026-08-28T16:30:00Z"
-    },
-    {
       "channel": "email",
       "kind": "invite",
       "status": "queued",

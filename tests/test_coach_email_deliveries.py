@@ -58,7 +58,7 @@ def test_invite_response_list_and_snapshot_expose_only_coach_email_projection(
     )
     assert sent.status_code == 202, sent.text
     assert sent.headers["cache-control"] == "private, no-store"
-    assert [item["channel"] for item in sent.json()["notifications"]] == ["sms", "email"]
+    assert [item["channel"] for item in sent.json()["notifications"]] == ["email"]
     delivery = sent.json()["email_delivery"]
     _assert_private_projection(delivery)
     assert delivery == {
@@ -89,7 +89,7 @@ def test_invite_response_list_and_snapshot_expose_only_coach_email_projection(
     assert snapshot_delivery["status"] == delivery["status"]
     _assert_private_projection(snapshot_delivery, optional_nulls=True)
     with db.SessionLocal() as session:
-        assert session.query(NotificationEventDB).count() == 2
+        assert session.query(NotificationEventDB).count() == 1
 
 
 @pytest.mark.parametrize(
@@ -169,7 +169,7 @@ def test_confirmation_response_and_replay_return_current_email_state(authenticat
     assert replay.json()["email_delivery"]["status"] == "failed"
     assert replay.json()["email_delivery"]["can_resend"] is True
     with db.SessionLocal() as session:
-        assert session.query(NotificationEventDB).count() == 2
+        assert session.query(NotificationEventDB).count() == 1
 
 
 def test_confirmation_projects_public_request_token_not_internal_id(authenticated_api_client):
@@ -261,7 +261,7 @@ def test_safe_resend_requeues_same_row_once_and_clears_attempt_state(
         assert event.attempt_token is None
         assert event.failure_code == "manual_resend"
         assert event.provider_message_id is None
-        assert session.query(NotificationEventDB).count() == 2
+        assert session.query(NotificationEventDB).count() == 1
 
 
 def test_concurrent_resend_produces_one_queued_mutation(authenticated_api_client):
@@ -285,7 +285,7 @@ def test_concurrent_resend_produces_one_queued_mutation(authenticated_api_client
     assert {result.status for result in results} == {"queued"}
     assert len({result.updated_at for result in results}) == 1
     with db.SessionLocal() as session:
-        assert session.query(NotificationEventDB).count() == 2
+        assert session.query(NotificationEventDB).count() == 1
         assert session.get(NotificationEventDB, delivery_id).attempt_count == 0
 
 
@@ -381,7 +381,7 @@ def test_contact_correction_updates_authoritative_records_and_is_idempotent(
         assert intake.guardian_email == "new.client@example.com"
         assert request.client_email == "new.client@example.com"
         assert client.email == "new.client@example.com"
-        assert session.query(NotificationEventDB).count() == 2
+        assert session.query(NotificationEventDB).count() == 1
 
 
 def test_concurrent_same_contact_correction_queues_once(authenticated_api_client):
@@ -409,7 +409,7 @@ def test_concurrent_same_contact_correction_queues_once(authenticated_api_client
         event = session.get(NotificationEventDB, delivery_id)
         assert event.recipient == "same@example.com"
         assert event.attempt_count == 0
-        assert session.query(NotificationEventDB).count() == 2
+        assert session.query(NotificationEventDB).count() == 1
 
 
 def test_concurrent_different_contact_correction_has_one_winner(authenticated_api_client):

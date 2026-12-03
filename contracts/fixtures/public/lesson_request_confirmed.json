@@ -19,12 +19,6 @@
   "id": "req_contract_confirmed",
   "notifications": [
     {
-      "channel": "sms",
-      "kind": "confirmation",
-      "status": "skipped",
-      "updated_at": "2026-08-28T16:35:00Z"
-    },
-    {
       "channel": "email",
       "kind": "confirmation",
       "status": "queued",

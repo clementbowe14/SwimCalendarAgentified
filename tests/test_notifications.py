@@ -49,14 +49,20 @@ def events():
         return rows
 
 
-@pytest.mark.parametrize("phone,email,expected", [(None,None,["skipped","skipped"]), ("5125551234","guardian@example.com",["skipped","queued"]), ("+15125551234","bad",["queued","skipped"]), ("bad","bad",["skipped","skipped"])])
+@pytest.mark.parametrize(("phone", "email", "expected"), [
+    (None, None, "skipped"),
+    ("5125551234", "guardian@example.com", "queued"),
+    ("+15125551234", "bad", "skipped"),
+    ("bad", "bad", "skipped"),
+])
 def test_recipient_validation_and_snapshot(migrated_postgres_db, phone, email, expected):
     instructor = prepare(phone,email)
     result = n.enqueue_invite(instructor,INVITE,"first")
-    assert [r.status for r in result] == expected
+    assert [(r.channel, r.status) for r in result] == [("email", expected)]
     prepare()
-    assert [r.status for r in n.enqueue_invite(instructor,INVITE,"first")] == expected
-    assert [r.status for r in n.enqueue_invite(instructor,INVITE,"second")] == ["queued","queued"]
+    assert n.enqueue_invite(instructor,INVITE,"first") == result
+    assert [r.status for r in n.enqueue_invite(instructor,INVITE,"second")] == ["queued"]
+    assert [e.channel for e in events()] == ["email", "email"]
     assert all("PRIVATE" not in str(e.template_context) for e in events())
 
 
@@ -64,8 +70,8 @@ def test_concurrent_invite_replays(migrated_postgres_db):
     instructor = prepare()
     with ThreadPoolExecutor(max_workers=4) as pool:
         results = list(pool.map(lambda _: n.enqueue_invite(instructor,INVITE,"same"),range(4)))
-    assert len(events()) == 2
-    assert all(len(r)==2 for r in results)
+    assert len(events()) == 1
+    assert all(len(r) == 1 for r in results)
 
 
 def test_invite_conflict_revocation_and_expiry(migrated_postgres_db):
@@ -93,25 +99,25 @@ def test_invite_conflict_revocation_and_expiry(migrated_postgres_db):
 
 @pytest.mark.parametrize("outcome,supported,status", [("accepted",True,"accepted"),("delivered",True,"delivered"),("permanent_failure",True,"failed"),("retryable_failure",False,"queued"),("unknown",True,"queued"),("unknown",False,"failed")])
 def test_provider_outcomes(migrated_postgres_db,outcome,supported,status):
-    instructor=prepare(email=None)
+    instructor=prepare()
     n.enqueue_invite(instructor,INVITE,"provider")
     provider=Provider(outcome)
     provider.supports_idempotent_send=supported
     assert n.process_one(provider)
-    row=next(e for e in events() if e.channel=="sms")
+    row, = events()
     assert row.status==status
     assert row.attempt_count==1
     assert provider.calls[0][1]==row.id
 
 
 def test_five_attempts_backoff_and_no_early_send(migrated_postgres_db):
-    instructor=prepare(email=None)
+    instructor=prepare()
     n.enqueue_invite(instructor,INVITE,"retry")
     provider=Provider("retryable_failure")
     now=n.utcnow()
     for attempt in range(1,6):
         assert n.process_one(provider,now=now)
-        row=next(e for e in events() if e.channel=="sms")
+        row, = events()
         assert row.attempt_count==attempt
         assert not n.process_one(provider,now=now)
         if attempt<5:
@@ -124,7 +130,7 @@ def test_five_attempts_backoff_and_no_early_send(migrated_postgres_db):
 
 @pytest.mark.parametrize("supported",[True,False])
 def test_expired_lease_and_stale_completion(migrated_postgres_db,supported):
-    instructor=prepare(email=None)
+    instructor=prepare()
     n.enqueue_invite(instructor,INVITE,"lease")
     provider=Provider()
     provider.supports_idempotent_send=supported
@@ -134,7 +140,7 @@ def test_expired_lease_and_stale_completion(migrated_postgres_db,supported):
     assert n.claim_due(db.SessionLocal,provider,now+timedelta(seconds=119)) is None
     assert n.claim_due(db.SessionLocal,provider,now+timedelta(seconds=121)) is None
     assert not n.complete_claim(db.SessionLocal,provider,claim,n.ProviderResult("delivered"))
-    row=next(e for e in events() if e.channel=="sms")
+    row, = events()
     assert row.status==("queued" if supported else "failed")
     assert row.failure_code=="outcome_unknown"
     if supported:
@@ -142,7 +148,7 @@ def test_expired_lease_and_stale_completion(migrated_postgres_db,supported):
 
 
 def test_unconfigured_and_concurrent_claims(migrated_postgres_db):
-    instructor=prepare(email=None)
+    instructor=prepare()
     n.enqueue_invite(instructor,INVITE,"claim")
     assert not n.process_one()
     assert all(e.attempt_count==0 for e in events())
@@ -169,12 +175,12 @@ def test_confirmation_atomicity_and_public_privacy(authenticated_api_client, mon
         response=authenticated_api_client.post(
             f"/api/coach/lesson-requests/{REQUEST}/confirm", json={})
         assert response.status_code==200,response.text
-    assert len(events())==2
+    assert len(events()) == 1
     for path in ("requests","lesson-requests"):
         response=authenticated_api_client.get(f"/api/public/{path}/{REQUEST}")
         assert response.status_code==200,response.text
         statuses=response.json()["notifications"]
-        assert [x["channel"] for x in statuses]==["sms","email"]
+        assert [x["channel"] for x in statuses] == ["email"]
         assert all(set(x)=={"kind","channel","status","updated_at"} for x in statuses)
 
 
@@ -206,7 +212,7 @@ def test_confirmation_without_valid_client_origin(migrated_postgres_db, monkeypa
         assert request.status == "confirmed"
         assert session.query(AppointmentDB).filter_by(request_id=request.id).count() == 1
     rows = events()
-    assert len(rows) == 2
+    assert len(rows) == 1
     assert all(event.status == "queued" and "request_status_url" not in event.template_context for event in rows)
 
 
@@ -217,6 +223,26 @@ def test_invite_endpoint_auth_key_and_override(authenticated_api_client):
     assert authenticated_api_client.post(path,headers={"Idempotency-Key":"x"},json={"recipient":"other@example.com"}).status_code==422
     response=authenticated_api_client.post(path,headers={"Idempotency-Key":"x"})
     assert response.status_code==202,response.text
+
+
+def test_legacy_sms_only_invite_still_owns_its_replay_key(authenticated_api_client):
+    prepare()
+    path = f"/api/coach/invites/{INVITE}/notifications"
+    headers = {"Idempotency-Key": "legacy-sms-only"}
+    assert authenticated_api_client.post(path, headers=headers).status_code == 202
+    with db.SessionLocal.begin() as session:
+        legacy = session.query(NotificationEventDB).one()
+        legacy_id = legacy.id
+        legacy.channel = "sms"
+        legacy.recipient = "+15125551234"
+
+    replay = authenticated_api_client.post(path, headers=headers)
+    assert replay.status_code == 202, replay.text
+    assert replay.json() == {"notifications": [], "email_delivery": None}
+    [retained] = events()
+    assert (retained.id, retained.channel, retained.recipient, retained.status, retained.attempt_count) == (
+        legacy_id, "sms", "+15125551234", "queued", 0,
+    )
 
 
 def test_tenant_foreign_key(migrated_postgres_db):
@@ -240,33 +266,33 @@ def test_every_public_state(authenticated_api_client,state):
     for route in ("requests","lesson-requests"):
         response=authenticated_api_client.get(f"/api/public/{route}/{REQUEST}")
         assert response.status_code==200,response.text
-        assert [r["status"] for r in response.json()["notifications"]]==[state,state]
+        assert [r["status"] for r in response.json()["notifications"]] == [state]
 
 
 def test_fifth_claim_crash_cannot_send_sixth_attempt(migrated_postgres_db):
-    instructor=prepare(email=None)
+    instructor=prepare()
     n.enqueue_invite(instructor,INVITE,"fifth")
     with db.SessionLocal() as s:
-        s.query(NotificationEventDB).filter_by(channel="sms").one().attempt_count=4
+        s.query(NotificationEventDB).one().attempt_count=4
         s.commit()
     provider=Provider()
     now=n.utcnow()
     assert n.claim_due(db.SessionLocal,provider,now)
     assert not n.process_one(provider,now=now+timedelta(seconds=121))
-    row=next(e for e in events() if e.channel=="sms")
+    row, = events()
     assert (row.status,row.attempt_count)==("failed",5)
     assert not provider.calls
 
 
 def test_crash_after_acceptance_reuses_provider_key(migrated_postgres_db):
-    instructor=prepare(email=None)
+    instructor=prepare()
     n.enqueue_invite(instructor,INVITE,"accepted-crash")
     provider=Provider()
     now=n.utcnow()
     claim=n.claim_due(db.SessionLocal,provider,now)
     provider.send(claim.message,claim.event_id)
     n.claim_due(db.SessionLocal,provider,now+timedelta(seconds=121))
-    row=next(e for e in events() if e.channel=="sms")
+    row, = events()
     assert n.process_one(provider,now=row.next_attempt_at)
     assert [key for _,key in provider.calls]==[claim.event_id,claim.event_id]
 
@@ -281,15 +307,18 @@ def test_invalid_adapter_timeout_consumes_no_attempt(migrated_postgres_db):
     assert all(e.attempt_count==0 for e in events())
 
 
-def test_channel_insert_failure_rolls_back(migrated_postgres_db,monkeypatch):
+def test_invite_enqueue_failure_rolls_back(migrated_postgres_db,monkeypatch):
     from sqlalchemy.orm import Session
     instructor=prepare()
-    original=Session.add
-    def fail(self,instance,*args,**kwargs):
-        if isinstance(instance,NotificationEventDB) and instance.channel=="email":
-            raise RuntimeError("second channel")
-        return original(self,instance,*args,**kwargs)
-    monkeypatch.setattr(Session,"add",fail)
+    original = Session.flush
+
+    def fail(self, *args, **kwargs):
+        has_email = any(isinstance(row, NotificationEventDB) for row in self.new)
+        original(self, *args, **kwargs)
+        if has_email:
+            raise RuntimeError("after inserting the email event")
+
+    monkeypatch.setattr(Session, "flush", fail)
     with pytest.raises(RuntimeError):
         n.enqueue_invite(instructor,INVITE,"rollback")
     assert not events()
@@ -310,11 +339,11 @@ def test_no_intake_no_history_on_reads_or_canonical_retry(authenticated_api_clie
     with db.SessionLocal() as s:
         instructor=s.query(InviteTokenDB).filter_by(token=INVITE).one().instructor_id
     statuses=n.enqueue_invite(instructor,INVITE,"no-intake")
-    assert [r.status for r in statuses]==["skipped","skipped"]
+    assert [r.status for r in statuses] == ["skipped"]
     assert all(e.failure_code=="missing_recipient" for e in events())
 
 
-def test_one_time_confirmation_queues_one_event_per_channel(authenticated_api_client):
+def test_one_time_confirmation_queues_one_email(authenticated_api_client):
     from tests.test_coach_lesson_request_approval import _create_search_offer_ids
 
     prepare()
@@ -326,7 +355,7 @@ def test_one_time_confirmation_queues_one_event_per_channel(authenticated_api_cl
     response = client.post(f"/api/coach/lesson-requests/{request_token}/confirm", json={})
     assert response.status_code == 200, response.text
     queued = events()
-    assert [event.channel for event in queued] == ["email", "sms"]
+    assert [event.channel for event in queued] == ["email"]
     assert all(len(event.template_context["occurrences"]) == 1 for event in queued)
 
 
@@ -350,16 +379,16 @@ def test_revoked_parent_hides_legacy_request(authenticated_api_client):
 
 
 def test_queued_without_due_time_can_be_processed(migrated_postgres_db):
-    instructor = prepare(email=None)
+    instructor = prepare()
     n.enqueue_invite(instructor, INVITE, "no-due-time")
     with db.SessionLocal() as session:
-        session.query(NotificationEventDB).filter_by(channel="sms").one().next_attempt_at = None
+        session.query(NotificationEventDB).one().next_attempt_at = None
         session.commit()
     assert n.process_one(Provider())
-    assert next(e for e in events() if e.channel == "sms").status == "accepted"
+    assert events()[0].status == "accepted"
 
 
-def test_concurrent_confirmation_creates_only_two_events(migrated_postgres_db):
+def test_concurrent_confirmation_creates_one_email(migrated_postgres_db):
     from app.api_services import confirm_coach_lesson_request
     from app.api_schemas import CoachLessonRequestConfirmRequest
     instructor = prepare()
@@ -367,7 +396,7 @@ def test_concurrent_confirmation_creates_only_two_events(migrated_postgres_db):
         results = list(pool.map(lambda _: confirm_coach_lesson_request(
             instructor, REQUEST, CoachLessonRequestConfirmRequest()), range(3)))
     assert len({r.appointment_id for r in results}) == 1
-    assert len(events()) == 2
+    assert len(events()) == 1
 
 
 def test_concurrent_same_key_different_invites_conflicts(migrated_postgres_db):
@@ -386,7 +415,7 @@ def test_concurrent_same_key_different_invites_conflicts(migrated_postgres_db):
             return "conflict"
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert sorted(pool.map(enqueue, [INVITE, "competing"])) == ["conflict", "created"]
-    assert len(events()) == 2
+    assert len(events()) == 1
 
 
 def test_independent_tenants_can_reuse_key_but_cannot_access_other_invite(migrated_postgres_db):
@@ -402,7 +431,7 @@ def test_independent_tenants_can_reuse_key_but_cannot_access_other_invite(migrat
         session.commit()
     n.enqueue_invite(instructor, INVITE, "shared-key")
     n.enqueue_invite("other-coach", "other-tenant", "shared-key")
-    assert len(events()) == 4
+    assert len(events()) == 2
     with pytest.raises(InviteNotFound):
         n.enqueue_invite("other-coach", INVITE, "shared-key")
 
@@ -420,23 +449,26 @@ def test_delivery_timestamp_requires_awareness_and_serializes_utc():
 def test_recipient_and_actionable_invite_context_are_immutable_on_replay(migrated_postgres_db, monkeypatch):
     from urllib.parse import parse_qs, urlsplit
     monkeypatch.setenv("SWIM_CLIENT_INVITE_ORIGIN", "https://lessons.example")
-    instructor = prepare(email=None)
+    instructor = prepare()
     n.enqueue_invite(instructor, INVITE, "snapshot")
-    first = next(e for e in events() if e.channel == "sms")
-    prepare(phone="+442079460000", email=None)
+    first, = events()
+    prepare(email="updated@example.com")
     monkeypatch.setenv("SWIM_CLIENT_INVITE_ORIGIN", "https://new.example")
     n.enqueue_invite(instructor, INVITE, "snapshot")
-    replay = next(e for e in events() if e.channel == "sms")
+    replay, = events()
     assert replay.recipient == first.recipient
     assert replay.template_context == first.template_context
     provider = Provider()
-    assert n.process_one(provider)
-    message = provider.calls[0][0]
-    url = urlsplit(message.context["invite_url"])
+    assert not n.process_one(provider)
+    assert not provider.calls
+    url = urlsplit(replay.template_context["invite_url"])
     assert (url.scheme, url.netloc) == ("https", "lessons.example")
     assert parse_qs(url.query) == {"invite_token": [INVITE]}
     n.enqueue_invite(instructor, INVITE, "new-snapshot")
-    assert any(e.recipient == "+442079460000" and "new.example" in e.template_context["invite_url"] for e in events())
+    assert n.process_one(provider)
+    [(message, _)] = provider.calls
+    assert message.recipient == "updated@example.com"
+    assert urlsplit(message.context["invite_url"]).netloc == "new.example"
 
 
 @pytest.mark.parametrize("origin", [
@@ -460,7 +492,7 @@ def test_production_invite_origin_must_be_trusted(migrated_postgres_db, monkeypa
 @pytest.mark.parametrize("malformed", [False, True])
 def test_provider_io_has_committed_unlocked_claim_and_sanitizes_unknown(migrated_postgres_db, malformed):
     from sqlalchemy import text
-    instructor = prepare(email=None)
+    instructor = prepare()
     n.enqueue_invite(instructor, INVITE, "boundary")
     class BrokenProvider(Provider):
         supports_idempotent_send = False
@@ -473,24 +505,24 @@ def test_provider_io_has_committed_unlocked_claim_and_sanitizes_unknown(migrated
                 return {"status": "delivered"}
             raise RuntimeError("SECRET provider recipient@example.com")
     assert n.process_one(BrokenProvider())
-    row = next(e for e in events() if e.channel == "sms")
+    row, = events()
     assert row.status == "failed"
     assert row.failure_code == "outcome_unknown"
     assert row.provider_message_id is None
 
 
 def test_stale_completion_cannot_overwrite_active_replacement(migrated_postgres_db):
-    instructor = prepare(email=None)
+    instructor = prepare()
     n.enqueue_invite(instructor, INVITE, "replacement")
     provider = Provider()
     now = n.utcnow()
     old = n.claim_due(db.SessionLocal, provider, now)
     n.claim_due(db.SessionLocal, provider, now + timedelta(seconds=121))
-    row = next(e for e in events() if e.channel == "sms")
+    row, = events()
     replacement = n.claim_due(db.SessionLocal, provider, row.next_attempt_at)
     assert replacement and replacement.attempt_token != old.attempt_token
     assert not n.complete_claim(db.SessionLocal, provider, old, n.ProviderResult("delivered"))
-    assert next(e for e in events() if e.channel == "sms").status == "processing"
+    assert events()[0].status == "processing"
     assert n.complete_claim(db.SessionLocal, provider, replacement, n.ProviderResult("accepted"))
 
 
@@ -540,10 +572,10 @@ def test_create_replay_after_confirmation_preserves_delivery_summaries(authentic
     replay = authenticated_api_client.post(path, json=body)
     assert replay.status_code == 200, replay.text
     summaries = replay.json()["notifications"]
-    assert [item["channel"] for item in summaries] == ["sms", "email"]
+    assert [item["channel"] for item in summaries] == ["email"]
     assert all(set(item) == {"kind", "channel", "status", "updated_at"} for item in summaries)
     rows = events()
-    assert len(rows) == 2
+    assert len(rows) == 1
     for event in rows:
         assert event.template_context["request_status_url"] == (
             f"https://schedule.example.test/#request_token={token}"

@@ -323,10 +323,9 @@ Errors use a stable JSON shape:
 
 ## Notifications and Calendar Handoff
 
-New lesson confirmations atomically record one SMS event and one email event,
-including weekly confirmations. Missing or invalid invite-intake contacts produce
-`skipped` events; valid contacts produce `queued` events. Phone numbers must be
-E.164 (for example `+15125550194`); the server does not guess a country code.
+Invitations and lesson confirmations record one email event. Missing or invalid
+invite-intake email addresses produce `skipped` events. Valid addresses produce
+`queued` events. Existing SMS rows remain in the delivery ledger for history.
 `accepted` records that the email provider accepted a send request. A separate
 worker sends email through Resend from the existing queue. The API completes a
 booking or invite request independently of the worker. The worker claims email

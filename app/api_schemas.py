@@ -1152,7 +1152,7 @@ class PublicLessonRequestCreate(OneTimeBookingRequest):
 
 class NotificationStatus(BaseModel):
     kind: Literal["invite", "confirmation"]
-    channel: Literal["sms", "email"]
+    channel: Literal["email"]
     status: Literal["queued", "processing", "accepted", "delivered", "failed", "skipped"]
     updated_at: AwareDatetime
 

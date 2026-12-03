@@ -159,7 +159,6 @@ def build_contract_artifacts() -> dict[str, Any]:
         },
         "fixtures/public/lesson_request_confirmed.json": {
             "notifications": [
-                {"kind": "confirmation", "channel": "sms", "status": "skipped", "updated_at": "2026-08-28T16:35:00Z"},
                 {"kind": "confirmation", "channel": "email", "status": "queued", "updated_at": "2026-08-28T16:35:00Z"},
             ],
             "id": "req_contract_confirmed",
@@ -220,12 +219,6 @@ def build_contract_artifacts() -> dict[str, Any]:
             InviteNotificationResponse.model_validate(
                 {
                     "notifications": [
-                        {
-                            "kind": "invite",
-                            "channel": "sms",
-                            "status": "skipped",
-                            "updated_at": "2026-08-28T16:30:00Z",
-                        },
                         {
                             "kind": "invite",
                             "channel": "email",
