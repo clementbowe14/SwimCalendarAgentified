@@ -1,0 +1,244 @@
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from threading import Event
+from urllib.parse import parse_qs, urlsplit
+
+from icalendar import Calendar
+import pytest
+from sqlalchemy import event
+
+from app import db, notifications as n, timezones
+from app.client_invite_links import client_invite_share_url, client_request_status_url
+from app.email_templates import EmailContent, render_email
+from app.models import AppointmentDB, InstructorDB, InviteTokenDB, LessonRequestDB, NotificationEventDB
+from tests.test_notifications import INVITE, REQUEST, Provider, prepare
+
+
+ORIGIN = "https://schedule.example.test"
+
+
+def _render(kind, **context):
+    return render_email(n.NotificationMessage(kind, "email", "client@example.com", "1", context))
+
+
+def test_legacy_emails_use_neutral_copy_and_keep_client_links():
+    invite_url = client_invite_share_url(ORIGIN, "opaque+a&b/#")
+    invite = _render("invite", title="Swim lesson invitation", invite_url=invite_url)
+    assert invite.subject == "Appointment invitation"
+    assert invite_url in invite.text
+    assert invite.ics is None
+
+    status_url = client_request_status_url(ORIGIN, "opaque+a&b/#")
+    confirmation = _render(
+        "confirmation",
+        title="Swim lesson",
+        timezone="unknown/zone",
+        occurrences=[{"start_iso": "2026-08-20T16:15:00-05:00", "end_iso": "2026-08-20T22:00:00Z"}],
+        request_status_url=status_url,
+    )
+    assert confirmation.subject == "Appointment confirmed"
+    assert "09:15 PM UTC to 10:00 PM UTC" in confirmation.text
+    assert status_url in confirmation.text
+    assert confirmation.ics is None
+
+
+@pytest.mark.parametrize("url", [
+    "javascript:alert(1)",
+    "https://schedule.example.test/?invite_token=a\r\nInjected: header",
+    "https://user@schedule.example.test/?invite_token=a",
+    "https://schedule.example.test\\@evil.example/?invite_token=a",
+    "http://schedule.example.test/?invite_token=a",
+    "https://schedule.example.test/redirect?invite_token=a",
+    "https://schedule.example.test/?invite_token=a&redirect=elsewhere",
+])
+def test_invite_renderer_normalizes_subject_and_omits_unsafe_link(url):
+    content = _render("invite", provider_name="Studio\r\n North\0", invite_url=url)
+    assert content.subject == "Appointment invitation from Studio North"
+    assert "Open your invitation" not in content.text
+
+
+def test_confirmation_renderer_rejects_unsafe_links_and_malformed_occurrences():
+    content = _render(
+        "confirmation",
+        title="Consultation\r\n follow-up",
+        request_status_url="//schedule.example.test/#request_token=a",
+        google_calendar_url="https://calendar.google.com.evil.example/calendar/render?action=TEMPLATE",
+        occurrences=[{"start_iso": "invalid", "end_iso": "2026-08-20T22:00:00Z"}],
+    )
+    assert content == EmailContent("Consultation follow-up confirmed", (
+        "Your appointment is confirmed.\n\nService\nConsultation follow-up"
+    ))
+
+
+def test_email_worker_claims_only_email_and_releases_locks_before_send(migrated_postgres_db, monkeypatch):
+    monkeypatch.setenv("SWIM_CLIENT_INVITE_ORIGIN", ORIGIN)
+    instructor = prepare()
+    n.enqueue_invite(instructor, INVITE, "email-only")
+    with db.SessionLocal.begin() as session:
+        sms = session.query(NotificationEventDB).filter_by(channel="sms").one()
+        email = session.query(NotificationEventDB).filter_by(channel="email").one()
+        sms.created_at = email.created_at - timedelta(seconds=1)
+
+    class LockCheckingProvider(Provider):
+        def send(self, message, idempotency_key):
+            with db.SessionLocal() as session:
+                email = (
+                    session.query(NotificationEventDB)
+                    .filter_by(id=idempotency_key)
+                    .with_for_update(nowait=True)
+                    .one()
+                )
+                session.query(InviteTokenDB).filter_by(token=INVITE).with_for_update(nowait=True).one()
+                assert (email.status, email.attempt_count) == ("processing", 1)
+            return super().send(message, idempotency_key)
+
+    provider = LockCheckingProvider()
+    assert n.process_one(provider, channel="email")
+    assert not n.process_one(provider, channel="email")
+    [(message, _)] = provider.calls
+    assert message.channel == "email"
+    assert message.context["provider_name"] == "Swim Command"
+    assert client_invite_share_url(ORIGIN, INVITE) in render_email(message).text
+    with db.SessionLocal() as session:
+        sms = session.query(NotificationEventDB).filter_by(channel="sms").one()
+        email = session.query(NotificationEventDB).filter_by(channel="email").one()
+        assert (sms.status, sms.attempt_count) == ("queued", 0)
+        assert (email.status, email.attempt_count) == ("accepted", 1)
+
+
+@pytest.mark.parametrize("inactive", ["revoked", "expired"])
+def test_inactive_invite_is_skipped_without_consuming_an_attempt(migrated_postgres_db, inactive):
+    instructor = prepare()
+    n.enqueue_invite(instructor, INVITE, "inactive-email")
+    checked_at = n.utcnow()
+    with db.SessionLocal.begin() as session:
+        invite = session.get(InviteTokenDB, INVITE)
+        if inactive == "revoked":
+            invite.revoked_at = checked_at.replace(tzinfo=None)
+        else:
+            invite.expires_at = (checked_at + timedelta(minutes=1)).replace(tzinfo=None)
+            checked_at += timedelta(minutes=2)
+
+    provider = Provider()
+    assert not n.process_one(provider, now=checked_at, channel="email")
+    assert provider.calls == []
+    with db.SessionLocal() as session:
+        row = session.query(NotificationEventDB).filter_by(channel="email").one()
+        assert (row.status, row.failure_code, row.attempt_count) == ("skipped", "source_inactive", 0)
+        assert row.next_attempt_at is row.lease_expires_at is row.attempt_token is None
+
+    assert n.process_one(provider, now=checked_at)
+    assert provider.calls[0][0].channel == "sms"
+
+
+def test_confirmation_snapshots_names_instant_location_and_calendar(authenticated_api_client, monkeypatch):
+    monkeypatch.setenv("SWIM_CLIENT_INVITE_ORIGIN", ORIGIN)
+    instructor = prepare()
+    with db.SessionLocal.begin() as session:
+        profile = session.get(InstructorDB, instructor)
+        profile.business_name = "Studio North"
+        profile.service_name = "Movement consultation"
+
+    response = authenticated_api_client.post(f"/api/coach/lesson-requests/{REQUEST}/confirm", json={})
+    assert response.status_code == 200, response.text
+
+    with db.SessionLocal.begin() as session:
+        profile = session.get(InstructorDB, instructor)
+        profile.business_name = "Renamed Studio"
+        profile.timezone = "America/Los_Angeles"
+        appointment = session.query(AppointmentDB).filter_by(request_id=REQUEST).one()
+        start = timezones.storage_to_aware_utc(appointment.start_time)
+        end = timezones.storage_to_aware_utc(appointment.end_time)
+        uid = appointment.calendar_uid
+        address = appointment.location_address
+
+    monkeypatch.setenv("SWIM_CLIENT_INVITE_ORIGIN", "https://new.example.test")
+    provider = Provider()
+    assert n.process_one(provider, channel="email")
+    [(message, _)] = provider.calls
+    assert message.context["occurrences"] == [{"start_iso": start.isoformat(), "end_iso": end.isoformat()}]
+    assert message.context["timezone"] == "America/Chicago"
+    content = render_email(message)
+    assert content.subject == "Movement consultation confirmed"
+    assert "Studio North" in content.text
+    assert "04:15 PM CDT to 05:00 PM CDT" in content.text
+    assert address in content.text
+    assert client_request_status_url(ORIGIN, REQUEST) in content.text
+    assert message.context["google_calendar_url"] in content.text
+    query = parse_qs(urlsplit(message.context["google_calendar_url"]).query)
+    assert query["dates"] == [f"{start:%Y%m%dT%H%M%SZ}/{end:%Y%m%dT%H%M%SZ}"]
+    assert query["location"] == [address]
+    assert content.ics == message.context["ics"]
+    [calendar_event] = Calendar.from_ical(content.ics).walk("VEVENT")
+    assert calendar_event.decoded("DTSTART") == start
+    assert calendar_event.decoded("DTEND") == end
+    assert calendar_event["UID"] == uid
+
+
+@pytest.mark.parametrize("source_change", ["client_link", "cancelled", "invite_revoked"])
+def test_claim_waits_for_request_before_locking_invite_and_rechecks_source(
+    authenticated_api_client, source_change,
+):
+    prepare()
+    response = authenticated_api_client.post(f"/api/coach/lesson-requests/{REQUEST}/confirm", json={})
+    assert response.status_code == 200, response.text
+    email_id = response.json()["email_delivery"]["id"]
+    provider = Provider()
+    requesting_lock = Event()
+
+    def mark_request_lock(_conn, _cursor, statement, *_args):
+        if "FROM lesson_requests" in statement and "FOR UPDATE" in statement:
+            requesting_lock.set()
+
+    with ThreadPoolExecutor(max_workers=1) as pool, db.SessionLocal() as writer:
+        writer.query(LessonRequestDB).filter_by(id=REQUEST).with_for_update().one()
+        event.listen(db.engine, "before_cursor_execute", mark_request_lock)
+        try:
+            processing = pool.submit(n.process_one, provider, channel="email")
+            assert requesting_lock.wait(timeout=5)
+            invite = writer.query(InviteTokenDB).filter_by(token=INVITE).with_for_update(nowait=True).one()
+            if source_change == "client_link":
+                invite.client_id = "client_alice"
+            elif source_change == "invite_revoked":
+                invite.revoked_at = n.utcnow().replace(tzinfo=None)
+            else:
+                appointment = writer.query(AppointmentDB).filter_by(request_id=REQUEST).one()
+                appointment.status = "cancelled"
+                appointment.cancelled_at = n.utcnow().replace(tzinfo=None)
+            writer.commit()
+        finally:
+            writer.rollback()
+            event.remove(db.engine, "before_cursor_execute", mark_request_lock)
+        assert not processing.result(timeout=5)
+
+    assert provider.calls == []
+    with db.SessionLocal() as session:
+        row = session.get(NotificationEventDB, email_id)
+        assert (row.status, row.failure_code, row.attempt_count) == ("skipped", "source_inactive", 0)
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+def test_email_lease_retry_preserves_key_and_rechecks_source(migrated_postgres_db, revoked):
+    instructor = prepare()
+    n.enqueue_invite(instructor, INVITE, "email-lease")
+    provider = Provider()
+    now = n.utcnow()
+    claim = n.claim_due(db.SessionLocal, provider, now, channel="email")
+    assert claim and claim.message.channel == "email"
+    provider.send(claim.message, claim.event_id)
+
+    assert not n.process_one(provider, now=now + timedelta(seconds=119), channel="email")
+    expired = now + timedelta(seconds=121)
+    assert not n.process_one(provider, now=expired, channel="email")
+    assert not n.complete_claim(db.SessionLocal, provider, claim, n.ProviderResult("accepted"))
+    if revoked:
+        with db.SessionLocal.begin() as session:
+            session.get(InviteTokenDB, INVITE).revoked_at = n.utcnow().replace(tzinfo=None)
+
+    retry_at = expired + timedelta(seconds=60)
+    assert n.process_one(provider, now=retry_at, channel="email") is not revoked
+    with db.SessionLocal() as session:
+        row = session.get(NotificationEventDB, claim.event_id)
+        expected = ("failed", "outcome_unknown", 1) if revoked else ("accepted", None, 2)
+        assert (row.status, row.failure_code, row.attempt_count) == expected
+    assert [key for _, key in provider.calls] == [claim.event_id] * (1 if revoked else 2)

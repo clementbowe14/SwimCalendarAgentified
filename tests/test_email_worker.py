@@ -1,0 +1,135 @@
+from unittest.mock import ANY, Mock, call
+
+import httpx
+import pytest
+from sqlalchemy.exc import SQLAlchemyError
+
+from app import db, notifications
+from app.resend_email import ResendEmailProvider
+from scripts import email_worker
+
+
+@pytest.fixture(autouse=True)
+def local_configuration(monkeypatch):
+    monkeypatch.setenv("SWIM_ENV", "test")
+    monkeypatch.setenv("SWIM_ENABLE_DEMO_AUTH", "false")
+    monkeypatch.setenv("SWIM_ENABLE_DEMO_DATA", "false")
+    monkeypatch.setenv("SWIM_RESEND_API_KEY", "re_synthetic_worker")
+    monkeypatch.setenv("SWIM_EMAIL_FROM", "Dayweave <swim@example.com>")
+    monkeypatch.setenv("SWIM_CLIENT_INVITE_ORIGIN", "https://schedule.example.com")
+    monkeypatch.setattr(httpx, "AsyncClient", Mock(side_effect=AssertionError("Transport opened")))
+
+
+@pytest.fixture()
+def worker_calls(monkeypatch):
+    calls = Mock()
+    monkeypatch.setattr(db, "_reject_deployed_demo_artifacts", calls.demo_guard)
+    monkeypatch.setattr(notifications, "process_one", calls.process_one)
+    monkeypatch.setattr(email_worker, "sleep", calls.sleep)
+    return calls
+
+
+def test_check_validates_configuration_only(monkeypatch, worker_calls, capsys):
+    monkeypatch.setenv("SWIM_ENABLE_DEMO_AUTH", "true")
+    monkeypatch.setenv("SWIM_ENABLE_DEMO_DATA", "true")
+    assert email_worker.main(["--check"]) == 0
+    assert worker_calls.mock_calls == []
+    assert "configuration syntax is valid" in capsys.readouterr().out
+    httpx.AsyncClient.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [
+        ("SWIM_RESEND_API_KEY", None),
+        ("SWIM_RESEND_API_KEY", "re_synthetic_invalid\nkey"),
+        ("SWIM_EMAIL_FROM", None),
+        ("SWIM_EMAIL_FROM", "synthetic sender <private-example>"),
+        ("SWIM_EMAIL_FROM", "Synthetic\r\n <swim@example.com>"),
+        ("SWIM_CLIENT_INVITE_ORIGIN", "https://synthetic:secret@schedule.example.com"),
+        ("SWIM_CLIENT_INVITE_ORIGIN", "http://schedule.example.com"),
+    ],
+)
+def test_configuration_errors_are_redacted(monkeypatch, worker_calls, capsys, variable, value):
+    if value is None:
+        monkeypatch.delenv(variable)
+    else:
+        monkeypatch.setenv(variable, value)
+    assert email_worker.main(["--check"]) == 1
+    stderr = capsys.readouterr().err
+    assert variable in stderr
+    if value is not None:
+        assert value not in stderr
+    assert worker_calls.mock_calls == []
+    httpx.AsyncClient.assert_not_called()
+
+
+@pytest.mark.parametrize("origin", [None, "http://127.0.0.1:3001"])
+def test_check_requires_a_trusted_origin_for_deployments(monkeypatch, worker_calls, capsys, origin):
+    monkeypatch.setenv("SWIM_ENV", "production")
+    if origin is None:
+        monkeypatch.delenv("SWIM_CLIENT_INVITE_ORIGIN")
+    else:
+        monkeypatch.setenv("SWIM_CLIENT_INVITE_ORIGIN", origin)
+    assert email_worker.main(["--check"]) == 1
+    assert "SWIM_CLIENT_INVITE_ORIGIN" in capsys.readouterr().err
+    assert worker_calls.mock_calls == []
+
+
+@pytest.mark.parametrize("variable", ["SWIM_ENABLE_DEMO_AUTH", "SWIM_ENABLE_DEMO_DATA"])
+def test_sending_refuses_demo_flags(monkeypatch, worker_calls, capsys, variable):
+    monkeypatch.setenv(variable, " YeS ")
+    assert email_worker.main(["--once"]) == 1
+    assert variable in capsys.readouterr().err
+    assert worker_calls.mock_calls == []
+
+
+def test_sending_refuses_an_unknown_environment(monkeypatch, worker_calls, capsys):
+    monkeypatch.setenv("SWIM_ENV", "synthetic-environment")
+    assert email_worker.main(["--once"]) == 1
+    stderr = capsys.readouterr().err
+    assert "SWIM_ENV" in stderr
+    assert "synthetic-environment" not in stderr
+    assert worker_calls.mock_calls == []
+
+
+@pytest.mark.parametrize("environment", ["local", "staging", "production"])
+def test_sending_refuses_persisted_demo_artifacts(monkeypatch, worker_calls, capsys, environment):
+    monkeypatch.setenv("SWIM_ENV", environment)
+    worker_calls.demo_guard.side_effect = RuntimeError("Synthetic raw database details")
+    assert email_worker.main(["--once"]) == 1
+    stderr = capsys.readouterr().err
+    assert "SWIM_DATABASE_URL" in stderr
+    assert "demo authentication and invite artifacts" in stderr
+    assert "Synthetic raw database details" not in stderr
+    assert worker_calls.mock_calls == [call.demo_guard()]
+
+
+@pytest.mark.parametrize("processed", [True, False])
+def test_once_checks_the_database_then_processes_email_only(worker_calls, processed):
+    worker_calls.process_one.return_value = processed
+    assert email_worker.main(["--once"]) == 0
+    assert worker_calls.mock_calls == [call.demo_guard(), call.process_one(ANY, channel="email")]
+    assert isinstance(worker_calls.process_one.call_args.args[0], ResendEmailProvider)
+
+
+def test_polling_checks_the_database_and_waits_between_attempts(worker_calls):
+    worker_calls.process_one.side_effect = [True, False, KeyboardInterrupt]
+    assert email_worker.main([]) == 130
+    assert worker_calls.mock_calls == [
+        call.demo_guard(),
+        call.process_one(ANY, channel="email"),
+        call.sleep(1),
+        call.process_one(ANY, channel="email"),
+        call.sleep(5),
+        call.process_one(ANY, channel="email"),
+    ]
+
+
+def test_database_errors_are_redacted(worker_calls, capsys):
+    worker_calls.demo_guard.side_effect = SQLAlchemyError("Synthetic raw database details")
+    assert email_worker.main(["--once"]) == 1
+    stderr = capsys.readouterr().err
+    assert "SWIM_DATABASE_URL" in stderr
+    assert "Synthetic raw database details" not in stderr
+    assert worker_calls.mock_calls == [call.demo_guard()]

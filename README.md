@@ -327,9 +327,26 @@ New lesson confirmations atomically record one SMS event and one email event,
 including weekly confirmations. Missing or invalid invite-intake contacts produce
 `skipped` events; valid contacts produce `queued` events. Phone numbers must be
 E.164 (for example `+15125550194`); the server does not guess a country code.
-`accepted` means accepted by a provider, not delivered. No SMS/email provider or
-background dispatcher is configured by default, so no API keys are required and
-queued events do not actually send messages.
+`accepted` records that the email provider accepted a send request. A separate
+worker sends email through Resend from the existing queue. The API completes a
+booking or invite request independently of the worker. The worker claims email
+events only.
+
+Configure `SWIM_RESEND_API_KEY` and `SWIM_EMAIL_FROM` in the worker's environment.
+Use a sender address on a domain verified in Resend. Set `SWIM_DATABASE_URL` and
+`SWIM_CLIENT_INVITE_ORIGIN` to the values used by the deployed API. Use these
+commands to check and start the worker.
+
+```bash
+python -m scripts.email_worker --check
+python -m scripts.email_worker
+```
+
+`--check` validates the worker configuration without sending. `--once` processes
+at most one queued email. The worker passes the event identifier as a [Resend
+idempotency key](https://resend.com/docs/dashboard/emails/idempotency-keys).
+Ambiguous results are recorded for review. The worker retries explicit
+temporary failures through the queue.
 
 Authenticated coaches can explicitly queue invite notifications with
 `POST /api/coach/invites/{invite_token}/notifications` and an `Idempotency-Key`
