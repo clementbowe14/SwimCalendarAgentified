@@ -419,7 +419,7 @@ def test_coach_email_delivery_fixture_is_allowlisted_and_privacy_safe():
 
 def test_confirmation_fixture_has_safe_delivery_states_and_occurrence_links():
     payload = _load_json(CONTRACT_ROOT / "fixtures/public/lesson_request_confirmed.json")
-    assert [item["channel"] for item in payload["notifications"]] == ["sms", "email"]
+    assert [item["channel"] for item in payload["notifications"]] == ["email"]
     for item in payload["notifications"]:
         assert set(item) == {"kind", "channel", "status", "updated_at"}
     links = payload["confirmation"]["calendar_links"]

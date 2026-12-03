@@ -12,13 +12,11 @@ export function NotificationDelivery({
   notifications: NotificationStatus[];
   showHistoryLabel?: boolean;
 }) {
-  const confirmationNotifications = notifications.filter((item) => item.kind === "confirmation");
+  const confirmationEmail = notifications.find((item) => item.kind === "confirmation" && item.channel === "email");
   return <div className="delivery-row" aria-live="polite">
-    {showHistoryLabel && confirmationNotifications.length > 0 && (
+    {showHistoryLabel && confirmationEmail && (
       <p className="eyebrow">Confirmation message history</p>
     )}
-    {confirmationNotifications.map((item) => (
-      <span className="delivery-chip" key={item.channel}>{item.channel === "sms" ? "Text" : "Email"}: {labels[item.status]}</span>
-    ))}
+    {confirmationEmail && <span className="delivery-chip">Email: {labels[confirmationEmail.status]}</span>}
   </div>;
 }

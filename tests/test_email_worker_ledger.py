@@ -103,9 +103,13 @@ def test_email_worker_claims_only_email_and_releases_locks_before_send(migrated_
     instructor = prepare()
     n.enqueue_invite(instructor, INVITE, "email-only")
     with db.SessionLocal.begin() as session:
-        sms = session.query(NotificationEventDB).filter_by(channel="sms").one()
-        email = session.query(NotificationEventDB).filter_by(channel="email").one()
-        sms.created_at = email.created_at - timedelta(seconds=1)
+        email = session.query(NotificationEventDB).one()
+        session.add(NotificationEventDB(
+            instructor_id=instructor, invite_token=INVITE, kind="invite", channel="sms",
+            logical_key=email.logical_key, status="queued", recipient="+15125551234",
+            created_at=email.created_at - timedelta(seconds=1),
+        ))
+    assert [summary.channel for summary in n.enqueue_invite(instructor, INVITE, "email-only")] == ["email"]
 
     class LockCheckingProvider(Provider):
         def send(self, message, idempotency_key):
@@ -121,8 +125,9 @@ def test_email_worker_claims_only_email_and_releases_locks_before_send(migrated_
             return super().send(message, idempotency_key)
 
     provider = LockCheckingProvider()
-    assert n.process_one(provider, channel="email")
+    assert n.process_one(provider)
     assert not n.process_one(provider, channel="email")
+    assert not n.process_one(provider, channel="sms")
     [(message, _)] = provider.calls
     assert message.channel == "email"
     assert message.context["provider_name"] == "Swim Command"
@@ -177,8 +182,8 @@ def test_inactive_invite_is_skipped_without_consuming_an_attempt(migrated_postgr
         assert (row.status, row.failure_code, row.attempt_count) == ("skipped", "source_inactive", 0)
         assert row.next_attempt_at is row.lease_expires_at is row.attempt_token is None
 
-    assert n.process_one(provider, now=checked_at)
-    assert provider.calls[0][0].channel == "sms"
+    assert not n.process_one(provider, now=checked_at)
+    assert not provider.calls
 
 
 def _schedule_seed_request_in_the_future():

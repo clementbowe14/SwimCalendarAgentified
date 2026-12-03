@@ -59,21 +59,31 @@ async function setup(page: Page, historical = false) {
 test("all delivery states refresh after confirmation and handoff; failures retain known state", async ({ page }) => {
   const { request, fail } = await setup(page);
   await expect(page.locator(".delivery-chip")).toHaveCount(0);
+  const legacySms: NotificationStatus = {
+    kind: "confirmation", channel: "sms", status: "accepted", updated_at: "2026-08-29T12:00:00Z",
+  };
+  request.notifications = [legacySms];
+  await page.getByRole("button", { name: "Refresh status" }).click();
+  await expect(page.locator(".delivery-chip")).toHaveCount(0);
   for (const status of ["queued", "processing", "accepted", "delivered", "failed", "skipped"] as NotificationStatus["status"][]) {
-    request.notifications = ["sms", "email"].map((channel) => ({ kind: "confirmation", channel: channel as "sms" | "email", status, updated_at: "2026-08-29T12:00:00Z" }));
+    request.notifications = [
+      { kind: "confirmation", channel: "email", status, updated_at: "2026-08-29T12:00:00Z" },
+      legacySms,
+    ];
     await page.getByRole("button", { name: "Refresh status" }).click();
-    await expect(page.locator(".delivery-chip").first()).toContainText(`Text: ${status}`);
-    if (status === "accepted") await expect(page.getByText("Text: accepted by provider (delivery unconfirmed)")).toBeVisible();
+    await expect(page.locator(".delivery-chip")).toHaveCount(1);
+    await expect(page.locator(".delivery-chip")).toContainText(`Email: ${status}`);
+    if (status === "accepted") await expect(page.getByText("Email: accepted by provider (delivery unconfirmed)")).toBeVisible();
   }
   await page.getByRole("button", { name: "Add to calendar" }).click();
   request.notifications[0].status = "delivered";
   await page.getByRole("button", { name: "Refresh status" }).click();
-  await expect(page.getByText("Text: delivered")).toBeVisible();
+  await expect(page.getByText("Email: delivered")).toBeVisible();
   fail();
   await page.getByRole("button", { name: "Refresh status" }).click();
   await expect(page.getByRole("alert")).toContainText("We couldn’t refresh your request status.");
   await expect(page.getByRole("alert")).not.toContainText("Status refresh unavailable");
-  await expect(page.getByText("Text: delivered")).toBeVisible();
+  await expect(page.getByText("Email: delivered")).toBeVisible();
 });
 
 test("Google navigation opens the request-scoped handoff without a bearer referrer or opener", async ({ page, context }) => {
@@ -318,6 +328,7 @@ for (const { status, heading, action } of [
     if (status === "cancelled") {
       request.notifications = [
         { kind: "confirmation", channel: "sms", status: "accepted", updated_at: "2026-08-29T12:00:00Z" },
+        { kind: "confirmation", channel: "email", status: "accepted", updated_at: "2026-08-29T12:00:00Z" },
         { kind: "invite", channel: "email", status: "delivered", updated_at: "2026-08-27T12:00:00Z" },
       ];
     }
@@ -340,7 +351,8 @@ for (const { status, heading, action } of [
     }
     if (status === "cancelled") {
       await expect(page.getByText("Confirmation message history")).toBeVisible();
-      await expect(page.getByText("Text: accepted by provider (delivery unconfirmed)")).toBeVisible();
+      await expect(page.getByText("Email: accepted by provider (delivery unconfirmed)")).toBeVisible();
+      await expect(page.getByText(/^Text:/)).toHaveCount(0);
       await expect(page.getByText(/: delivered/)).toHaveCount(0);
     }
   });

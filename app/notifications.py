@@ -58,36 +58,31 @@ FAILURE_ISSUES = {
 }
 
 
-def _recipient(channel, raw):
+def _email_recipient(raw: str | None) -> str | None:
     raw = raw.strip() if raw else None
     if not raw:
         return None
-    if channel == "sms":
-        return raw if re.fullmatch(r"\+[1-9][0-9]{1,14}", raw) else None
     try:
         return validate_email(raw, check_deliverability=False).normalized
     except EmailNotValidError:
         return None
 
 
-def _enqueue(session, invite_token, instructor_id, kind, logical_key, context, request_id=None):
+def _enqueue_email(session, invite_token, instructor_id, kind, logical_key, context, request_id=None):
     intake = session.query(InviteIntakeDB).filter_by(invite_token=invite_token).first()
-    events = []
-    for channel, field in (("sms", "guardian_phone"), ("email", "guardian_email")):
-        raw = getattr(intake, field, None)
-        recipient = _recipient(channel, raw)
-        event = NotificationEventDB(
-            instructor_id=instructor_id, invite_token=invite_token, request_id=request_id,
-            kind=kind, channel=channel, logical_key=logical_key,
-            status="queued" if recipient else "skipped", recipient=recipient,
-            template_context=_unsubmitted_email_context(context) if channel == "email" else context,
-            next_attempt_at=utcnow() if recipient else None,
-            failure_code=None if recipient else ("invalid_recipient" if raw and raw.strip() else "missing_recipient"),
-        )
-        session.add(event)
-        events.append(event)
+    raw = intake.guardian_email if intake is not None else None
+    recipient = _email_recipient(raw)
+    event = NotificationEventDB(
+        instructor_id=instructor_id, invite_token=invite_token, request_id=request_id,
+        kind=kind, channel="email", logical_key=logical_key,
+        status="queued" if recipient else "skipped", recipient=recipient,
+        template_context=_unsubmitted_email_context(context),
+        next_attempt_at=utcnow() if recipient else None,
+        failure_code=None if recipient else ("invalid_recipient" if raw and raw.strip() else "missing_recipient"),
+    )
+    session.add(event)
     session.flush()
-    return events
+    return event
 
 
 def _provider_template_context(provider: InstructorDB) -> dict:
@@ -126,9 +121,10 @@ def enqueue_confirmation(session, lesson_request, appointments):
         pass
     else:
         context["request_status_url"] = client_request_status_url(origin, lesson_request.request_token)
-    return _enqueue(session, lesson_request.invite_token, lesson_request.instructor_id,
-                    "confirmation", f"confirmation:{lesson_request.id}",
-                    context, lesson_request.id)
+    _enqueue_email(
+        session, lesson_request.invite_token, lesson_request.instructor_id,
+        "confirmation", f"confirmation:{lesson_request.id}", context, lesson_request.id,
+    )
 
 
 def enqueue_appointment_change(
@@ -155,7 +151,7 @@ def enqueue_appointment_change(
         graph = _load_source_graph(session, event, for_update=False)
         instructor = session.get(InstructorDB, appointment.instructor_id)
     raw = _appointment_contact(graph)
-    recipient = _recipient("email", raw)
+    recipient = _email_recipient(raw)
     event.recipient = recipient
     event.status = "queued" if recipient else "skipped"
     event.next_attempt_at = utcnow() if recipient else None
@@ -184,14 +180,20 @@ def enqueue_appointment_change(
     session.add(event)
 
 
-def _statuses(events):
+def _email_statuses(events):
     from app.api_schemas import NotificationStatus
-    return [NotificationStatus(kind=e.kind, channel=e.channel, status=e.status, updated_at=e.updated_at)
-            for e in sorted(events, key=lambda e: (e.channel != "sms", e.created_at))]
+    return [
+        NotificationStatus(kind=event.kind, channel="email", status=event.status, updated_at=event.updated_at)
+        for event in sorted(events, key=lambda event: event.created_at)
+        if event.channel == "email"
+    ]
 
 
 def public_notifications(session, request_id):
-    return _statuses(session.query(NotificationEventDB).filter_by(request_id=request_id, kind="confirmation").all())
+    email_events = session.query(NotificationEventDB).filter_by(
+        request_id=request_id, kind="confirmation", channel="email",
+    ).all()
+    return _email_statuses(email_events)
 
 
 def _invite_context(invite_token, provider: InstructorDB):
@@ -229,11 +231,11 @@ def enqueue_invite_for_coach(instructor_id, invite_token, idempotency_key):
         if events and any(e.invite_token != invite_token for e in events):
             raise IdempotencyConflict()
         if not events:
-            events = _enqueue(
+            events = [_enqueue_email(
                 session, invite_token, instructor_id, "invite", logical_key, _invite_context(invite_token, provider),
-            )
+            )]
         result = CoachInviteNotificationResult(
-            notifications=_statuses(events),
+            notifications=_email_statuses(events),
             email_delivery=_project_email_event(
                 session,
                 next((event for event in events if event.channel == "email"), None),
@@ -321,7 +323,7 @@ def correct_coach_email_delivery_contact(
     delivery_id: str,
     email: str,
 ) -> "CoachEmailDeliveryResponse":
-    normalized = _recipient("email", email)
+    normalized = _email_recipient(email)
     if normalized is None:
         raise ApiException("INVALID_EMAIL_ADDRESS", "Enter a valid email address.", 422)
 
@@ -701,7 +703,7 @@ def _email_recipient_is_current(event: NotificationEventDB, graph: _DeliverySour
         raw = _appointment_contact(graph)
     else:
         raw = graph.intake.guardian_email if graph.intake is not None else None
-    return bool(event.recipient and _recipient("email", raw) == event.recipient)
+    return bool(event.recipient and _email_recipient(raw) == event.recipient)
 
 
 def _event_context(event: NotificationEventDB) -> dict:
@@ -782,8 +784,6 @@ class Claim:
 
 
 def _bind_email_payload(event: NotificationEventDB, provider: NotificationProvider, message: NotificationMessage) -> str | None:
-    if message.channel != "email":
-        return None
     context = _event_context(event)
     original = context.get(_EMAIL_FINGERPRINT)
     fingerprint_for = getattr(provider, "payload_fingerprint", None)
@@ -803,14 +803,12 @@ def _bind_email_payload(event: NotificationEventDB, provider: NotificationProvid
     return None
 
 
-def claim_due(session_factory, provider, now=None, *, channel: Literal["email", "sms"] | None = None):
-    if provider is None:
+def claim_due(session_factory, provider, now=None, *, channel: Literal["email"] | None = None):
+    if provider is None or channel not in (None, "email"):
         return None
     due_at = now or utcnow()
     with session_factory() as session:
-        query = _visible_notification_events(session)
-        if channel is not None:
-            query = query.filter(NotificationEventDB.channel == channel)
+        query = _visible_notification_events(session).filter(NotificationEventDB.channel == "email")
         event = query.filter(or_(
             and_(NotificationEventDB.status == "queued", or_(
                 NotificationEventDB.next_attempt_at.is_(None), NotificationEventDB.next_attempt_at <= due_at)),
@@ -838,29 +836,27 @@ def claim_due(session_factory, provider, now=None, *, channel: Literal["email", 
             event.updated_at = due_at
             session.commit()
             return None
-        claimed_at = due_at
-        if channel == "email" or event.appointment_id is not None:
-            graph = _load_source_graph(session, event, for_update=True)
-            claimed_at = now or utcnow()
-            active = _source_state(event, graph, now=claimed_at) == "active" and graph.client_link_valid
-            if not active or not _email_recipient_is_current(event, graph):
-                # Retain uncertainty about any earlier provider call.
-                if event.failure_code == "outcome_unknown":
-                    event.status = "failed"
+        graph = _load_source_graph(session, event, for_update=True)
+        claimed_at = now or utcnow()
+        active = _source_state(event, graph, now=claimed_at) == "active" and graph.client_link_valid
+        if not active or not _email_recipient_is_current(event, graph):
+            # Retain uncertainty about any earlier provider call.
+            if event.failure_code == "outcome_unknown":
+                event.status = "failed"
+            else:
+                unsubmitted = _email_was_never_submitted(event)
+                event.status = "skipped"
+                if active and unsubmitted:
+                    event.failure_code = "recipient_changed"
+                    event.template_context = _unsubmitted_email_context(_event_context(event))
                 else:
-                    unsubmitted = _email_was_never_submitted(event)
-                    event.status = "skipped"
-                    if active and unsubmitted:
-                        event.failure_code = "recipient_changed"
-                        event.template_context = _unsubmitted_email_context(_event_context(event))
-                    else:
-                        event.failure_code = "source_inactive"
-                event.next_attempt_at = None
-                event.lease_expires_at = None
-                event.attempt_token = None
-                event.updated_at = claimed_at
-                session.commit()
-                return None
+                    event.failure_code = "source_inactive"
+            event.next_attempt_at = None
+            event.lease_expires_at = None
+            event.attempt_token = None
+            event.updated_at = claimed_at
+            session.commit()
+            return None
         message = NotificationMessage(
             event.kind, event.channel, event.recipient, event.template_version, event.template_context,
         )
@@ -930,9 +926,9 @@ def process_one(
     *,
     session_factory=None,
     now=None,
-    channel: Literal["email", "sms"] | None = None,
+    channel: Literal["email"] | None = None,
 ):
-    """Process at most one claim, optionally restricting it to a channel."""
+    """Process at most one email claim."""
     if provider is None:
         return False
     if not 0 < provider.timeout_seconds <= 30:

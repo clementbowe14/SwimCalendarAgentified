@@ -114,7 +114,7 @@ test.describe("live backend calendar and notification handoff", () => {
     expect(eventInstants(confirmed.confirmation!.calendar_links.google_events[0])).toEqual(
       selectedOccurrence,
     );
-    await expect(page.getByText("Text: skipped")).toBeVisible();
+    await expect(page.getByText(/^Text:/)).toHaveCount(0);
     await expect(page.getByText("Email: queued")).toBeVisible();
     await page.getByRole("button", { name: "Refresh status" }).click();
     await expect(page.getByRole("button", { name: "Refresh status" })).toBeEnabled();

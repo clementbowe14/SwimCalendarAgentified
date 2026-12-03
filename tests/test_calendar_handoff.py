@@ -367,7 +367,7 @@ def test_postgres_public_notification_order_states_and_privacy(api_client, booke
         response = api_client.get(path)
         assert response.status_code == 200, response.text
         notifications = response.json()["notifications"]
-        assert [n["channel"] for n in notifications] == ["sms", "email"]
+        assert [n["channel"] for n in notifications] == ["email"]
         for item in notifications:
             assert set(item) == {"kind", "channel", "status", "updated_at"}
             assert item["kind"] == "confirmation" and item["status"] == status

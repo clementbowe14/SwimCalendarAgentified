@@ -4578,10 +4578,7 @@
       "NotificationStatus": {
         "properties": {
           "channel": {
-            "enum": [
-              "sms",
-              "email"
-            ],
+            "const": "email",
             "title": "Channel",
             "type": "string"
           },
