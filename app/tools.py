@@ -644,6 +644,7 @@ def _book_swim_lesson(
         if (
             existing["instructor_id"] != instructor_id
             or existing["client_id"] != client_id
+            or (existing.get("client_selection_recorded") and existing["client_profile_id"] is not None)
             or (
                 expected_location_address is not None
                 and (existing["location_address"] or "").strip() != expected_location_address

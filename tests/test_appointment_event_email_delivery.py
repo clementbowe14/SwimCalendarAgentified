@@ -95,6 +95,21 @@ def test_only_an_explicit_direct_client_selection_can_receive_email(authenticate
         appointment = session.get(AppointmentDB, appointment_id)
         assert appointment.client_id == profile_id
         assert appointment.client_profile_id == (profile_id if saved_client else None)
+        assert appointment.client_selection_recorded
+
+    replay = client.post("/api/coach/bookings", json=payload)
+    assert replay.status_code == 200 and replay.json()["appointment_id"] == appointment_id
+    changed_selection = {**payload, "client_id": None if saved_client else profile_id}
+    conflict = client.post("/api/coach/bookings", json=changed_selection)
+    assert conflict.status_code == 409
+    assert conflict.json()["error"]["code"] == "IDEMPOTENCY_KEY_CONFLICT"
+    with pytest.raises(db.IdempotencyKeyConflictError):
+        db.save_appointment(
+            instructor_id=appointment.instructor_id, client_id=profile_id, title=appointment.title,
+            start_time=appointment.start_time, end_time=appointment.end_time,
+            location_address=appointment.location_address, lat=appointment.lat, lng=appointment.lng,
+            idempotency_key=payload["idempotency_key"], client_profile_id=changed_selection["client_id"],
+        )
 
     assert _cancel(client, appointment_id).status_code == 204
     provider, sent = _fake_sender()
@@ -107,6 +122,25 @@ def test_only_an_explicit_direct_client_selection_can_receive_email(authenticate
         assert (cancellation.status, cancellation.failure_code) == ("skipped", "missing_recipient")
         [delivery] = client.get("/api/coach/email-deliveries").json()
         assert not delivery["can_edit_contact"]
+
+
+def test_direct_booking_from_before_client_selection_recording_can_replay(authenticated_api_client):
+    address = "820 Lakeview Dr, Austin, TX"
+    appointment = _test_appointment(
+        "old-direct-booking", client_id="client_sofia", location_address=address,
+        idempotency_key="legacy-direct-client",
+    )
+    start = timezones.storage_to_aware_utc(appointment.start_time)
+    duration = int((appointment.end_time - appointment.start_time).total_seconds() // 60)
+    with db.SessionLocal.begin() as session:
+        session.add(appointment)
+    response = authenticated_api_client.post("/api/coach/bookings", json={
+        "client_name": "Sofia Martinez", "client_id": "client_sofia", "client_address": address,
+        "start_time": start.isoformat(), "duration_mins": duration,
+        "idempotency_key": "legacy-direct-client",
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["appointment_id"] == "old-direct-booking"
 
 
 def test_ambiguous_provider_failure_preserves_the_saved_reschedule(authenticated_api_client):
@@ -283,7 +317,9 @@ def _direct_appointment() -> str:
     with db.SessionLocal.begin() as session:
         session.get(ClientDB, "client_alice").email = "client-contact@example.com"
         session.get(InstructorDB, "inst_001").service_name = "On-site training"
-        session.add(_test_appointment(appointment_id, client_profile_id="client_alice"))
+        session.add(_test_appointment(
+            appointment_id, client_profile_id="client_alice", client_selection_recorded=True,
+        ))
     return appointment_id
 
 

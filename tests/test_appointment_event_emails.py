@@ -110,7 +110,9 @@ def test_conflict_enqueues_nothing_and_concurrent_replays_enqueue_once(authentic
 def test_direct_cancellation_can_correct_a_missing_client_email(authenticated_api_client):
     client = authenticated_api_client
     with db.SessionLocal.begin() as session:
-        session.add(_test_appointment("direct_email_cancel", client_profile_id="client_alice"))
+        session.add(_test_appointment(
+            "direct_email_cancel", client_profile_id="client_alice", client_selection_recorded=True,
+        ))
         session.get(InstructorDB, "inst_001").service_name = None
     cancelled = _cancel(client, "direct_email_cancel")
     assert cancelled.status_code == 204, cancelled.text

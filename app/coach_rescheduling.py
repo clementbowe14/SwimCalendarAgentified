@@ -263,6 +263,7 @@ def _replace_appointment(
     replacement = AppointmentDB(
         id=f"app_{uuid4().hex[:8]}", instructor_id=original.instructor_id, client_id=original.client_id,
         client_profile_id=original.client_profile_id,
+        client_selection_recorded=original.client_selection_recorded,
         request_id=original.request_id, title=original.title, start_time=option.start_time, end_time=option.end_time,
         location_address=original.location_address, lat=original.lat, lng=original.lng,
         event_type="lesson", status="scheduled", replaces_appointment_id=original.id,

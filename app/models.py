@@ -487,8 +487,9 @@ class AppointmentDB(Base):
             name="fk_appointments_client_profile_tenant",
         ),
         CheckConstraint(
-            "client_profile_id IS NULL OR (request_id IS NULL AND event_type = 'lesson' "
-            "AND client_id IS NOT NULL AND client_profile_id = client_id)",
+            "(NOT client_selection_recorded OR (request_id IS NULL AND event_type = 'lesson')) "
+            "AND (client_profile_id IS NULL OR (client_selection_recorded "
+            "AND client_id IS NOT NULL AND client_profile_id = client_id))",
             name="ck_appointments_client_profile",
         ),
         CheckConstraint(
@@ -542,6 +543,7 @@ class AppointmentDB(Base):
     instructor_id = Column(String, ForeignKey('instructors.id'), nullable=False)
     client_id = Column(String, nullable=True)
     client_profile_id = Column(String, nullable=True)
+    client_selection_recorded = Column(Boolean, nullable=False, default=False, server_default=text("false"))
     request_id = Column(String, ForeignKey("lesson_requests.id"), nullable=True)
     replaces_appointment_id = Column(String, ForeignKey("appointments.id", name="fk_appointments_replaces"))
     title = Column(String, nullable=False)

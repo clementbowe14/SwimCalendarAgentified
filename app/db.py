@@ -1189,7 +1189,13 @@ def get_appointment_by_idempotency_key(
             instructor_id,
             idempotency_key,
         )
-        return _appointment_to_dict(appointment) if appointment else None
+        if appointment is None:
+            return None
+        return {
+            **_appointment_to_dict(appointment),
+            "client_profile_id": appointment.client_profile_id,
+            "client_selection_recorded": appointment.client_selection_recorded,
+        }
 
 
 def _idempotent_appointment_or_conflict(
@@ -1334,6 +1340,7 @@ def save_appointment(
             or existing.start_time != start_time
             or existing.end_time != end_time
             or existing.client_id != client_id
+            or (existing.client_selection_recorded and existing.client_profile_id != client_profile_id)
             or (
                 match_location
                 and (
@@ -1374,6 +1381,7 @@ def save_appointment(
             instructor_id=instructor_id,
             client_id=None if event_type == "block" else client_id,
             client_profile_id=client_profile_id,
+            client_selection_recorded=request_id is None and event_type == "lesson",
             request_id=None if event_type == "block" else request_id,
             title=title,
             start_time=start_time,

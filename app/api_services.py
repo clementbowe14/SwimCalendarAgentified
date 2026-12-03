@@ -1362,6 +1362,7 @@ def _validate_coach_booking_replay(
     if (
         existing["instructor_id"] != instructor_id
         or existing["client_id"] != client_id
+        or (existing.get("client_selection_recorded") and existing["client_profile_id"] != request.client_id)
         or (
             request.client_id is not None
             and (existing["location_address"] or "").strip() != request.client_address.strip()

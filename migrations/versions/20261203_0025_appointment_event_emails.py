@@ -12,14 +12,19 @@ depends_on = None
 
 def upgrade() -> None:
     op.add_column("appointments", sa.Column("client_profile_id", sa.String()))
+    op.add_column(
+        "appointments",
+        sa.Column("client_selection_recorded", sa.Boolean(), nullable=False, server_default=sa.false()),
+    )
     op.create_foreign_key(
         "fk_appointments_client_profile_tenant", "appointments", "clients",
         ["client_profile_id", "instructor_id"], ["id", "instructor_id"],
     )
     op.create_check_constraint(
         "ck_appointments_client_profile", "appointments",
-        "client_profile_id IS NULL OR (request_id IS NULL AND event_type = 'lesson' "
-        "AND client_id IS NOT NULL AND client_profile_id = client_id)",
+        "(NOT client_selection_recorded OR (request_id IS NULL AND event_type = 'lesson')) "
+        "AND (client_profile_id IS NULL OR (client_selection_recorded "
+        "AND client_id IS NOT NULL AND client_profile_id = client_id))",
     )
     op.create_unique_constraint("uq_appointments_id_instructor_id", "appointments", ["id", "instructor_id"])
     op.add_column("notification_events", sa.Column("appointment_id", sa.String()))
@@ -50,9 +55,9 @@ def downgrade() -> None:
     op.execute("LOCK TABLE notification_events, appointments IN ACCESS EXCLUSIVE MODE NOWAIT")
     if op.get_bind().execute(sa.text("""
         SELECT EXISTS (SELECT 1 FROM notification_events WHERE appointment_id IS NOT NULL)
-            OR EXISTS (SELECT 1 FROM appointments WHERE client_profile_id IS NOT NULL)
+            OR EXISTS (SELECT 1 FROM appointments WHERE client_selection_recorded)
     """)).scalar_one():
-        raise RuntimeError("Cannot downgrade after saving appointment change emails or verified client links.")
+        raise RuntimeError("Cannot downgrade after saving appointment change emails or direct client selections.")
     op.drop_constraint("ck_notifications_kind", "notification_events", type_="check")
     op.create_check_constraint(
         "ck_notifications_kind", "notification_events", "kind in ('invite', 'confirmation')",
@@ -69,4 +74,5 @@ def downgrade() -> None:
     op.drop_constraint("uq_appointments_id_instructor_id", "appointments", type_="unique")
     op.drop_constraint("ck_appointments_client_profile", "appointments", type_="check")
     op.drop_constraint("fk_appointments_client_profile_tenant", "appointments", type_="foreignkey")
+    op.drop_column("appointments", "client_selection_recorded")
     op.drop_column("appointments", "client_profile_id")
