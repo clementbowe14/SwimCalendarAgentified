@@ -249,7 +249,7 @@ def resend_coach_email_delivery(
         if (
             event.status != "failed"
             or event.failure_code not in KNOWN_RESEND_FAILURES
-            or not event.recipient
+            or not _email_recipient_is_current(event, graph)
         ):
             raise _delivery_conflict()
 
@@ -259,7 +259,8 @@ def resend_coach_email_delivery(
         event.next_attempt_at = now
         event.lease_expires_at = None
         event.attempt_token = None
-        event.failure_code = None
+        # Keep evidence of a prior submission when resetting the retry counter.
+        event.failure_code = "manual_resend"
         event.provider_message_id = None
         event.updated_at = now
         session.flush()
@@ -436,7 +437,7 @@ def _coach_delivery_response(
         active
         and event.status == "failed"
         and event.failure_code in KNOWN_RESEND_FAILURES
-        and bool(event.recipient)
+        and _email_recipient_is_current(event, graph)
     )
     can_edit_contact = (
         active
@@ -644,7 +645,8 @@ def claim_due(session_factory, provider, now=None, *, channel: Literal["email", 
                     event.status = "failed"
                 else:
                     event.status = "skipped"
-                    event.failure_code = "recipient_changed" if active and event.attempt_count == 0 else "source_inactive"
+                    first_attempt = event.attempt_count == 0 and event.failure_code is None
+                    event.failure_code = "recipient_changed" if active and first_attempt else "source_inactive"
                 event.next_attempt_at = None
                 event.lease_expires_at = None
                 event.attempt_token = None

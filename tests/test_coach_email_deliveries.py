@@ -111,7 +111,7 @@ def test_every_email_state_projects_without_internal_fields(
     can_resend,
     can_edit,
 ):
-    prepare()
+    prepare(email="private@example.com")
     response = authenticated_api_client.post(
         f"/api/coach/invites/{INVITE}/notifications",
         headers={"Idempotency-Key": "all-email-states"},
@@ -255,7 +255,7 @@ def test_safe_resend_requeues_same_row_once_and_clears_attempt_state(
         assert event.next_attempt_at is not None
         assert event.lease_expires_at is None
         assert event.attempt_token is None
-        assert event.failure_code is None
+        assert event.failure_code == "manual_resend"
         assert event.provider_message_id is None
         assert session.query(NotificationEventDB).count() == 2
 

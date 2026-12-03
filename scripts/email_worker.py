@@ -87,10 +87,20 @@ def _database_url_is_valid(value: str) -> bool:
         url = make_url(value)
         if url.get_backend_name() != "postgresql" or not url.database:
             return False
+        if url.port is not None and not 1 <= url.port <= 65535:
+            return False
         dialect = url.get_dialect()
         if dialect.is_async:
             return False
         dialect.import_dbapi()
+        _, parameters = dialect().create_connect_args(url)
+        port = parameters.get("port")
+        if port is not None:
+            # Libpq allows blank entries to use the default port for individual hosts.
+            return all(
+                not entry or (entry.isascii() and entry.isdecimal() and 1 <= int(entry) <= 65535)
+                for entry in str(port).split(",")
+            )
     except (ArgumentError, ImportError, ValueError):
         return False
     return True

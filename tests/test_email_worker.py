@@ -52,11 +52,18 @@ def test_check_validates_configuration_only(monkeypatch, worker_calls, capsys):
         ("SWIM_CLIENT_INVITE_ORIGIN", "https://<client-origin>"),
         ("SWIM_CLIENT_INVITE_ORIGIN", "https://{CLIENT_ORIGIN}"),
         ("SWIM_CLIENT_INVITE_ORIGIN", "https://invalid_hostname.example.com"),
+        ("SWIM_CLIENT_INVITE_ORIGIN", "https://192.0.2.256"),
+        ("SWIM_CLIENT_INVITE_ORIGIN", "https://[v1.example.test]"),
+        ("SWIM_CLIENT_INVITE_ORIGIN", "https://[::1]example.test"),
         ("SWIM_DATABASE_URL", None),
         ("SWIM_DATABASE_URL", " "),
         ("SWIM_DATABASE_URL", "postgresql+psycopg:/dayweave"),
         ("SWIM_DATABASE_URL", "postgresql+psycopg://127.0.0.1"),
         ("SWIM_DATABASE_URL", "postgresql+psycpog://127.0.0.1/dayweave"),
+        ("SWIM_DATABASE_URL", "postgresql+psycopg://127.0.0.1:0/dayweave"),
+        ("SWIM_DATABASE_URL", "postgresql+psycopg://127.0.0.1:70000/dayweave"),
+        ("SWIM_DATABASE_URL", "postgresql+psycopg:///dayweave?host=local&port=70000"),
+        ("SWIM_DATABASE_URL", "postgresql+psycopg:///dayweave?host=main:70000&host=fallback"),
         ("SWIM_DATABASE_URL", "sqlite:///example.db"),
         ("SWIM_ENV", None),
         ("SWIM_ENV", "unsupported-environment"),
@@ -86,6 +93,17 @@ def test_check_requires_a_trusted_origin_for_deployments(monkeypatch, worker_cal
     assert email_worker.main(["--check"]) == 1
     assert "SWIM_CLIENT_INVITE_ORIGIN" in capsys.readouterr().err
     assert worker_calls.mock_calls == []
+
+
+def test_check_accepts_numeric_origins_and_postgres_socket_parameters(monkeypatch, worker_calls):
+    monkeypatch.setenv("SWIM_CLIENT_INVITE_ORIGIN", "http://[::1]:3001")
+    monkeypatch.setenv("SWIM_DATABASE_URL", "postgresql+psycopg:///dayweave?host=/tmp&port=55432")
+    assert email_worker.main(["--check"]) == 0
+    monkeypatch.setenv("SWIM_CLIENT_INVITE_ORIGIN", "https://192.0.2.1")
+    monkeypatch.setenv("SWIM_DATABASE_URL", "postgresql+psycopg:///dayweave?host=main:5432&host=fallback")
+    assert email_worker.main(["--check"]) == 0
+    assert worker_calls.mock_calls == []
+    httpx.AsyncClient.assert_not_called()
 
 
 @pytest.mark.parametrize("variable", ["SWIM_ENABLE_DEMO_AUTH", "SWIM_ENABLE_DEMO_DATA"])

@@ -1,6 +1,6 @@
 """Build client links from the deployment's public origin."""
 
-from ipaddress import IPv6Address
+from ipaddress import IPv4Address, IPv6Address
 import os
 import re
 from urllib.parse import SplitResult, urlencode, urlsplit, urlunsplit
@@ -9,6 +9,8 @@ from app.api_errors import InviteLinkUnavailable
 
 
 _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_NUMERIC_HOST_LABEL = re.compile(r"(?:[0-9]+|0x[0-9a-f]*)")
+_IPV6_AUTHORITY = re.compile(r"\[[0-9a-fA-F:.]+\](?::[0-9]+)?")
 
 
 def valid_client_hostname(value: str | None) -> bool:
@@ -21,9 +23,16 @@ def valid_client_hostname(value: str | None) -> bool:
             return False
         return True
     try:
-        host = value.removesuffix(".").encode("idna").decode("ascii").lower()
+        host = value.encode("idna").decode("ascii").lower().removesuffix(".")
     except UnicodeError:
         return False
+    # Browsers treat these hostnames as IP addresses and reject invalid octets.
+    if _NUMERIC_HOST_LABEL.fullmatch(host.rsplit(".", 1)[-1]):
+        try:
+            IPv4Address(host)
+        except ValueError:
+            return False
+        return True
     return len(host) <= 253 and all(_DNS_LABEL.fullmatch(label) for label in host.split("."))
 
 
@@ -34,7 +43,13 @@ def email_link_parts(value: object) -> SplitResult | None:
         return None
     try:
         parts = urlsplit(value)
-        if not valid_client_hostname(parts.hostname) or parts.username is not None or "%" in parts.netloc or parts.port == 0:
+        if (
+            not valid_client_hostname(parts.hostname)
+            or parts.username is not None
+            or "%" in parts.netloc
+            or parts.port == 0
+            or (parts.netloc.startswith("[") and not _IPV6_AUTHORITY.fullmatch(parts.netloc))
+        ):
             return None
     except ValueError:
         return None
@@ -64,28 +79,14 @@ def client_invite_origin() -> str:
     allow_loopback = environment not in {"staging", "production"}
     if not origin and allow_loopback:
         origin = "http://127.0.0.1:3001"
-    if any(char.isspace() or not char.isprintable() or char in '\\?#<>"' for char in origin):
-        raise InviteLinkUnavailable()
-    try:
-        parsed = urlsplit(origin)
-        port = parsed.port
-        safe_scheme = parsed.scheme == "https" or (
+    parsed = email_link_parts(origin)
+    if parsed is not None and "?" not in origin and "#" not in origin and parsed.path in {"", "/"}:
+        if parsed.scheme == "https" or (
             allow_loopback
             and parsed.scheme == "http"
             and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
-        )
-        if (
-            safe_scheme
-            and valid_client_hostname(parsed.hostname)
-            and "%" not in parsed.netloc
-            and parsed.username is None
-            and parsed.password is None
-            and parsed.path in {"", "/"}
-            and port != 0
         ):
             return urlunsplit((parsed.scheme, parsed.netloc, "", "", ""))
-    except ValueError:
-        pass
     raise InviteLinkUnavailable()
 
 

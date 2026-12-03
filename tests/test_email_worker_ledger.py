@@ -222,19 +222,53 @@ def test_ended_confirmation_cannot_be_requeued(authenticated_api_client, monkeyp
         assert row.recipient != "current-client@example.com"
 
 
-def test_legacy_invite_with_an_invalid_saved_link_cannot_be_requeued(authenticated_api_client):
+@pytest.mark.parametrize("hostname", ["<client-origin>", "192.0.2.256", "[v1.example.test]"])
+def test_legacy_invite_with_an_invalid_saved_link_cannot_be_sent_or_requeued(authenticated_api_client, hostname):
     instructor = prepare()
     n.enqueue_invite(instructor, INVITE, "old-invite")
     with db.SessionLocal.begin() as session:
         row = session.query(NotificationEventDB).filter_by(channel="email").one()
         email_id = row.id
-        row.template_context = {**row.template_context, "invite_url": "https://<client-origin>/?invite_token=legacy"}
+        row.template_context = {**row.template_context, "invite_url": f"https://{hostname}/?invite_token=legacy"}
+    provider = Provider()
+    assert not n.process_one(provider, channel="email")
+    assert not provider.calls
+    with db.SessionLocal.begin() as session:
+        row = session.get(NotificationEventDB, email_id)
+        assert (row.status, row.failure_code, row.attempt_count) == ("skipped", "source_inactive", 0)
         row.status = "failed"
         row.failure_code = "provider_permanent"
     client = authenticated_api_client
     delivery, = client.get("/api/coach/email-deliveries").json()
     assert (delivery["source_state"], delivery["can_resend"]) == ("invite_inactive", False)
     assert client.post(f"/api/coach/email-deliveries/{email_id}/resend").status_code == 409
+
+
+@pytest.mark.parametrize("contact_changed_after_requeue", [False, True])
+def test_contact_changes_cannot_recycle_a_submitted_email_key(authenticated_api_client, contact_changed_after_requeue):
+    client = authenticated_api_client
+    instructor = prepare(email="original-client@example.com")
+    queued = n.enqueue_invite_for_coach(instructor, INVITE, "stable-provider-key").email_delivery
+    path = f"/api/coach/email-deliveries/{queued.id}"
+    provider = Provider("permanent_failure")
+    assert n.process_one(provider, channel="email")
+    if contact_changed_after_requeue:
+        assert client.post(f"{path}/resend").status_code == 200
+
+    prepare(email="changed-client@example.com")
+    [delivery] = client.get("/api/coach/email-deliveries").json()
+    assert delivery["can_resend"] is False
+    if contact_changed_after_requeue:
+        assert not n.process_one(provider, channel="email")
+    else:
+        assert client.post(f"{path}/resend").status_code == 409
+    [delivery] = client.get("/api/coach/email-deliveries").json()
+    assert delivery["can_edit_contact"] is False
+    assert client.put(f"{path}/contact", json={"email": "changed-client@example.com"}).status_code == 409
+    assert not n.process_one(provider, channel="email")
+    assert [(message.recipient, key) for message, key in provider.calls] == [
+        ("original-client@example.com", queued.id),
+    ]
 
 
 def test_changed_confirmation_contact_can_be_corrected_before_the_first_attempt(authenticated_api_client):
