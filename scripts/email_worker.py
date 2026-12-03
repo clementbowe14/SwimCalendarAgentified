@@ -6,7 +6,8 @@ import sys
 from time import sleep
 from typing import TYPE_CHECKING
 
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError, SQLAlchemyError
 
 from app.api_errors import InviteLinkUnavailable
 from app.client_invite_links import client_invite_origin
@@ -40,8 +41,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    if not os.getenv("SWIM_DATABASE_URL", "").strip():
-        print("Set SWIM_DATABASE_URL to the database used by the API.", file=sys.stderr)
+    if not _database_url_is_valid(os.getenv("SWIM_DATABASE_URL", "")):
+        print("Set SWIM_DATABASE_URL to the PostgreSQL database used by the API.", file=sys.stderr)
+        return 1
+
+    environment = os.getenv("SWIM_ENV", "").strip().lower()
+    if environment not in SUPPORTED_ENVIRONMENTS:
+        supported = ", ".join(sorted(SUPPORTED_ENVIRONMENTS))
+        print(f"Set SWIM_ENV to one of {supported}.", file=sys.stderr)
         return 1
 
     if args.check:
@@ -73,12 +80,17 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
 
-def _validate_send_environment() -> None:
-    environment = os.getenv("SWIM_ENV", "").strip().lower()
-    if environment not in SUPPORTED_ENVIRONMENTS:
-        supported = ", ".join(sorted(SUPPORTED_ENVIRONMENTS))
-        raise RuntimeError(f"Set SWIM_ENV to one of {supported}.")
+def _database_url_is_valid(value: str) -> bool:
+    if not value or value != value.strip():
+        return False
+    try:
+        url = make_url(value)
+    except (ArgumentError, ValueError):
+        return False
+    return url.get_backend_name() == "postgresql" and bool(url.database)
 
+
+def _validate_send_environment() -> None:
     demo_auth = _strict_bool_env("SWIM_ENABLE_DEMO_AUTH", False)
     demo_data = _strict_bool_env("SWIM_ENABLE_DEMO_DATA", False)
     if demo_auth or demo_data:

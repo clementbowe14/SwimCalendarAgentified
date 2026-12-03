@@ -1,9 +1,30 @@
 """Build client links from the deployment's public origin."""
 
+from ipaddress import IPv6Address
 import os
+import re
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from app.api_errors import InviteLinkUnavailable
+
+
+_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+
+def valid_client_hostname(value: str | None) -> bool:
+    if not value:
+        return False
+    if ":" in value:
+        try:
+            IPv6Address(value)
+        except ValueError:
+            return False
+        return True
+    try:
+        host = value.removesuffix(".").encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return False
+    return len(host) <= 253 and all(_DNS_LABEL.fullmatch(label) for label in host.split("."))
 
 
 def client_invite_origin() -> str:
@@ -12,7 +33,7 @@ def client_invite_origin() -> str:
     allow_loopback = environment not in {"staging", "production"}
     if not origin and allow_loopback:
         origin = "http://127.0.0.1:3001"
-    if any(char.isspace() or ord(char) < 32 or char in "\\?#" for char in origin):
+    if any(char.isspace() or not char.isprintable() or char in '\\?#<>"' for char in origin):
         raise InviteLinkUnavailable()
     try:
         parsed = urlsplit(origin)
@@ -24,7 +45,7 @@ def client_invite_origin() -> str:
         )
         if (
             safe_scheme
-            and parsed.hostname
+            and valid_client_hostname(parsed.hostname)
             and "%" not in parsed.netloc
             and parsed.username is None
             and parsed.password is None

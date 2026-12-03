@@ -5,6 +5,7 @@ from datetime import datetime, timezone, tzinfo
 from urllib.parse import SplitResult, parse_qs, urlsplit
 
 from app import timezones
+from app.client_invite_links import valid_client_hostname
 from app.notifications import NotificationMessage, parse_occurrences
 
 
@@ -29,7 +30,7 @@ def _link_parts(value: object) -> SplitResult | None:
         return None
     try:
         parts = urlsplit(value)
-        if not parts.hostname or parts.username is not None or "%" in parts.netloc or parts.port == 0:
+        if not valid_client_hostname(parts.hostname) or parts.username is not None or "%" in parts.netloc or parts.port == 0:
             return None
     except ValueError:
         return None
@@ -99,8 +100,9 @@ def render_email(message: NotificationMessage) -> EmailContent:
     if message.kind == "invite":
         paragraphs = ["You're invited to schedule an appointment.", *details]
         invite = _client_link(context.get("invite_url"), token_field="invite_token")
-        if invite:
-            paragraphs.append(f"Open your invitation\n{invite}")
+        if invite is None:
+            raise ValueError("An invitation email requires a valid booking link.")
+        paragraphs.append(f"Open your invitation\n{invite}")
         subject = f"Appointment invitation from {provider}" if provider else "Appointment invitation"
         return EmailContent(subject[:200].rstrip(), "\n\n".join(paragraphs))
 

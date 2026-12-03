@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import datetime, time, timedelta
 from threading import Event
 from urllib.parse import parse_qs, urlsplit
 
@@ -50,11 +50,19 @@ def test_legacy_emails_use_neutral_copy_and_keep_client_links():
     "http://schedule.example.test/?invite_token=a",
     "https://schedule.example.test/redirect?invite_token=a",
     "https://schedule.example.test/?invite_token=a&redirect=elsewhere",
+    "https://{CLIENT_ORIGIN}/?invite_token=a",
+    "https://invalid_hostname.example.com/?invite_token=a",
 ])
-def test_invite_renderer_normalizes_subject_and_omits_unsafe_link(url):
+def test_invite_renderer_requires_a_safe_link(url):
+    with pytest.raises(ValueError, match="valid booking link"):
+        _render("invite", provider_name="Studio North", invite_url=url)
+
+
+def test_invite_renderer_normalizes_untrusted_subject_text():
+    url = client_invite_share_url(ORIGIN, "opaque")
     content = _render("invite", provider_name="Studio\r\n North\0", invite_url=url)
     assert content.subject == "Appointment invitation from Studio North"
-    assert "Open your invitation" not in content.text
+    assert url in content.text
 
 
 def test_confirmation_renderer_rejects_unsafe_links_and_malformed_occurrences():
@@ -153,6 +161,59 @@ def test_inactive_invite_is_skipped_without_consuming_an_attempt(migrated_postgr
     assert provider.calls[0][0].channel == "sms"
 
 
+def _confirm_future_appointment(client):
+    today = timezones.requested_local_date(n.utcnow(), "America/Chicago")
+    day = today + timedelta(days=(3 - today.weekday()) % 7 or 7)
+    start = timezones.validate_local_datetime(datetime.combine(day, time(16, 15)), "America/Chicago")
+    with db.SessionLocal.begin() as session:
+        request = session.get(LessonRequestDB, REQUEST)
+        request.requested_date = day
+        request.slot_start = timezones.to_utc_storage(start)
+        request.slot_end = request.slot_start + timedelta(minutes=45)
+    response = client.post(f"/api/coach/lesson-requests/{REQUEST}/confirm", json={})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_worker_skips_a_confirmation_after_the_appointment_ends(authenticated_api_client):
+    prepare()
+    booked = _confirm_future_appointment(authenticated_api_client)
+    with db.SessionLocal() as session:
+        appointment = session.get(AppointmentDB, booked["appointment_id"])
+        end = timezones.storage_to_aware_utc(appointment.end_time)
+    provider = Provider()
+    assert not n.process_one(provider, channel="email", now=end)
+    assert not provider.calls
+    with db.SessionLocal() as session:
+        row = session.get(NotificationEventDB, booked["email_delivery"]["id"])
+        assert (row.status, row.failure_code, row.attempt_count) == ("skipped", "source_inactive", 0)
+
+
+def test_changed_confirmation_contact_can_be_corrected_before_the_first_attempt(authenticated_api_client):
+    client = authenticated_api_client
+    prepare(email="old-client@example.com")
+    booked = _confirm_future_appointment(client)
+    email_id = booked["email_delivery"]["id"]
+    changed = client.post(f"/api/public/client-invites/{INVITE}/intake", json={
+        "client_name": "Synthetic client",
+        "email": "current-client@example.com",
+        "location": {"address": "820 Lakeview Dr, Austin, TX"},
+    })
+    assert changed.status_code == 200, changed.text
+    provider = Provider()
+    assert not n.process_one(provider, channel="email")
+    assert not provider.calls
+    delivery, = client.get("/api/coach/email-deliveries").json()
+    assert delivery["issue"] == "address_changed"
+    assert delivery["can_edit_contact"] is True
+    corrected = client.put(f"/api/coach/email-deliveries/{email_id}/contact", json={"email": "current-client@example.com"})
+    assert corrected.status_code == 200, corrected.text
+    assert corrected.json()["id"] == email_id
+    assert n.process_one(provider, channel="email")
+    (message, send_key), = provider.calls
+    assert (message.recipient, send_key) == ("current-client@example.com", email_id)
+
+
 def test_confirmation_snapshots_names_instant_location_and_calendar(authenticated_api_client, monkeypatch):
     monkeypatch.setenv("SWIM_CLIENT_INVITE_ORIGIN", ORIGIN)
     instructor = prepare()
@@ -161,8 +222,7 @@ def test_confirmation_snapshots_names_instant_location_and_calendar(authenticate
         profile.business_name = "Studio North"
         profile.service_name = "Movement consultation"
 
-    response = authenticated_api_client.post(f"/api/coach/lesson-requests/{REQUEST}/confirm", json={})
-    assert response.status_code == 200, response.text
+    _confirm_future_appointment(authenticated_api_client)
 
     with db.SessionLocal.begin() as session:
         profile = session.get(InstructorDB, instructor)
@@ -183,7 +243,8 @@ def test_confirmation_snapshots_names_instant_location_and_calendar(authenticate
     content = render_email(message)
     assert content.subject == "Movement consultation confirmed"
     assert "Studio North" in content.text
-    assert "04:15 PM CDT to 05:00 PM CDT" in content.text
+    zone = timezones.get_zone("America/Chicago")
+    assert f"{start.astimezone(zone):%I:%M %p %Z} to {end.astimezone(zone):%I:%M %p %Z}" in content.text
     assert address in content.text
     assert client_request_status_url(ORIGIN, REQUEST) in content.text
     assert message.context["google_calendar_url"] in content.text
@@ -202,9 +263,7 @@ def test_claim_waits_for_request_before_locking_invite_and_rechecks_source(
     authenticated_api_client, source_change,
 ):
     prepare()
-    response = authenticated_api_client.post(f"/api/coach/lesson-requests/{REQUEST}/confirm", json={})
-    assert response.status_code == 200, response.text
-    email_id = response.json()["email_delivery"]["id"]
+    email_id = _confirm_future_appointment(authenticated_api_client)["email_delivery"]["id"]
     provider = Provider()
     requesting_lock = Event()
 

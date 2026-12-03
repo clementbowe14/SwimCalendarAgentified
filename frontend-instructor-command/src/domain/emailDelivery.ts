@@ -118,6 +118,11 @@ function failedDeliveryDetail(delivery: CoachEmailDelivery): string {
 }
 
 function skippedDeliveryDetail(delivery: CoachEmailDelivery): string {
+  if (delivery.issue === "address_changed") {
+    return delivery.can_edit_contact
+      ? "The client’s email address changed. Enter the current address to queue this email."
+      : "The client’s email address changed. Contact editing is unavailable for this delivery.";
+  }
   if (delivery.issue === "invalid_address") {
     return delivery.can_edit_contact
       ? "The saved email address was invalid. Enter a corrected address to queue this email."

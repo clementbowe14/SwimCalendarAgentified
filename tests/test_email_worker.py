@@ -49,8 +49,16 @@ def test_check_validates_configuration_only(monkeypatch, worker_calls, capsys):
         ("SWIM_EMAIL_FROM", "Synthetic\r\n <swim@example.com>"),
         ("SWIM_CLIENT_INVITE_ORIGIN", "https://synthetic:secret@schedule.example.com"),
         ("SWIM_CLIENT_INVITE_ORIGIN", "http://schedule.example.com"),
+        ("SWIM_CLIENT_INVITE_ORIGIN", "https://<client-origin>"),
+        ("SWIM_CLIENT_INVITE_ORIGIN", "https://{CLIENT_ORIGIN}"),
+        ("SWIM_CLIENT_INVITE_ORIGIN", "https://invalid_hostname.example.com"),
         ("SWIM_DATABASE_URL", None),
         ("SWIM_DATABASE_URL", " "),
+        ("SWIM_DATABASE_URL", "postgresql+psycopg:/dayweave"),
+        ("SWIM_DATABASE_URL", "postgresql+psycopg://127.0.0.1"),
+        ("SWIM_DATABASE_URL", "sqlite:///example.db"),
+        ("SWIM_ENV", None),
+        ("SWIM_ENV", "unsupported-environment"),
     ],
 )
 def test_configuration_errors_are_redacted(monkeypatch, worker_calls, capsys, variable, value):

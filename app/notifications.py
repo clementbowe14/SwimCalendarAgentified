@@ -43,10 +43,11 @@ def utcnow():
 
 
 KNOWN_RESEND_FAILURES = {"provider_retryable", "provider_permanent", "attempts_exhausted"}
-EDITABLE_RECIPIENT_FAILURES = {"invalid_recipient", "missing_recipient"}
+EDITABLE_RECIPIENT_FAILURES = {"invalid_recipient", "missing_recipient", "recipient_changed"}
 FAILURE_ISSUES = {
     "invalid_recipient": "invalid_address",
     "missing_recipient": "missing_address",
+    "recipient_changed": "address_changed",
     "provider_retryable": "temporary_failure",
     "provider_permanent": "permanent_failure",
     "outcome_unknown": "delivery_uncertain",
@@ -488,6 +489,10 @@ def _source_state(
         ):
             return "invite_inactive"
         return "active"
+    if now is not None and any(
+        timezones.storage_to_aware_utc(appointment.end_time) <= now for appointment in graph.appointments
+    ):
+        return "appointment_inactive"
     return "active" if _confirmation_source_is_active(event, graph) else "appointment_inactive"
 
 
@@ -629,16 +634,14 @@ def claim_due(session_factory, provider, now=None, *, channel: Literal["email", 
         if channel == "email":
             graph = _load_source_graph(session, event, for_update=True)
             claimed_at = now or utcnow()
-            if (
-                _source_state(event, graph, now=claimed_at) != "active" or not graph.client_link_valid
-                or not _email_recipient_is_current(event, graph)
-            ):
+            active = _source_state(event, graph, now=claimed_at) == "active" and graph.client_link_valid
+            if not active or not _email_recipient_is_current(event, graph):
                 # Retain uncertainty about any earlier provider call.
                 if event.failure_code == "outcome_unknown":
                     event.status = "failed"
                 else:
                     event.status = "skipped"
-                    event.failure_code = "source_inactive"
+                    event.failure_code = "recipient_changed" if active and event.attempt_count == 0 else "source_inactive"
                 event.next_attempt_at = None
                 event.lease_expires_at = None
                 event.attempt_token = None
