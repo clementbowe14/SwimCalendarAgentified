@@ -477,9 +477,10 @@ class AppointmentDB(Base):
             name="ck_appointments_event_type",
         ),
         CheckConstraint(
-            "status in ('scheduled', 'hold', 'cancelled', 'completed')",
+            "status in ('scheduled', 'hold', 'cancelled', 'completed', 'rescheduled')",
             name="ck_appointments_status",
         ),
+        UniqueConstraint("replaces_appointment_id", name="uq_appointments_replaces"),
         CheckConstraint(
             "blocker_kind IS NULL OR blocker_kind IN ('break', 'personal', 'unavailable')",
             name="ck_appointments_blocker_kind",
@@ -531,6 +532,7 @@ class AppointmentDB(Base):
     instructor_id = Column(String, ForeignKey('instructors.id'), nullable=False)
     client_id = Column(String, nullable=True)
     request_id = Column(String, ForeignKey("lesson_requests.id"), nullable=True)
+    replaces_appointment_id = Column(String, ForeignKey("appointments.id", name="fk_appointments_replaces"))
     title = Column(String, nullable=False)
     start_time = Column(DateTime, nullable=False)
     end_time = Column(DateTime, nullable=False)
@@ -550,6 +552,22 @@ class AppointmentDB(Base):
 
     instructor = relationship("InstructorDB", back_populates="appointments")
     lesson_request = relationship("LessonRequestDB", back_populates="appointments")
+
+
+class AppointmentRescheduleOptionDB(Base):
+    __tablename__ = "appointment_reschedule_options"
+    __table_args__ = (
+        Index("ix_appointment_reschedule_options_appointment", "appointment_id"),
+    )
+
+    id = Column(String(80), primary_key=True)
+    appointment_id = Column(
+        String, ForeignKey("appointments.id", ondelete="CASCADE"), nullable=False,
+    )
+    appointment_revision = Column(BigInteger, nullable=False)
+    start_time = Column(DateTime, nullable=False)
+    end_time = Column(DateTime, nullable=False)
+    expires_at = Column(DateTime, nullable=False)
 
 
 @event.listens_for(AppointmentDB, "before_insert")

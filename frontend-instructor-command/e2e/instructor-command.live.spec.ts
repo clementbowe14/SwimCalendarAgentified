@@ -7,6 +7,8 @@ import {
   type Page,
 } from "@playwright/test";
 import type {
+  AppointmentRescheduleOptions,
+  AppointmentRescheduleResult,
   CalendarLinks,
   ClientInvite,
   CoachAgenda,
@@ -16,7 +18,7 @@ import type {
   ProviderConfiguration,
   SchedulingPolicy,
 } from "../src/api/types";
-import { formatTime } from "../src/lib/format";
+import { dateKeyInTimeZone, formatTime } from "../src/lib/format";
 
 const liveApiBase = readLiveApiBase();
 const publicApiBase = `${liveApiBase}/public`;
@@ -607,6 +609,115 @@ test.describe("instructor command real-backend integration", () => {
       await expect(clientStatus.getByRole("link", { name: /Google Calendar|Apple Calendar|Outlook Calendar/i })).toHaveCount(0);
     } finally {
       await clientStatus.close();
+    }
+  });
+
+  test("reschedules a confirmed appointment, replays the move, and updates the same client status link", async ({
+    browser, page, request,
+  }) => {
+    await page.setViewportSize({ width: 393, height: 851 });
+    await signIn(page);
+    const coach = page.context().request;
+    const provider = await getJson<ProviderConfiguration>(coach, `${liveApiBase}/coach/provider`, "rescheduling provider");
+    const clientName = `Live reschedule ${Date.now().toString(36)}`;
+    const clientPage = await browser.newPage({ viewport: { width: 393, height: 851 } });
+    let activeAppointment: { id: string; date: string } | undefined;
+    try {
+      const token = await requestAppointmentFromInvite(clientPage, coach, clientName);
+      const original = (await getPublicLessonRequest(request, token)).slot;
+      const booking = await postCoachJson<CoachLessonRequestConfirmResponse>(
+        coach,
+        `${liveApiBase}/coach/lesson-requests/${encodeURIComponent(token)}/confirm`,
+        { expected_requested_slot_id: original.id },
+        "confirm the appointment before rescheduling",
+      );
+      expect(booking.appointment_ids).toEqual([booking.appointment_id]);
+      const appointmentId = booking.appointment_id!;
+      const originalDate = dateKeyInTimeZone(new Date(original.start_iso), provider.timezone);
+      activeAppointment = { id: appointmentId, date: originalDate };
+      const statusUrl = `http://127.0.0.1:3001/#request_token=${encodeURIComponent(token)}`;
+      const statusTimes = clientPage.getByRole("status").locator(".confirmed-occurrences time");
+      await expect(clientPage).toHaveURL(statusUrl);
+      await clientPage.reload();
+      await expect(clientPage.getByRole("heading", { level: 1, name: "Appointment confirmed", exact: true })).toBeVisible();
+      await expect(statusTimes.first()).toHaveAttribute("datetime", /.+/);
+      expect(canonicalInstant((await statusTimes.first().getAttribute("datetime"))!)).toBe(canonicalInstant(original.start_iso));
+
+      const moveUrl = `${liveApiBase}/coach/appointments/${encodeURIComponent(appointmentId)}/reschedule`;
+      const oldRow = page.locator(`[data-agenda-row="${appointmentId}"]`);
+      await page.goto(`/?date=${originalDate}`);
+      await oldRow.getByRole("button", { name: `Edit ${clientName}` }).click();
+      const search = page.waitForResponse((response) => response.url() === `${moveUrl}/search` && response.request().method() === "POST");
+      await page.getByRole("dialog", { name: "Edit appointment" }).getByRole("button", { name: "Reschedule", exact: true }).click();
+      const searchResponse = await search;
+      const options = await jsonResponse<AppointmentRescheduleOptions>(searchResponse, "search for recommended times");
+      expect(options.client_name).toBe(clientName);
+      expect(await searchResponse.request().headerValue("x-expected-instructor-id")).toBe(provider.id);
+      expect(await searchResponse.request().headerValue("x-csrf-protection")).toBe("1");
+      const revision = searchResponse.request().postDataJSON().expected_revision;
+      const slot = options.slots[0];
+      expect(slot, "the confirmed client should have a replacement time in the search window").toBeTruthy();
+      expect(canonicalInstant(slot.start_iso)).not.toBe(canonicalInstant(original.start_iso));
+      const dialog = page.getByRole("dialog", { name: "Reschedule appointment" });
+      await expect(dialog).toContainText(options.location_address);
+      await expect(dialog).toContainText(`${options.duration_mins} min`);
+      await dialog.getByRole("group", { name: "Recommended times" }).getByRole("button").first().click();
+      const confirm = page.getByRole("dialog", { name: "Confirm new time" });
+      await expect(confirm).toContainText(formatTime(slot.start_iso, options.timezone, true));
+      await expect(confirm).toContainText(formatTime(slot.end_iso, options.timezone, true));
+
+      let persisted: AppointmentRescheduleResult | undefined;
+      await page.route(moveUrl, async (route) => {
+        if (persisted || route.request().method() !== "POST") return route.continue();
+        persisted = await jsonResponse<AppointmentRescheduleResult>(await route.fetch(), "commit the move before losing the response");
+        activeAppointment = { id: persisted.appointment_id, date: dateKeyInTimeZone(new Date(persisted.start_iso), options.timezone) };
+        await route.abort("failed");
+      });
+      await confirm.getByRole("button", { name: "Confirm reschedule" }).click();
+      await expect(confirm.getByRole("alert")).toContainText("Retry this exact time");
+      const replay = page.waitForResponse((response) => response.url() === moveUrl && response.request().method() === "POST");
+      await confirm.getByRole("button", { name: "Retry reschedule" }).click();
+      const replayResponse = await replay;
+      const moved = await jsonResponse<AppointmentRescheduleResult>(replayResponse, "replay the committed move");
+      expect(moved).toEqual(persisted);
+      expect(replayResponse.request().postDataJSON()).toEqual({ expected_revision: revision, slot_id: slot.id });
+      expect(moved.appointment_id).not.toBe(appointmentId);
+      expect(eventInstants(moved)).toEqual(eventInstants(slot));
+      await expect(page.getByText("Appointment rescheduled.", { exact: true })).toBeVisible();
+      await expect(page.locator(`[data-agenda-row="${moved.appointment_id}"]`)).toBeVisible();
+      await expect(oldRow).toHaveCount(0);
+      const oldCalendar = await coach.get(googleCalendarGuardUrl(appointmentId, original.start_iso, original.end_iso), { maxRedirects: 0 });
+      expect(oldCalendar.status()).toBe(409);
+
+      await clientPage.getByRole("button", { name: "Refresh status" }).click();
+      await expect(clientPage).toHaveURL(statusUrl);
+      await expect(clientPage.getByRole("heading", { level: 1, name: "Appointment confirmed", exact: true })).toBeVisible();
+      await expect.poll(async () => (
+        (await statusTimes.evaluateAll((times) => times.map((time) => time.getAttribute("datetime")!))).map(canonicalInstant)
+      )).toEqual([canonicalInstant(moved.start_iso), canonicalInstant(moved.end_iso)]);
+      await clientPage.getByRole("button", { name: "Add to calendar" }).click();
+      const google = clientPage.getByRole("link", { name: "Google Calendar", exact: true });
+      const clientGuard = new URL(`${publicApiBase}/lesson-requests/${encodeURIComponent(token)}/calendar/google`);
+      clientGuard.search = new URL(googleCalendarGuardUrl(moved.appointment_id, moved.start_iso, moved.end_iso)).search;
+      await expect(google).toHaveAttribute("href", clientGuard.href);
+      expect((await request.get(clientGuard.href, { maxRedirects: 0 })).status()).toBe(303);
+    } finally {
+      await clientPage.close();
+      if (activeAppointment) {
+        const { id, date } = activeAppointment;
+        const expectedProvider = { "X-Expected-Instructor-Id": encodeURIComponent(provider.id) };
+        const agenda = await jsonResponse<CoachAgenda>(await coach.get(
+          `${liveApiBase}/coach/agenda?date=${encodeURIComponent(date)}`, { headers: expectedProvider },
+        ), "read the live test appointment for cleanup");
+        const appointment = agenda.items.find((item) => item.id === id);
+        if (appointment?.revision) {
+          const cleanup = await coach.post(`${liveApiBase}/coach/appointments/${encodeURIComponent(appointment.id)}/cancel`, {
+            data: { expected_revision: appointment.revision },
+            headers: { "X-CSRF-Protection": "1", ...expectedProvider },
+          });
+          expect(cleanup.status()).toBe(204);
+        }
+      }
     }
   });
 

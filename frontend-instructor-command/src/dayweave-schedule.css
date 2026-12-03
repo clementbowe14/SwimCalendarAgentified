@@ -388,6 +388,98 @@
   opacity: 0.65;
 }
 
+.appointment-reschedule-sheet {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  gap: 10px;
+  width: min(100%, 540px);
+  overflow: hidden;
+}
+
+.appointment-reschedule-content {
+  display: grid;
+  align-content: start;
+  gap: 12px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 4px;
+}
+
+.appointment-reschedule-content .blocker-editor-heading {
+  margin: 0;
+}
+
+.appointment-reschedule-filter {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 8px;
+}
+
+.appointment-reschedule-filter label,
+.appointment-reschedule-slots {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.appointment-reschedule-filter input,
+.appointment-reschedule-filter button {
+  min-width: 0;
+  min-height: 48px;
+}
+
+.appointment-reschedule-filter input {
+  width: 100%;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--ink);
+  background: var(--surface);
+  font: inherit;
+}
+
+.appointment-reschedule-slot,
+.appointment-reschedule-new-time {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--ink);
+  background: var(--bone);
+  overflow-wrap: anywhere;
+}
+
+.appointment-reschedule-slot {
+  min-height: 52px;
+  text-align: start;
+}
+
+.appointment-reschedule-slot:hover,
+.appointment-reschedule-new-time {
+  border-color: var(--forest);
+  background: var(--sage);
+}
+
+.appointment-reschedule-slot span,
+.appointment-reschedule-new-time span {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.appointment-reschedule-actions {
+  border-top: 1px solid var(--line);
+}
+
+@media (max-width: 560px) {
+  .appointment-options-actions,
+  .appointment-reschedule-actions {
+    flex-direction: column;
+  }
+}
+
 .route-label {
   display: block;
   margin-bottom: 2px;

@@ -355,13 +355,14 @@ def routing_events_for_date(
     timezone_name: str,
     *,
     include_adjacent_days: bool = True,
+    excluded_appointment_id: str | None = None,
     session: Session | None = None,
     limit: int | None = None,
 ) -> list[dict]:
     return db.get_utc_appointment_events_for_date(
         instructor_id, target_date.isoformat(), timezone_name=timezone_name,
         include_day_edges=True, include_adjacent_routing_anchors=include_adjacent_days,
-        session=session, limit=limit,
+        excluded_appointment_id=excluded_appointment_id, session=session, limit=limit,
     )
 
 def next_day_shift_start(provider: ProviderConfiguration, day: datetime.date) -> datetime.datetime | None:

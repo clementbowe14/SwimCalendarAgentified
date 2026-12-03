@@ -1248,8 +1248,9 @@ def _lesson_request_response(
     timezone_name, uses_authoritative_timezone = _instructor_response_timezone(
         request.instructor_id
     )
-    local_start = timezones.storage_to_local(request.slot_start, timezone_name)
-    local_end = timezones.storage_to_local(request.slot_end, timezone_name)
+    replacement = next((appointment for appointment in appointments if appointment.replaces_appointment_id is not None), None)
+    local_start = timezones.storage_to_local(replacement.start_time if replacement else request.slot_start, timezone_name)
+    local_end = timezones.storage_to_local(replacement.end_time if replacement else request.slot_end, timezone_name)
     slot = ClientInviteSlot(
         id=request.original_slot_offer_id or _slot_id_from_request(request),
         start_iso=local_start,
@@ -1293,6 +1294,7 @@ def _request_occurrences(session: Session, request: LessonRequestDB) -> list[App
         session.query(AppointmentDB)
         .filter_by(request_id=request.id, instructor_id=request.instructor_id,
                    event_type="lesson", is_break=False)
+        .filter(AppointmentDB.status != "rescheduled")
         .order_by(AppointmentDB.start_time.asc(), AppointmentDB.calendar_uid.asc())
         .all()
     )

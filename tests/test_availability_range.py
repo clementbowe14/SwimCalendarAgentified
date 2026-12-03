@@ -11,14 +11,15 @@ from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 
 from app import api_services, availability_search, db, routing_cache, timezones, tools
+from app.api_schemas import OneTimeAvailabilityCriteria
 from app.calendar_connections import disconnect_google_calendar, replace_google_calendar_connection
 from app.calendar_credentials import CalendarCredentialCipher
 from app.external_calendar import MAX_BUSY_QUERY_WINDOW, CalendarBusyInterval, CalendarBusySnapshot, ExternalCalendarTimeout
 from app.google_calendar_busy_source_factory import GoogleCalendarBusySourceFactory
-from app.models import AppointmentDB, InstructorDB, ProviderAccountDB, ProviderWorkingHoursDB
+from app.models import AppointmentDB, InstructorDB, LocationInfo, ProviderAccountDB, ProviderWorkingHoursDB
 from app.routing_providers import MapboxRoutingProvider
 from app.routing import RouteEstimate, RoutingTimeout
-from app.scheduler_settings import InvalidSchedulerPolicy
+from app.scheduler_settings import InvalidSchedulerPolicy, default_scheduling_policy, save_scheduling_policy
 
 
 PATH = "/api/coach/availability/search"
@@ -81,6 +82,116 @@ def _connect_calendar(monkeypatch, query):
     monkeypatch.setattr(
         GoogleCalendarBusySourceFactory, "create_for", lambda *_: SimpleNamespace(query_busy_periods=query),
     )
+
+
+@pytest.fixture()
+def reschedule_search(provider):
+    location = LocationInfo(address="Saved lesson address", lat=30.28, lng=-97.73)
+    return partial(
+        availability_search.search_one_time_availability, INSTRUCTOR,
+        client_address=location.address, is_instructor_facility=False,
+        build_calendar_source=None, now=NOW, target_location=location,
+    )
+
+
+def test_exact_reschedule_search_uses_saved_location_and_checks_candidate_filters(reschedule_search, monkeypatch):
+    with db.SessionLocal.begin() as session:
+        original = _block("original", "2026-11-24T13:00:00-06:00", "2026-11-24T13:30:00-06:00", located=True)
+        original.event_type, original.blocker_kind, original.client_id = "lesson", None, "client_alice"
+        session.add(original)
+    geocode = Mock(side_effect=AssertionError("The saved location should not be geocoded."))
+    monkeypatch.setattr(tools.routing_provider, "geocode", geocode)
+    criteria = OneTimeAvailabilityCriteria(
+        start_date=date(2026, 11, 24), end_date=date(2026, 11, 24), duration_mins=30,
+        windows=[{"days": ["tuesday"], "start_time": "08:00", "end_time": "14:00"}],
+        limit=1,
+    )
+    requested = datetime.fromisoformat("2026-11-24T19:15:00+00:00")
+
+    assert reschedule_search(criteria, requested_start=requested).slots == []
+    search = partial(reschedule_search, criteria, excluded_appointment_id="original")
+    result = search(requested_start=requested)
+
+    [slot] = result.slots
+    assert slot.start_time.isoformat() == "2026-11-24T13:15:00-06:00"
+    assert slot.evidence is not None
+    assert result.location == reschedule_search.keywords["target_location"]
+    assert result.reschedule_inputs is not None
+    assert search().reschedule_inputs is None
+    range_criteria = criteria.model_copy(update={"end_date": date(2026, 11, 25)})
+    range_result = reschedule_search(range_criteria, requested_start=requested, excluded_appointment_id="original")
+    assert [item.start_time for item in range_result.slots] == [slot.start_time]
+    assert range_result.reschedule_inputs is None
+    for unavailable in (NOW - timedelta(minutes=15), requested + timedelta(minutes=1), requested + timedelta(minutes=30)):
+        rejected = search(requested_start=unavailable)
+        assert rejected.slots == []
+        assert rejected.reschedule_inputs is None
+
+    query = Mock(return_value=CalendarBusySnapshot(
+        "verified", (CalendarBusyInterval(requested, requested + timedelta(minutes=30)),),
+    ))
+    blocked = search(
+        requested_start=requested, build_calendar_source=lambda _: SimpleNamespace(query_busy_periods=query),
+    )
+    assert blocked.slots == []
+    query.assert_called_once()
+    geocode.assert_not_called()
+
+
+def test_routing_event_exclusion_reselects_the_adjacent_anchors(provider):
+    with db.SessionLocal.begin() as session:
+        session.add_all([
+            _block("earlier", "2026-11-23T19:00:00-06:00", "2026-11-23T19:30:00-06:00", located=True),
+            _block("previous", "2026-11-23T21:00:00-06:00", "2026-11-23T21:30:00-06:00", located=True),
+            _block("next", "2026-11-25T06:00:00-06:00", "2026-11-25T06:30:00-06:00", located=True),
+            _block("later", "2026-11-25T07:00:00-06:00", "2026-11-25T07:30:00-06:00", located=True),
+        ])
+    read = partial(tools.routing_events_for_date, INSTRUCTOR, date(2026, 11, 24), "America/Chicago")
+    assert [row["id"] for row in read()] == ["previous", "next"]
+    assert [row["id"] for row in read(excluded_appointment_id="previous")] == ["earlier", "next"]
+    assert [row["id"] for row in read(excluded_appointment_id="next")] == ["previous", "later"]
+
+
+@pytest.mark.parametrize("changed_input", ["provider", "hours", "policy", "event", "new_event"])
+def test_reschedule_rechecks_snapshot_in_the_supplied_transaction(reschedule_search, monkeypatch, changed_input):
+    with db.SessionLocal.begin() as session:
+        session.add(_block("anchor", "2026-11-25T06:00:00-06:00", "2026-11-25T06:30:00-06:00", located=True))
+    criteria = OneTimeAvailabilityCriteria(start_date=date(2026, 11, 24), end_date=date(2026, 11, 24))
+    result = reschedule_search(
+        criteria, requested_start=datetime.fromisoformat("2026-11-24T13:15:00-06:00"),
+        excluded_appointment_id="original",
+    )
+    recheck = availability_search.reschedule_inputs_are_current
+    factory = db.SessionLocal
+    with factory.begin() as session:
+        unexpected = Mock(side_effect=AssertionError("Revalidation should only read the supplied session."))
+        with monkeypatch.context() as guard:
+            guard.setattr(db, "SessionLocal", unexpected)
+            guard.setattr(tools.routing_provider, "estimate_route", unexpected)
+            assert recheck(session, result, excluded_appointment_id="original")
+            assert not recheck(session, result, excluded_appointment_id="different")
+        unexpected.assert_not_called()
+
+        cached = (
+            session.get(InstructorDB, INSTRUCTOR),
+            session.get(ProviderWorkingHoursDB, (INSTRUCTOR, 1)),
+            session.get(AppointmentDB, "anchor"),
+        )
+        assert all(row is not None for row in cached)
+        if changed_input == "policy":
+            policy = default_scheduling_policy().model_copy(update={"post_break_recovery_mins": 20})
+            assert save_scheduling_policy(INSTRUCTOR, expected_revision=0, policy=policy) is not None
+        else:
+            with factory.begin() as writer:
+                if changed_input == "provider":
+                    writer.get(InstructorDB, INSTRUCTOR).base_lat += 0.001
+                elif changed_input == "hours":
+                    writer.get(ProviderWorkingHoursDB, (INSTRUCTOR, 1)).end_time = time(16)
+                elif changed_input == "event":
+                    writer.get(AppointmentDB, "anchor").end_time += timedelta(minutes=15)
+                else:
+                    writer.add(_block("added", "2026-11-24T12:00:00-06:00", "2026-11-24T12:30:00-06:00"))
+        assert not recheck(session, result, excluded_appointment_id="original")
 
 
 def test_bounded_search_filters_whole_slots_and_applies_internal_and_google_busy_time(provider, monkeypatch):

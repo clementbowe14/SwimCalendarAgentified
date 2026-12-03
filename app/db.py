@@ -590,6 +590,7 @@ def get_utc_appointment_events_for_date(
     timezone_name: str | None = None,
     include_day_edges: bool = False,
     include_adjacent_routing_anchors: bool = False,
+    excluded_appointment_id: str | None = None,
     session: Session | None = None,
     limit: int | None = None,
 ) -> List[dict]:
@@ -604,6 +605,7 @@ def get_utc_appointment_events_for_date(
         timezone_name,
         include_day_edges=include_day_edges,
         include_adjacent_routing_anchors=include_adjacent_routing_anchors,
+        excluded_appointment_id=excluded_appointment_id,
         session=session,
         limit=limit,
     )
@@ -623,6 +625,7 @@ def _get_appointment_rows_for_local_date(
     *,
     include_day_edges: bool = False,
     include_adjacent_routing_anchors: bool = False,
+    excluded_appointment_id: str | None = None,
     session: Session | None = None,
     limit: int | None = None,
 ) -> List[AppointmentDB]:
@@ -652,6 +655,8 @@ def _get_appointment_rows_for_local_date(
             AppointmentDB.status.in_(ACTIVE_APPOINTMENT_STATUSES),
             AppointmentDB.cancelled_at.is_(None),
         )
+        if excluded_appointment_id is not None:
+            query = query.filter(AppointmentDB.id != excluded_appointment_id)
         start_condition = AppointmentDB.start_time <= end_of_day if include_day_edges else AppointmentDB.start_time < end_of_day
         end_condition = AppointmentDB.end_time >= start_of_day if include_day_edges else AppointmentDB.end_time > start_of_day
         window = and_(start_condition, end_condition)

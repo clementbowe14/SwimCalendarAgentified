@@ -980,6 +980,8 @@ def _coach_lesson_request_response(request: dict) -> CoachLessonRequestResponse:
 def _lesson_status(status: str) -> str:
     if status == "cancelled":
         return "canceled"
+    if status == "rescheduled":
+        return "rescheduled"
     return "scheduled"
 
 
@@ -1065,6 +1067,9 @@ def _search_coach_one_time_availability(
     build_calendar_source: Callable[[Callable[[], Session]], CalendarBusySource],
     excluded_start: datetime | None = None,
     deadline: float | None = None,
+    excluded_appointment_id: str | None = None,
+    target_location: LocationInfo | None = None,
+    requested_start: datetime | None = None,
 ) -> AvailabilityRange:
     try:
         return search_one_time_availability(
@@ -1074,6 +1079,9 @@ def _search_coach_one_time_availability(
             build_calendar_source=build_calendar_source,
             excluded_start=excluded_start,
             deadline=deadline,
+            excluded_appointment_id=excluded_appointment_id,
+            target_location=target_location,
+            requested_start=requested_start,
         )
     except ExternalCalendarUnavailable:
         pass
@@ -1180,6 +1188,8 @@ def _load_coach_calendar_appointments(
                 raise CalendarLinksUnavailable()
             query = query.filter(AppointmentDB.request_id == anchor.request_id)
 
+        if anchor.status == "rescheduled":
+            raise CalendarLinksUnavailable()
         appointments = query.order_by(
             AppointmentDB.start_time.asc(),
             AppointmentDB.calendar_uid.asc(),
@@ -1347,15 +1357,22 @@ def _coach_booking_replay_response(
 def _coach_booking_response(instructor_id: str, appointment_id: str, message: str) -> BookLessonResponse:
     links = _optional_coach_calendar_links(instructor_id, [appointment_id])
     with db.SessionLocal() as session:
-        cancelled = session.query(AppointmentDB.id).filter_by(
-            id=appointment_id, instructor_id=instructor_id, status="cancelled",
-        ).first() is not None
+        status = session.query(AppointmentDB.status).filter_by(
+            id=appointment_id, instructor_id=instructor_id,
+        ).scalar()
+    cancelled = status == "cancelled"
+    rescheduled = status == "rescheduled"
+    if cancelled:
+        message = "This appointment has been cancelled."
+    if rescheduled:
+        message = "This appointment was rescheduled. Check Schedule for the new time."
     return BookLessonResponse(
         success=True,
         appointment_id=appointment_id,
-        message="This appointment has been cancelled." if cancelled else message,
-        calendar_links=None if cancelled else links,
+        message=message,
+        calendar_links=None if cancelled or rescheduled else links,
         appointment_cancelled=cancelled,
+        appointment_rescheduled=rescheduled,
     )
 
 
@@ -1885,6 +1902,7 @@ def _appointments_for_request(
     return (
         session.query(AppointmentDB)
         .filter_by(instructor_id=instructor_id, request_id=request_id)
+        .filter(AppointmentDB.status != "rescheduled")
         .order_by(AppointmentDB.start_time.asc())
         .all()
     )
@@ -2002,13 +2020,15 @@ def _acquire_confirmation_locks(
     session,
     instructor_id: str,
     slot_start: datetime,
+    *other_starts: datetime,
+    timezone_name: str | None = None,
 ) -> None:
     if session.bind is None or session.bind.dialect.name != "postgresql":
         return
-    timezone_name = _instructor_timezone(instructor_id)
-    local_date = timezones.storage_to_local(slot_start, timezone_name).date()
-    for offset in (-1, 0, 1):
-        lock_date = local_date + timedelta(days=offset)
+    timezone_name = timezone_name or _instructor_timezone(instructor_id)
+    local_dates = {timezones.storage_to_local(start, timezone_name).date() for start in (slot_start, *other_starts)}
+    lock_dates = {day + timedelta(days=offset) for day in local_dates for offset in (-1, 0, 1)}
+    for lock_date in sorted(lock_dates):
         raw = f"{instructor_id}:{lock_date.isoformat()}".encode("utf-8")
         key = int.from_bytes(hashlib.sha256(raw).digest()[:8], "big", signed=True)
         session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})

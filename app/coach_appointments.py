@@ -10,17 +10,7 @@ from app.models import AppointmentDB, InviteTokenDB, LessonRequestDB
 
 def cancel_coach_appointment(instructor_id: str, appointment_id: str, expected_revision: int) -> None:
     with db.SessionLocal.begin() as session:
-        appointments = session.query(AppointmentDB).filter_by(id=appointment_id, instructor_id=instructor_id)
-        anchor = appointments.with_entities(AppointmentDB.request_id).one_or_none()
-        if anchor is None:
-            raise ResourceNotFound("The appointment could not be found.")
-
-        # Match confirmation's lock order and serialize cancellation of siblings.
-        # The request link is immutable for a persisted appointment.
-        request = _lock_linked_request(session, instructor_id, anchor.request_id)
-        appointment = appointments.filter_by(request_id=anchor.request_id).with_for_update().one_or_none()
-        if appointment is None:
-            raise ResourceNotFound("The appointment could not be found.")
+        appointment, request = load_coach_appointment(session, instructor_id, appointment_id, lock=True)
 
         if appointment.event_type != "lesson" or appointment.is_break:
             raise AppointmentNotCancellable()
@@ -51,7 +41,28 @@ def cancel_coach_appointment(instructor_id: str, appointment_id: str, expected_r
                 request.updated_at = now
 
 
-def _lock_linked_request(session: Session, instructor_id: str, request_id: str | None) -> LessonRequestDB | None:
+def load_coach_appointment(
+    session: Session, instructor_id: str, appointment_id: str, *, lock: bool = False,
+) -> tuple[AppointmentDB, LessonRequestDB | None]:
+    appointments = session.query(AppointmentDB).filter_by(id=appointment_id, instructor_id=instructor_id)
+    anchor = appointments.with_entities(AppointmentDB.request_id).one_or_none()
+    if anchor is None:
+        raise ResourceNotFound("The appointment could not be found.")
+
+    # The request link is immutable. Lock it before touching the appointment.
+    request = _load_linked_request(session, instructor_id, anchor.request_id, lock=lock)
+    appointments = appointments.filter_by(request_id=anchor.request_id)
+    if lock:
+        appointments = appointments.with_for_update()
+    appointment = appointments.one_or_none()
+    if appointment is None:
+        raise ResourceNotFound("The appointment could not be found.")
+    return appointment, request
+
+
+def _load_linked_request(
+    session: Session, instructor_id: str, request_id: str | None, *, lock: bool,
+) -> LessonRequestDB | None:
     if request_id is None:
         return None
 
@@ -65,7 +76,7 @@ def _lock_linked_request(session: Session, instructor_id: str, request_id: str |
     )
     if not demo_data_access_enabled_from_env():
         query = query.filter(InviteTokenDB.is_demo.is_(False))
-    request = query.with_for_update(of=LessonRequestDB).one_or_none()
+    request = (query.with_for_update(of=LessonRequestDB) if lock else query).one_or_none()
     if request is None:
         raise ResourceNotFound("The appointment could not be found.")
     return request

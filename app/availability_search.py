@@ -1,14 +1,14 @@
 """Bounded, provider-local search using the existing one-day scheduler."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from functools import partial
 from time import monotonic
 from typing import TypeVar
 
 from sqlalchemy import event
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app import db, timezones, tools
@@ -33,8 +33,13 @@ from app.google_calendar_availability_fence import (
     claim_google_calendar_availability_fence,
     revalidate_google_calendar_availability_fence,
 )
-from app.models import LocationInfo, TimeSlotDTO
-from app.provider_settings import ProviderConfiguration, require_provider_setup
+from app.models import AppointmentDB, InstructorDB, LocationInfo, ProviderWorkingHoursDB, TimeSlotDTO
+from app.provider_settings import (
+    ProviderConfiguration,
+    ProviderNotFound,
+    ProviderSetupIncomplete,
+    require_provider_setup,
+)
 from app.routing import BaseRoutingProvider, RouteEstimate
 from app.routing_cache import route_cache_session_factory
 from app.routing_providers import routing_request_deadline
@@ -119,6 +124,15 @@ class _BoundedRouting(BaseRoutingProvider):
 
 
 @dataclass(frozen=True)
+class _RescheduleInputs:
+    provider: ProviderConfiguration
+    policy: BufferPolicy
+    day: date
+    events: tuple[dict, ...]
+    excluded_appointment_id: str | None
+
+
+@dataclass(frozen=True)
 class AvailabilityRange:
     start_date: date
     end_date: date
@@ -128,6 +142,7 @@ class AvailabilityRange:
     empty_reason: AvailabilityEmptyReason | None
     calendar_fence: GoogleCalendarAvailabilityFence | None
     session_factory: Callable[[], Session]
+    reschedule_inputs: _RescheduleInputs | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -153,6 +168,9 @@ def search_one_time_availability(
     now: datetime | None = None,
     compatibility_day: bool = False,
     excluded_start: datetime | None = None,
+    excluded_appointment_id: str | None = None,
+    target_location: LocationInfo | None = None,
+    requested_start: datetime | None = None,
     deadline: float | None = None,
 ) -> AvailabilityRange:
     routing = _BoundedRouting(tools.routing_provider, deadline)
@@ -177,11 +195,13 @@ def search_one_time_availability(
             if working_days and build_calendar_source is not None:
                 fence = claim_google_calendar_availability_fence(sessions, instructor_id=instructor_id)
                 check_current_google_calendar_availability_fence(session, fence=fence)
-            days = _read_search_days(provider, working_days, routing, session)
+            days = _read_search_days(
+                provider, working_days, routing, session, excluded_appointment_id=excluded_appointment_id,
+            )
             routing.check_deadline()
             policy = load_buffer_policy(instructor_id, operation="availability", session=session) if days else None
 
-        location = tools.resolve_availability_location(
+        location = target_location if target_location is not None else tools.resolve_availability_location(
             provider, client_address, is_instructor_facility, routing=routing,
         )
         busy_periods: list[CalendarBusyInterval] = []
@@ -206,12 +226,23 @@ def search_one_time_availability(
 
     slots: list[TimeSlotDTO] = []
     if policy is not None:
+        earliest = None
+        limit = None
+        if not compatibility_day or requested_start is not None:
+            earliest = timezones.ensure_aware_utc(now or datetime.now(timezones.UTC))
+            limit = criteria.limit
+        if requested_start is not None:
+            requested_start = timezones.ensure_aware_utc(requested_start)
+            limit = 1
         slots = _find_range_slots(
             provider, criteria, location, days, busy_periods, routing, policy,
-            earliest=None if compatibility_day else timezones.ensure_aware_utc(now or datetime.now(timezones.UTC)),
-            limit=None if compatibility_day else criteria.limit,
-            excluded_start=excluded_start,
+            earliest=earliest, limit=limit, excluded_start=excluded_start, requested_start=requested_start,
         )
+
+    reschedule_inputs = None
+    if requested_start is not None and start_date == end_date and slots and policy is not None:
+        day = days[0]
+        reschedule_inputs = _RescheduleInputs(provider, policy, day.date, tuple(day.events), excluded_appointment_id)
 
     routing.check_deadline()
     if fence is not None:
@@ -219,8 +250,51 @@ def search_one_time_availability(
     routing.check_deadline()
     return AvailabilityRange(
         start_date, end_date, provider.timezone, location,
-        slots, None if slots else empty_reason, fence, sessions,
+        slots, None if slots else empty_reason, fence, sessions, reschedule_inputs,
     )
+
+
+def reschedule_inputs_are_current(
+    session: Session,
+    result: AvailabilityRange,
+    *,
+    excluded_appointment_id: str,
+) -> bool:
+    """Compare the exact slot's database inputs in the caller's write transaction."""
+    inputs = result.reschedule_inputs
+    if inputs is None or not excluded_appointment_id or inputs.excluded_appointment_id != excluded_appointment_id:
+        return False
+
+    instructor_id = inputs.provider.id
+    event_ids = {item["id"] for item in inputs.events}
+    # The transaction may have read these rows before it acquired its locks.
+    cached_inputs = [
+        row for (model, key, _), row in session.identity_map.items()
+        if (
+            (model in (InstructorDB, ProviderWorkingHoursDB) and key[0] == instructor_id)
+            or (model is AppointmentDB and key[0] in event_ids)
+        )
+    ]
+    pending_changes = session.dirty | session.deleted
+    if any(row in pending_changes for row in cached_inputs):
+        return False
+    try:
+        with session.no_autoflush:
+            for row in cached_inputs:
+                session.expire(row)
+            provider = require_provider_setup(instructor_id, session=session)
+            if provider != inputs.provider:
+                return False
+            policy = load_buffer_policy(instructor_id, operation="availability", session=session)
+            if policy != inputs.policy:
+                return False
+            events = tools.routing_events_for_date(
+                instructor_id, inputs.day, provider.timezone,
+                excluded_appointment_id=excluded_appointment_id, session=session, limit=len(inputs.events) + 1,
+            )
+    except (ProviderNotFound, ProviderSetupIncomplete, InvalidSchedulerPolicy, SQLAlchemyError):
+        return False
+    return tuple(events) == inputs.events
 
 
 def _find_range_slots(
@@ -235,6 +309,7 @@ def _find_range_slots(
     earliest: datetime | None,
     limit: int | None,
     excluded_start: datetime | None,
+    requested_start: datetime | None,
 ) -> list[TimeSlotDTO]:
     zone = timezones.get_zone(provider.timezone)
     slots: list[TimeSlotDTO] = []
@@ -258,7 +333,8 @@ def _find_range_slots(
             policy=policy, duration_mins=criteria.duration_mins,
             routing=routing,
             slot_filter=lambda start, end: (
-                start != excluded_start
+                (requested_start is None or start == requested_start)
+                and start != excluded_start
                 and (earliest is None or start >= earliest)
                 and _fits_client_windows(start.astimezone(zone), end, day.client_windows)
             ),
@@ -305,13 +381,16 @@ def _read_search_days(
     working_days: list[_WorkingDay],
     routing: _BoundedRouting,
     session: Session,
+    *,
+    excluded_appointment_id: str | None = None,
 ) -> list[_SearchDay]:
     days: list[_SearchDay] = []
     remaining_events = _MAX_SEARCH_EVENTS
     for day in working_days:
         routing.check_deadline()
         events = tools.routing_events_for_date(
-            provider.id, day.date, provider.timezone, session=session, limit=remaining_events + 1,
+            provider.id, day.date, provider.timezone,
+            excluded_appointment_id=excluded_appointment_id, session=session, limit=remaining_events + 1,
         )
         remaining_events -= len(events)
         if remaining_events < 0:

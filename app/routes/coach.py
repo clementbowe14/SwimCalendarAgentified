@@ -20,6 +20,7 @@ from app.calendar_handoff import current_google_calendar_url
 from app.coach_agenda import get_coach_agenda
 from app.coach_appointments import cancel_coach_appointment
 from app.coach_invites import create_coach_invite, list_coach_invites, revoke_coach_invite
+from app.coach_rescheduling import reschedule_coach_appointment, search_reschedule_options
 from app.notifications import (
     correct_coach_email_delivery_contact,
     enqueue_invite_for_coach,
@@ -33,6 +34,10 @@ from app.api_schemas import (
     BookLessonResponse,
     ClientInviteCalendarLinks,
     CoachAppointmentCancellation,
+    CoachAppointmentReschedule,
+    CoachAppointmentRescheduleOptions,
+    CoachAppointmentRescheduleResponse,
+    CoachAppointmentRescheduleSearch,
     CoachAvailabilityRangeRequest,
     CoachAvailabilityRangeResponse,
     CoachBlockerMutation,
@@ -560,6 +565,67 @@ def cancel_appointment(
 ) -> Response:
     cancel_coach_appointment(coach.instructor_id, appointment_id, request.expected_revision)
     return Response(status_code=204)
+
+
+@router.post(
+    "/appointments/{appointment_id}/reschedule/search",
+    response_model=CoachAppointmentRescheduleOptions,
+    responses={
+        400: {"model": ErrorResponse, "description": "The requested date is outside the search window."},
+        404: {"model": ErrorResponse, "description": "The appointment could not be found."},
+        409: {"model": ErrorResponse, "description": "The appointment changed or cannot be moved."},
+        503: {"model": ErrorResponse, "description": "Availability could not be fully verified."},
+    },
+)
+def find_reschedule_options(
+    appointment_id: str,
+    request: CoachAppointmentRescheduleSearch,
+    http_request: Request,
+    coach: CoachContext = Depends(get_expected_instructor_coach),
+) -> CoachAppointmentRescheduleOptions:
+    permits = http_request.app.state.provider_availability_reads
+    if not permits.acquire(blocking=False):
+        raise AvailabilitySearchBudgetExceeded()
+    try:
+        return search_reschedule_options(
+            coach.instructor_id, appointment_id, request,
+            build_calendar_source=partial(
+                _google_calendar_availability_source, http_request.app.state, coach.instructor_id,
+            ),
+        )
+    finally:
+        permits.release()
+        del request, http_request, coach
+
+
+@router.post(
+    "/appointments/{appointment_id}/reschedule",
+    response_model=CoachAppointmentRescheduleResponse,
+    responses={
+        404: {"model": ErrorResponse, "description": "The appointment could not be found."},
+        409: {"model": ErrorResponse, "description": "The appointment or chosen replacement changed."},
+        503: {"model": ErrorResponse, "description": "Availability could not be fully verified."},
+    },
+)
+def reschedule_appointment(
+    appointment_id: str,
+    request: CoachAppointmentReschedule,
+    http_request: Request,
+    coach: CoachContext = Depends(get_expected_instructor_coach),
+) -> CoachAppointmentRescheduleResponse:
+    permits = http_request.app.state.provider_availability_reads
+    if not permits.acquire(blocking=False):
+        raise AvailabilitySearchBudgetExceeded()
+    try:
+        return reschedule_coach_appointment(
+            coach.instructor_id, appointment_id, request,
+            build_calendar_source=partial(
+                _google_calendar_availability_source, http_request.app.state, coach.instructor_id,
+            ),
+        )
+    finally:
+        permits.release()
+        del request, http_request, coach
 
 
 @router.get(
