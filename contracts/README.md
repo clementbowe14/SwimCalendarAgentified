@@ -73,6 +73,10 @@ Provider-managed breaks, personal events, and unavailable windows use authentica
 `PUT`/`DELETE /api/coach/blockers/{blocker_id}`. Mutations use optimistic revisions; creates also
 require an `Idempotency-Key` header so a retry cannot duplicate a schedule event.
 
+For a scheduled appointment, reschedule search accepts the agenda item's revision and an optional date.
+Submit the same revision and a returned option ID to reschedule it. The original appointment keeps its
+history, and the replacement appears on the established client status link.
+
 Instructor calendar handoffs use authenticated
 `GET /api/coach/appointments/{appointment_id}/calendar-links` and
 `GET /api/coach/appointments/{appointment_id}/calendar.ics` routes. The `.ics` download requires the

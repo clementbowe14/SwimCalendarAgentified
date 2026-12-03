@@ -1,6 +1,9 @@
 import { expect, test, type Page, type Request, type Route } from "@playwright/test";
 import { providerConfiguration, snapshot } from "../src/api/mockData";
-import type { BlockerScheduleItem, CalendarLinks, CoachAgenda, LessonScheduleItem, ProviderBlocker, ScheduleItem } from "../src/api/types";
+import type {
+  AppointmentRescheduleOptions, AppointmentRescheduleSlot, BlockerScheduleItem, CalendarLinks, CoachAgenda,
+  LessonScheduleItem, ProviderBlocker, ScheduleItem,
+} from "../src/api/types";
 import { agendaResponse } from "./agenda-fixture";
 import { finderClientList, finderSearchResult } from "./finder-fixture";
 
@@ -16,6 +19,19 @@ const finderAppointment = {
   client_id: finderClient.id,
   location: { ...finderClient.effective_location, is_instructor_facility: false },
   revision: 1,
+};
+const rescheduleDate = "2026-08-28";
+const rescheduleSlot: AppointmentRescheduleSlot = {
+  id: "server/move-option",
+  start_iso: "2026-08-29T00:30:00Z",
+  end_iso: "2026-08-29T01:15:00Z",
+  display: "Fri at 7:30 PM",
+  travel_time_mins: 12, buffer_mins: 11, distance_miles: 3.1,
+  evidence: {
+    free_at: "2026-08-29T00:02:00Z", from_shift_start: false, ready_at: "2026-08-29T00:25:00Z",
+    search_start_at: null, rounded_start_at: "2026-08-29T00:30:00Z", gap_end_at: "2026-08-29T02:15:00Z",
+    outbound: null,
+  },
 };
 
 test.use({ timezoneId: "Asia/Tokyo" });
@@ -365,6 +381,264 @@ test("keeps appointment cancellation safe through a stale revision and failed re
   await page.getByRole("button", { name: "Find", exact: true }).click();
   await expect(page.getByRole("button", { name: "Retry safe starts" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Book lesson" })).toHaveCount(0);
+});
+
+test("reschedules an exact filtered time on mobile and safely retries a lost response", async ({ page }) => {
+  const replacement = {
+    appointment_id: "replacement-lesson", start_iso: rescheduleSlot.start_iso, end_iso: rescheduleSlot.end_iso,
+  };
+  let moved = false;
+  let releaseFirstSave!: () => void;
+  const firstSaveHeld = new Promise<void>((resolve) => { releaseFirstSave = resolve; });
+  const items = (date: string) => date === day ? [finderAppointment] : moved && date === rescheduleDate
+    ? [{ ...finderAppointment, id: replacement.appointment_id, start_time: replacement.start_iso, end_time: replacement.end_iso }]
+    : [];
+  const api = await mockApi(page, (date) => ({ json: agenda(date, { items: items(date) }) }), {
+    snapshotItems: items,
+    finderSlotAvailable: () => moved,
+    mutateAppointment: async (route) => {
+      const request = route.request();
+      expect(request.method()).toBe("POST");
+      if (request.url().endsWith("/search")) return route.fulfill({ json: rescheduleOptions(request) });
+      expect(request.postDataJSON()).toEqual({ expected_revision: 1, slot_id: rescheduleSlot.id });
+      if (!moved) {
+        moved = true;
+        await firstSaveHeld;
+        return route.abort("failed");
+      }
+      return route.fulfill({ json: replacement });
+    },
+  });
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.clock.setFixedTime(new Date(`${day}T13:00:00Z`));
+  await page.goto(`/?date=${day}`);
+  await expect.poll(() => api.finderRequests.length).toBe(1);
+  const dialog = await openAppointmentReschedule(page);
+  const surface = page.locator("[data-command-surface]");
+  await expect(surface).toHaveAttribute("inert", "");
+  await expect(dialog).toContainText(finderAppointment.title);
+  await expect(dialog).toContainText(finderAppointment.location.address);
+  await expect(dialog).toContainText("45 min");
+  const date = dialog.getByLabel("Filter by date");
+  await expect(date).toHaveAttribute("min", day);
+  await expect(date).toHaveAttribute("max", "2026-09-09");
+  await date.fill(rescheduleDate);
+  const option = dialog.getByRole("button", { name: "Fri, Aug 28, 7:30 PM CDT – 8:15 PM CDT" });
+  await expect(option).toBeVisible();
+  await expect(option).toContainText("Travel 12 min | Buffer 11 min | 3.1 mi");
+  await expect(option).toContainText("Travel and buffer clear by 7:25 PM CDT.");
+  await expect(date).toHaveAttribute("max", "2026-09-09");
+  expect((await option.boundingBox())?.height).toBeGreaterThanOrEqual(44);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+
+  await option.click();
+  const confirm = page.getByRole("dialog", { name: "Confirm new time" });
+  await expect(confirm).toContainText("Fri, Aug 28, 7:30 PM CDT – 8:15 PM CDT");
+  await confirm.getByRole("button", { name: "Back to times" }).click();
+  await expect(option).toBeFocused();
+  expect(api.appointmentRequests.map((request) => request.postDataJSON())).toEqual([
+    { expected_revision: 1 }, { expected_revision: 1, requested_date: rescheduleDate },
+  ]);
+
+  await option.click();
+  await confirm.getByRole("button", { name: "Confirm reschedule" }).click();
+  await expect(confirm.getByRole("button", { name: "Rescheduling…" })).toBeDisabled();
+  await page.keyboard.press("Escape");
+  await expect(confirm).toBeVisible();
+  releaseFirstSave();
+  await expect(confirm.getByRole("alert")).toContainText("Retry this exact time");
+  await expect(confirm.getByRole("button", { name: "Back to times" })).toHaveCount(0);
+  await confirm.getByRole("button", { name: "Retry reschedule" }).click();
+
+  await expect(confirm).toHaveCount(0);
+  await expect(surface).not.toHaveAttribute("inert");
+  await expect(page.getByText("Appointment rescheduled.", { exact: true })).toBeVisible();
+  await expect(page.locator('[data-agenda-row="replacement-lesson"]')).toContainText("7:30 PM-8:15 PM");
+  await expect(page.locator('[data-schedule-date][aria-current="date"]')).toHaveAttribute("data-schedule-date", rescheduleDate);
+  await expect(page.locator('[data-schedule-date][aria-current="date"]')).toBeFocused();
+  await expect.poll(() => api.snapshotDates).toEqual([day, rescheduleDate]);
+  expect(api.agendaRequests.map((request) => new URL(request.url()).searchParams.get("date"))).toEqual([day, rescheduleDate]);
+  expect(api.appointmentRequests[3].postDataJSON()).toEqual(api.appointmentRequests[2].postDataJSON());
+
+  await page.getByRole("button", { name: "Find", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Book lesson" })).toBeVisible();
+  expect(api.finderRequests).toHaveLength(2);
+  await page.getByRole("button", { name: "Schedule", exact: true }).click();
+  await page.locator(`[data-schedule-date="${day}"]`).click();
+  await expect(page.getByRole("button", { name: "Retry agenda" })).toBeVisible();
+  await expect(page.locator(`[data-agenda-row="${finderAppointment.id}"]`)).toHaveCount(0);
+});
+
+test("refreshes changed reschedule options and requires Schedule refresh for a stale appointment", async ({ page }) => {
+  let revision = 1;
+  let searches = 0;
+  const failures = ["RESCHEDULE_OPTION_UNAVAILABLE", "SCHEDULING_CONFLICT", "APPOINTMENT_STALE"];
+  const items = () => [{ ...finderAppointment, revision }];
+  const api = await mockApi(page, (date) => ({ json: agenda(date, { items: items() }) }), {
+    snapshotItems: items,
+    mutateAppointment: async (route) => {
+      const request = route.request();
+      if (request.url().endsWith("/search")) {
+        expect(request.postDataJSON().expected_revision).toBe(revision);
+        return route.fulfill({ json: rescheduleOptions(request, [{ ...rescheduleSlot, id: `option-${++searches}` }]) });
+      }
+      expect(request.postDataJSON()).toEqual({ expected_revision: 1, slot_id: `option-${searches}` });
+      return route.fulfill({ status: 409, json: error("Appointment update failed", failures.shift()) });
+    },
+  });
+  await page.goto(`/?date=${day}`);
+  const dialog = await openAppointmentReschedule(page);
+  await dialog.getByLabel("Filter by date").fill(rescheduleDate);
+  const option = dialog.getByRole("group", { name: "Recommended times" }).getByRole("button");
+  const confirm = page.getByRole("dialog", { name: "Confirm new time" });
+
+  for (const refreshedId of ["option-3", "option-4"]) {
+    await option.click();
+    await confirm.getByRole("button", { name: "Confirm reschedule" }).click();
+    await expect(dialog.getByRole("alert")).toContainText("That time is no longer available");
+    await expect(option).toHaveCount(0);
+    await expect(dialog.getByRole("button", { name: "Refresh schedule" })).toHaveCount(0);
+    await dialog.getByRole("button", { name: "Refresh times" }).click();
+    await expect(option).toHaveAttribute("data-appointment-reschedule-slot", refreshedId);
+    expect(api.appointmentRequests.at(-1)?.postDataJSON()).toEqual({ expected_revision: 1, requested_date: rescheduleDate });
+  }
+
+  await option.click();
+  await confirm.getByRole("button", { name: "Confirm reschedule" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("This appointment changed");
+  await expect(dialog.getByRole("button", { name: "Refresh times" })).toHaveCount(0);
+  await expect(option).toHaveCount(0);
+  revision = 2;
+  await dialog.getByRole("button", { name: "Refresh schedule" }).click();
+  await openAppointmentReschedule(page);
+  await expect(option).toBeVisible();
+  expect(api.appointmentRequests.at(-1)?.postDataJSON()).toEqual({ expected_revision: 2 });
+});
+
+test("ignores superseded date searches and preserves cancellation for unsupported reschedules", async ({ page }) => {
+  let releaseOldSearch!: () => void;
+  const oldSearchHeld = new Promise<void>((resolve) => { releaseOldSearch = resolve; });
+  let unsupported = false;
+  const items = () => [finderAppointment];
+  await mockApi(page, (date) => ({ json: agenda(date, { items: items() }) }), {
+    snapshotItems: items,
+    mutateAppointment: async (route) => {
+      const request = route.request();
+      if (unsupported) {
+        return route.fulfill({ status: 409, json: error("Series unsupported", "APPOINTMENT_NOT_RESCHEDULABLE") });
+      }
+      if (request.postDataJSON().requested_date === day) {
+        await oldSearchHeld;
+        return route.fulfill({ status: 409, json: error("Old revision", "APPOINTMENT_STALE") });
+      }
+      return route.fulfill({ json: rescheduleOptions(request) });
+    },
+  });
+  await page.goto(`/?date=${day}`);
+  const picker = await openAppointmentReschedule(page);
+  const filter = picker.getByLabel("Filter by date");
+  const oldRequest = page.waitForRequest((request) => request.url().endsWith("/reschedule/search")
+    && request.postDataJSON()?.requested_date === day);
+  await filter.fill(day);
+  const superseded = await oldRequest;
+  await filter.fill(rescheduleDate);
+  const option = picker.getByRole("group", { name: "Recommended times" }).getByRole("button");
+  await expect(option).toBeVisible();
+  const delayed = page.waitForResponse((response) => response.request() === superseded);
+  releaseOldSearch();
+  await (await delayed).finished();
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  await expect(option).toBeVisible();
+  await expect(picker.getByRole("alert")).toHaveCount(0);
+  await picker.getByRole("button", { name: "All dates" }).click();
+  await expect(filter).toHaveValue("");
+  await expect(option).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("button", { name: `Edit ${finderAppointment.title}` })).toBeFocused();
+  unsupported = true;
+  await openAppointmentReschedule(page);
+  await expect(picker.getByRole("alert")).toContainText("Only scheduled one-time appointments can be rescheduled");
+  await picker.getByRole("button", { name: "Close" }).click();
+  await expect(await openAppointmentCancellation(page, finderAppointment.title)).toBeVisible();
+});
+
+test("ignores a reschedule response after the instructor session expires", async ({ page }) => {
+  let expireSession!: () => void;
+  let releaseMove!: () => void;
+  const finderSearchHeld = new Promise<void>((resolve) => { expireSession = resolve; });
+  const moveHeld = new Promise<void>((resolve) => { releaseMove = resolve; });
+  const items = () => [finderAppointment];
+  const api = await mockApi(page, (date) => ({ json: agenda(date, { items: items() }) }), {
+    snapshotItems: items,
+    mutateAppointment: async (route) => {
+      if (route.request().url().endsWith("/search")) return route.fulfill({ json: rescheduleOptions(route.request()) });
+      await moveHeld;
+      return route.fulfill({ json: {
+        appointment_id: "replacement-lesson", start_iso: rescheduleSlot.start_iso, end_iso: rescheduleSlot.end_iso,
+      } });
+    },
+  });
+  await page.route("**/api/coach/availability/search", async (route) => {
+    await finderSearchHeld;
+    return route.fulfill({ status: 401, json: error("Session expired", "INVALID_AUTH_TOKEN") });
+  });
+  await page.goto(`/?date=${day}`);
+  const picker = await openAppointmentReschedule(page);
+  await picker.getByRole("group", { name: "Recommended times" }).getByRole("button").click();
+  const move = page.waitForResponse((response) => response.url().endsWith("/reschedule"));
+  await page.getByRole("button", { name: "Confirm reschedule" }).click();
+  await expect.poll(() => api.appointmentRequests.length).toBe(2);
+
+  expireSession();
+  await expect(page.getByRole("heading", { name: "Session expired" })).toBeVisible();
+  releaseMove();
+  expect((await move).status()).toBe(200);
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.locator("[data-command-surface]")).toHaveCount(0);
+  await expect(page.getByText("Appointment rescheduled.", { exact: true })).toHaveCount(0);
+  expect(api.agendaRequests).toHaveLength(1);
+  expect(api.snapshotDates).toEqual([day]);
+});
+
+test("keeps a rescheduled Finder booking replay and delayed success out of calendar handoff", async ({ page }) => {
+  const bookingUrl = "**/api/coach/bookings";
+  const attempts: Request[] = [];
+  let releaseFirstResponse!: () => void;
+  const firstResponseHeld = new Promise<void>((resolve) => { releaseFirstResponse = resolve; });
+  const items = () => [finderAppointment];
+  await mockApi(page, (date) => ({ json: agenda(date, { items: items() }) }), {
+    snapshotItems: items,
+    finderSlotAvailable: () => true,
+  });
+  await page.route(bookingUrl, async (route) => {
+    attempts.push(route.request());
+    const response = finderBookingResponse(finderAppointment.id, finderCalendarLinks(finderAppointment.id));
+    if (attempts.length === 1) {
+      await firstResponseHeld;
+      return route.fulfill({ json: response });
+    }
+    return route.fulfill({ json: { ...response, appointment_rescheduled: true, calendar_links: null } });
+  });
+  await page.clock.setFixedTime(new Date(`${day}T13:00:00Z`));
+  await page.goto(`/?date=${day}`);
+  await page.getByRole("button", { name: "Find", exact: true }).click();
+  const book = page.getByRole("button", { name: "Book lesson", exact: true });
+  const originalRequest = page.waitForRequest(bookingUrl);
+  await book.click();
+  const original = await originalRequest;
+  await book.click();
+  await expect(page.getByRole("alert")).toContainText("The previous booking was rescheduled. Check Schedule");
+  expect(attempts[1].postDataJSON()).toEqual(original.postDataJSON());
+
+  const delayed = page.waitForResponse((response) => response.request() === original);
+  releaseFirstResponse();
+  await (await delayed).finished();
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await page.getByRole("button", { name: "Schedule", exact: true }).click();
+  await expect(page.locator(`[data-agenda-row="${finderAppointment.id}"]`)).toHaveCount(0);
 });
 
 for (const { label, acknowledge = false, remote = false, delay = false } of [
@@ -1048,6 +1322,20 @@ async function openAppointmentCancellation(page: Page, title: string) {
   return page.getByRole("dialog", { name: "Cancel appointment?" });
 }
 
+async function openAppointmentReschedule(page: Page) {
+  await page.getByRole("button", { name: `Edit ${finderAppointment.title}`, exact: true }).click();
+  await page.getByRole("dialog", { name: "Edit appointment" }).getByRole("button", { name: "Reschedule", exact: true }).click();
+  return page.getByRole("dialog", { name: "Reschedule appointment" });
+}
+
+function rescheduleOptions(request: Request, slots = [rescheduleSlot]): AppointmentRescheduleOptions {
+  const { requested_date } = request.postDataJSON();
+  return {
+    client_name: finderAppointment.title, location_address: finderAppointment.location.address, duration_mins: 45,
+    timezone: timeZone, start_date: requested_date ?? day, end_date: requested_date ?? "2026-09-09", slots,
+  };
+}
+
 function finderBookingResponse(appointmentId: string, calendarLinks: CalendarLinks | null = null) {
   return { success: true, appointment_id: appointmentId, message: "Appointment booked.", calendar_links: calendarLinks };
 }
@@ -1090,6 +1378,7 @@ async function mockApi(
   const snapshotDates: string[] = [];
   const blockerRequests: Request[] = [];
   const appointmentRequests: Request[] = [];
+  const finderRequests: Request[] = [];
   const provider = {
     ...providerConfiguration,
     id: providerId,
@@ -1132,6 +1421,7 @@ async function mockApi(
       case "/api/coach/clients":
         return route.fulfill({ json: finderClientList });
       case "/api/coach/availability/search": {
+        finderRequests.push(request);
         const available_slots = options.finderSlotAvailable?.() ? [{
           start_iso: finderAppointment.start_time, end_iso: finderAppointment.end_time,
           display: "1:00 PM", travel_time_mins: 0, buffer_mins: 0, distance_miles: 0,
@@ -1143,6 +1433,8 @@ async function mockApi(
       case "/api/coach/calendar-connections/google":
         return route.fulfill({ json: { provider: "google", state: "disconnected" } });
       case "/api/coach/appointments/cancel-lesson/cancel":
+      case "/api/coach/appointments/cancel-lesson/reschedule":
+      case "/api/coach/appointments/cancel-lesson/reschedule/search":
         appointmentRequests.push(request);
         expect(await request.headerValue("x-expected-instructor-id")).toBe(encodeURIComponent(providerId));
         expect(await request.headerValue("x-csrf-protection")).toBe("1");
@@ -1160,5 +1452,5 @@ async function mockApi(
     }
     return route.fulfill({ status: 404, json: error("Route not mocked") });
   });
-  return { agendaRequests, snapshotDates, blockerRequests, appointmentRequests };
+  return { agendaRequests, snapshotDates, blockerRequests, appointmentRequests, finderRequests };
 }

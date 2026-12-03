@@ -22,6 +22,8 @@ def is_availability_search_path(path: str) -> bool:
         path.startswith("/api/public/client-invites/") and path.endswith(("/availability/search", "/slots"))
     ) or (
         path.startswith("/api/public/invites/") and path.endswith("/availability")
+    ) or (
+        path.startswith("/api/coach/appointments/") and path.endswith(("/reschedule/search", "/reschedule"))
     )
 
 
@@ -185,7 +187,7 @@ class AppointmentStale(ApiException):
     def __init__(self):
         super().__init__(
             "APPOINTMENT_STALE",
-            "This appointment changed. Refresh Schedule before cancelling it.",
+            "This appointment changed. Refresh Schedule before trying again.",
             status_code=409,
         )
 
@@ -195,6 +197,24 @@ class AppointmentNotCancellable(ApiException):
         super().__init__(
             "APPOINTMENT_NOT_CANCELLABLE",
             "Only scheduled appointments can be cancelled.",
+            status_code=409,
+        )
+
+
+class AppointmentNotReschedulable(ApiException):
+    def __init__(self):
+        super().__init__(
+            "APPOINTMENT_NOT_RESCHEDULABLE",
+            "Only scheduled one-time appointments can be rescheduled.",
+            status_code=409,
+        )
+
+
+class RescheduleOptionUnavailable(ApiException):
+    def __init__(self):
+        super().__init__(
+            "RESCHEDULE_OPTION_UNAVAILABLE",
+            "This replacement time is no longer available. Refresh recommended times.",
             status_code=409,
         )
 

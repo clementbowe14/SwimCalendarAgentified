@@ -223,12 +223,12 @@ def test_cancels_and_rebooks_a_manually_booked_appointment(authenticated_api_cli
     get_by_key = db.get_appointment_by_idempotency_key
     remaining_misses = lookup_misses
 
-    def replay_seen_later(instructor_id, key):
+    def replay_seen_later(instructor_id, key, **kwargs):
         nonlocal remaining_misses
         if remaining_misses and instructor_id == INSTRUCTOR_ID and key == payload["idempotency_key"]:
             remaining_misses -= 1
             return None
-        return get_by_key(instructor_id, key)
+        return get_by_key(instructor_id, key, **kwargs)
 
     with monkeypatch.context() as replay_context:
         replay_context.setattr(db, "get_appointment_by_idempotency_key", replay_seen_later)

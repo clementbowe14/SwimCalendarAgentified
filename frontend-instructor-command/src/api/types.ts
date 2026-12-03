@@ -126,6 +126,38 @@ export type BookLessonResponse = {
   message: string;
   calendar_links: CalendarLinks | null;
   appointment_cancelled?: boolean;
+  appointment_rescheduled?: boolean;
+};
+
+export type AppointmentRescheduleSearch = {
+  expected_revision: number;
+  requested_date?: string;
+};
+
+export type AppointmentRescheduleSlot = Pick<TimeSlotDTO, "id" | "travel_time_mins" | "buffer_mins" | "distance_miles"> & {
+  start_iso: string;
+  end_iso: string;
+  display: string;
+  evidence: SlotFeasibilityEvidence | null;
+};
+
+export type AppointmentRescheduleOptions = AvailabilityDateRange & {
+  client_name: string;
+  location_address: string;
+  duration_mins: number;
+  timezone: string;
+  slots: AppointmentRescheduleSlot[];
+};
+
+export type AppointmentRescheduleSelection = {
+  expected_revision: number;
+  slot_id: Id;
+};
+
+export type AppointmentRescheduleResult = {
+  appointment_id: Id;
+  start_iso: string;
+  end_iso: string;
 };
 
 export type GoogleCalendarEvent = {
@@ -481,6 +513,8 @@ export type InstructorCommandApi = {
   searchAvailability(request: AvailabilityRangeRequest, expectedInstructorId: Id): Promise<AvailabilityRangeResult>;
   bookLesson(payload: BookLessonPayload): Promise<BookLessonResponse>;
   cancelAppointment(appointmentId: Id, expectedRevision: number, expectedInstructorId: Id): Promise<void>;
+  searchAppointmentReschedule(appointmentId: Id, search: AppointmentRescheduleSearch, expectedInstructorId: Id): Promise<AppointmentRescheduleOptions>;
+  rescheduleAppointment(appointmentId: Id, selection: AppointmentRescheduleSelection, expectedInstructorId: Id): Promise<AppointmentRescheduleResult>;
   confirmRequest(requestId: Id, slotId?: Id, expectedRequestedSlotId?: Id): Promise<CoachLessonRequestConfirmResponse>;
   getEmailDeliveries(): Promise<CoachEmailDelivery[]>;
   resendEmailDelivery(delivery_id: Id): Promise<CoachEmailDelivery>;

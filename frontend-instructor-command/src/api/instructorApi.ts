@@ -1,14 +1,19 @@
 import { candidateSlots, providerConfiguration, snapshot } from "./mockData.js";
 import { trustedGoogleCalendarAuthorizationUrl, trustedInstructorCalendarUrl } from "./calendar.js";
-import { scheduleLocalFields, shiftDateKey } from "../lib/format.js";
+import { formatShortDate, formatTimeRange, minutesBetween, scheduleLocalFields, shiftDateKey } from "../lib/format.js";
 import { clientInviteStatus } from "../domain/clientInvites.js";
 import { canOfferRequestAlternatives, isValidAlternativeSelection } from "../domain/requestAlternatives.js";
-import { buildAvailabilityRangeRequest } from "../domain/screenModels.js";
+import { buildAvailabilityRangeRequest, isEditableAppointment, type EditableAppointment } from "../domain/screenModels.js";
 import {
   resolveInstructorDataMode,
   type InstructorDataModeEnvironment,
 } from "../config/dataMode.js";
 import type {
+  AppointmentRescheduleOptions,
+  AppointmentRescheduleResult,
+  AppointmentRescheduleSearch,
+  AppointmentRescheduleSelection,
+  AppointmentRescheduleSlot,
   AvailabilityRangeRequest,
   AvailabilityRangeResult,
   BookLessonPayload,
@@ -82,6 +87,9 @@ export class MockInstructorCommandApi implements InstructorCommandApi {
   );
   private readonly blockerCreations = new Map<string, ProviderBlocker>();
   private readonly calendarHandoffs = new Map<Id, CalendarLinks>();
+  private readonly rescheduleSearches = new Map<Id, { revision: number; slots: AppointmentRescheduleSlot[] }>();
+  private readonly rescheduleCommits = new Map<Id, { selection: AppointmentRescheduleSelection; result: AppointmentRescheduleResult }>();
+  private rescheduleSearchSequence = 0;
   private readonly clientInvites: ClientInvite[] = [];
   private inviteSequence = 0;
   private readonly confirmations = new Map<Id, {
@@ -237,7 +245,7 @@ export class MockInstructorCommandApi implements InstructorCommandApi {
       ...fullSnapshot,
       date,
       schedule: projectedSchedule.filter((item) => (
-        !(item.kind === "lesson" && item.status === "canceled")
+        (item.kind !== "lesson" || item.status === "scheduled")
         && mockScheduleOverlapsLocalDate(item, date, this.currentProvider.timezone)
       )),
       instructor:
@@ -390,10 +398,16 @@ export class MockInstructorCommandApi implements InstructorCommandApi {
   }
 
   async searchAvailability(request: AvailabilityRangeRequest, _expectedInstructorId: Id): Promise<AvailabilityRangeResult> {
+    return this.mockAvailability(request);
+  }
+
+  private mockAvailability(request: AvailabilityRangeRequest, original?: EditableAppointment): AvailabilityRangeResult {
     const { timezone, service, working_hours } = this.currentProvider;
     const { start_date, end_date, duration_mins, is_instructor_facility, client_address, windows, limit = 24 } = request;
     const savedLocation = this.currentSnapshot.clients.find((client) => client.default_location.address === client_address)?.default_location;
-    const resolved = is_instructor_facility ? service.location : client_address && mockGeocodedLocation(client_address, savedLocation ?? null, 0);
+    const resolved = original?.location ?? (
+      is_instructor_facility ? service.location : client_address && mockGeocodedLocation(client_address, savedLocation ?? null, 0)
+    );
     if (!resolved) throw new InstructorCommandApiError(422, "VALIDATION_ERROR", "Choose a saved lesson location.");
     const location = { ...resolved, is_instructor_facility };
     const distance_miles = is_instructor_facility ? 0 : 2.4;
@@ -421,7 +435,8 @@ export class MockInstructorCommandApi implements InstructorCommandApi {
         if (dayWindows.length && !dayWindows.some((window) => window.start_time <= startClock && window.end_time >= endClock)) continue;
         const start_time = mockLocalDateTimeWithOffset(date, startClock, timezone, "start_time");
         const end_time = addMinutes(start_time, duration_mins);
-        if (this.mockScheduleOverlaps(start_time, end_time)) continue;
+        if (original && Date.parse(start_time) === Date.parse(original.start_time)) continue;
+        if (this.mockScheduleOverlaps(start_time, end_time, original?.id)) continue;
         available_slots.push({ id: `slot_${start_time}`, start_time, end_time, travel_time_mins, buffer_mins, distance_miles, target_location: location });
       }
     }
@@ -445,9 +460,7 @@ export class MockInstructorCommandApi implements InstructorCommandApi {
   }
 
   async cancelAppointment(appointmentId: Id, expectedRevision: number, expectedInstructorId: Id): Promise<void> {
-    if (expectedInstructorId !== this.currentProvider.id) {
-      throw new InstructorCommandApiError(409, "CALENDAR_CONNECTION_OWNER_CHANGED", "Your signed-in provider changed.");
-    }
+    this.requireMockAppointmentOwner(expectedInstructorId);
     const appointment = this.currentSnapshot.schedule.find((item) => item.id === appointmentId);
     if (!appointment) {
       throw new InstructorCommandApiError(404, "RESOURCE_NOT_FOUND", "The appointment could not be found.");
@@ -466,6 +479,97 @@ export class MockInstructorCommandApi implements InstructorCommandApi {
         : item),
     };
     this.calendarHandoffs.delete(appointmentId);
+  }
+
+  async searchAppointmentReschedule(
+    appointmentId: Id,
+    { expected_revision, requested_date }: AppointmentRescheduleSearch,
+    expectedInstructorId: Id,
+  ): Promise<AppointmentRescheduleOptions> {
+    this.requireMockAppointmentOwner(expectedInstructorId);
+    const original = this.mockReschedulableAppointment(appointmentId, expected_revision);
+    const client = this.currentSnapshot.clients.find((item) => item.id === original.client_id);
+    if (!client) throw new InstructorCommandApiError(404, "RESOURCE_NOT_FOUND", "The client could not be found.");
+
+    const today = this.currentSnapshot.date;
+    const lastDate = shiftDateKey(today, 13);
+    if (requested_date && (requested_date < today || requested_date > lastDate)) {
+      throw new InstructorCommandApiError(422, "VALIDATION_ERROR", "Choose a date in the next 14 days.");
+    }
+    const range = { start_date: requested_date ?? today, end_date: requested_date ?? lastDate };
+    const duration_mins = minutesBetween(original.start_time, original.end_time);
+    const request = buildAvailabilityRangeRequest({
+      ...client,
+      default_location: original.location,
+      location_mode: original.location.is_instructor_facility ? "instructor_facility" : "client_home",
+      lesson_duration_mins: duration_mins,
+    }, range);
+    const { available_slots, timezone } = this.mockAvailability(request, original);
+    const searchId = ++this.rescheduleSearchSequence;
+    const slots = available_slots.map((slot, index): AppointmentRescheduleSlot => ({
+      id: `mock-reschedule-${searchId}-${index}`,
+      start_iso: slot.start_time,
+      end_iso: slot.end_time,
+      display: `${formatShortDate(slot.start_time, timezone)} · ${formatTimeRange(slot.start_time, slot.end_time, timezone)}`,
+      travel_time_mins: slot.travel_time_mins,
+      buffer_mins: slot.buffer_mins,
+      distance_miles: slot.distance_miles,
+      evidence: slot.evidence ?? null,
+    }));
+    this.rescheduleSearches.set(appointmentId, { revision: expected_revision, slots });
+    return clone({ ...range, client_name: client.name, location_address: original.location.address, duration_mins, timezone, slots });
+  }
+
+  async rescheduleAppointment(
+    appointmentId: Id,
+    selection: AppointmentRescheduleSelection,
+    expectedInstructorId: Id,
+  ): Promise<AppointmentRescheduleResult> {
+    this.requireMockAppointmentOwner(expectedInstructorId);
+    const { expected_revision, slot_id } = selection;
+    const replay = this.rescheduleCommits.get(appointmentId);
+    if (replay?.selection.slot_id === slot_id && replay.selection.expected_revision === expected_revision) {
+      return clone(replay.result);
+    }
+    const original = this.mockReschedulableAppointment(appointmentId, expected_revision);
+    const search = this.rescheduleSearches.get(appointmentId);
+    const slot = search?.revision === expected_revision ? search.slots.find((item) => item.id === slot_id) : undefined;
+    if (!slot) throw new InstructorCommandApiError(409, "RESCHEDULE_OPTION_UNAVAILABLE", "Refresh recommended times.");
+    const { start_iso, end_iso } = slot;
+    if (this.mockScheduleOverlaps(start_iso, end_iso, appointmentId)) {
+      throw new InstructorCommandApiError(409, "SCHEDULING_CONFLICT", "The time is no longer available.");
+    }
+
+    const result = { appointment_id: `appt_${slot.id}`, start_iso, end_iso };
+    this.currentSnapshot.schedule = this.currentSnapshot.schedule.map((item) => item === original
+      ? { ...original, status: "rescheduled", revision: expected_revision + 1 }
+      : item);
+    this.currentSnapshot.schedule.push({
+      ...original, id: result.appointment_id, start_time: start_iso, end_time: end_iso, revision: 1,
+    });
+    this.calendarHandoffs.delete(appointmentId);
+    this.calendarHandoffs.set(result.appointment_id, mockCalendarLinks(result.appointment_id, start_iso, end_iso));
+    this.rescheduleSearches.delete(appointmentId);
+    this.rescheduleCommits.set(appointmentId, { selection: { ...selection }, result });
+    return clone(result);
+  }
+
+  private requireMockAppointmentOwner(expectedInstructorId: Id): void {
+    if (expectedInstructorId !== this.currentProvider.id) {
+      throw new InstructorCommandApiError(409, "CALENDAR_CONNECTION_OWNER_CHANGED", "Your signed-in provider changed.");
+    }
+  }
+
+  private mockReschedulableAppointment(appointmentId: Id, expectedRevision: number): EditableAppointment {
+    const appointment = this.currentSnapshot.schedule.find((item) => item.id === appointmentId);
+    if (!appointment) throw new InstructorCommandApiError(404, "RESOURCE_NOT_FOUND", "The appointment could not be found.");
+    if (!isEditableAppointment(appointment)) {
+      throw new InstructorCommandApiError(409, "APPOINTMENT_NOT_RESCHEDULABLE", "Only scheduled appointments can be rescheduled.");
+    }
+    if (appointment.revision !== expectedRevision) {
+      throw new InstructorCommandApiError(409, "APPOINTMENT_STALE", "The appointment changed.");
+    }
+    return appointment;
   }
 
   async confirmRequest(requestId: Id, slotId?: Id, expectedRequestedSlotId?: Id): Promise<CoachLessonRequestConfirmResponse> {
@@ -790,11 +894,11 @@ export class MockInstructorCommandApi implements InstructorCommandApi {
     }
   }
 
-  private mockScheduleOverlaps(startTime: string, endTime: string): boolean {
+  private mockScheduleOverlaps(startTime: string, endTime: string, excludeId?: Id): boolean {
     const start = mockScheduleInstant(startTime, this.currentProvider.timezone);
     const end = mockScheduleInstant(endTime, this.currentProvider.timezone);
     return this.currentSnapshot.schedule.some((item) => (
-      isMockBlockingScheduleItem(item)
+      item.id !== excludeId && isMockBlockingScheduleItem(item)
       && mockScheduleInstant(item.start_time, this.currentProvider.timezone) < end
       && mockScheduleInstant(item.end_time, this.currentProvider.timezone) > start
     ));
@@ -989,6 +1093,22 @@ export class HttpInstructorCommandApi implements InstructorCommandApi {
       withExpectedInstructor(unsafeJsonInit("POST", { expected_revision: expectedRevision }), expectedInstructorId),
     );
     if (response.status !== 204) throw await toApiError(response);
+  }
+
+  searchAppointmentReschedule(
+    appointmentId: Id,
+    search: AppointmentRescheduleSearch,
+    expectedInstructorId: Id,
+  ): Promise<AppointmentRescheduleOptions> {
+    return this.post(`/coach/appointments/${encodeURIComponent(appointmentId)}/reschedule/search`, search, expectedInstructorId);
+  }
+
+  rescheduleAppointment(
+    appointmentId: Id,
+    selection: AppointmentRescheduleSelection,
+    expectedInstructorId: Id,
+  ): Promise<AppointmentRescheduleResult> {
+    return this.post(`/coach/appointments/${encodeURIComponent(appointmentId)}/reschedule`, selection, expectedInstructorId);
   }
 
   confirmRequest(requestId: Id, slotId?: Id, expectedRequestedSlotId?: Id): Promise<CoachLessonRequestConfirmResponse> {
@@ -1193,7 +1313,7 @@ function isBlockerScheduleItem(item: ScheduleItem): item is BlockerScheduleItem 
 }
 
 function isMockBlockingScheduleItem(item: ScheduleItem): boolean {
-  return isBlockerScheduleItem(item) || (item.kind === "lesson" && item.status !== "canceled");
+  return isBlockerScheduleItem(item) || (item.kind === "lesson" && item.status === "scheduled");
 }
 
 function canonicalMockSnapshot(

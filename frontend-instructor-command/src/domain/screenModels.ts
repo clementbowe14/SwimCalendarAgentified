@@ -100,12 +100,14 @@ export function isEditableAppointment(item: ScheduleItem): item is EditableAppoi
     && item.revision > 0;
 }
 
-export function slotSafetyFacts(slot: TimeSlotDTO): string {
+export function slotSafetyFacts(
+  slot: Pick<TimeSlotDTO, "target_location" | "distance_miles" | "travel_time_mins" | "buffer_mins">,
+): string {
   const location = slot.target_location.is_instructor_facility ? "Facility" : `${slot.distance_miles.toFixed(1)} mi`;
   return `Travel ${slot.travel_time_mins} min | Buffer ${slot.buffer_mins} min | ${location}`;
 }
 
-export function slotExplanation(slot: TimeSlotDTO, timeZone?: string): string {
+export function slotExplanation(slot: Pick<TimeSlotDTO, "start_time" | "evidence">, timeZone?: string): string {
   const evidence = slot.evidence;
   if (!evidence) return "Starts on a 15-minute boundary after travel and required buffer time.";
 

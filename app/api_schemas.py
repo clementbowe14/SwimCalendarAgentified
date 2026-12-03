@@ -277,6 +277,26 @@ class CoachAppointmentCancellation(BaseModel):
     expected_revision: int = Field(ge=1, strict=True)
 
 
+class CoachAppointmentRescheduleSearch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision: int = Field(ge=1, strict=True)
+    requested_date: date | None = None
+
+
+class CoachAppointmentReschedule(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision: int = Field(ge=1, strict=True)
+    slot_id: str = Field(min_length=1, max_length=80)
+
+
+class CoachAppointmentRescheduleResponse(BaseModel):
+    appointment_id: str
+    start_iso: AwareDatetime
+    end_iso: AwareDatetime
+
+
 CoachBlockerKind = Literal["break", "personal", "unavailable"]
 
 
@@ -996,6 +1016,20 @@ class CoachAvailabilitySlotResponse(TimeSlotResponse):
     evidence: SlotFeasibilityEvidence | None
 
 
+class CoachAppointmentRescheduleSlot(CoachAvailabilitySlotResponse):
+    id: str
+
+
+class CoachAppointmentRescheduleOptions(BaseModel):
+    client_name: str
+    location_address: str
+    duration_mins: int
+    timezone: str
+    start_date: date
+    end_date: date
+    slots: list[CoachAppointmentRescheduleSlot]
+
+
 class CoachAvailabilityRangeResponse(BaseModel):
     start_date: date
     end_date: date
@@ -1035,6 +1069,7 @@ class BookLessonResponse(BaseModel):
     message: str
     calendar_links: Optional[ClientInviteCalendarLinks] = None
     appointment_cancelled: bool = False
+    appointment_rescheduled: bool = False
 
 
 class CoachLessonRequestActionResponse(BaseModel):

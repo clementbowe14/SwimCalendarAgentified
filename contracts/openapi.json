@@ -185,6 +185,11 @@
             "title": "Appointment Id",
             "type": "string"
           },
+          "appointment_rescheduled": {
+            "default": false,
+            "title": "Appointment Rescheduled",
+            "type": "boolean"
+          },
           "calendar_links": {
             "anyOf": [
               {
@@ -1379,6 +1384,184 @@
           "expected_revision"
         ],
         "title": "CoachAppointmentCancellation",
+        "type": "object"
+      },
+      "CoachAppointmentReschedule": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 1.0,
+            "title": "Expected Revision",
+            "type": "integer"
+          },
+          "slot_id": {
+            "maxLength": 80,
+            "minLength": 1,
+            "title": "Slot Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "slot_id"
+        ],
+        "title": "CoachAppointmentReschedule",
+        "type": "object"
+      },
+      "CoachAppointmentRescheduleOptions": {
+        "properties": {
+          "client_name": {
+            "title": "Client Name",
+            "type": "string"
+          },
+          "duration_mins": {
+            "title": "Duration Mins",
+            "type": "integer"
+          },
+          "end_date": {
+            "format": "date",
+            "title": "End Date",
+            "type": "string"
+          },
+          "location_address": {
+            "title": "Location Address",
+            "type": "string"
+          },
+          "slots": {
+            "items": {
+              "$ref": "#/components/schemas/CoachAppointmentRescheduleSlot"
+            },
+            "title": "Slots",
+            "type": "array"
+          },
+          "start_date": {
+            "format": "date",
+            "title": "Start Date",
+            "type": "string"
+          },
+          "timezone": {
+            "title": "Timezone",
+            "type": "string"
+          }
+        },
+        "required": [
+          "client_name",
+          "location_address",
+          "duration_mins",
+          "timezone",
+          "start_date",
+          "end_date",
+          "slots"
+        ],
+        "title": "CoachAppointmentRescheduleOptions",
+        "type": "object"
+      },
+      "CoachAppointmentRescheduleResponse": {
+        "properties": {
+          "appointment_id": {
+            "title": "Appointment Id",
+            "type": "string"
+          },
+          "end_iso": {
+            "format": "date-time",
+            "title": "End Iso",
+            "type": "string"
+          },
+          "start_iso": {
+            "format": "date-time",
+            "title": "Start Iso",
+            "type": "string"
+          }
+        },
+        "required": [
+          "appointment_id",
+          "start_iso",
+          "end_iso"
+        ],
+        "title": "CoachAppointmentRescheduleResponse",
+        "type": "object"
+      },
+      "CoachAppointmentRescheduleSearch": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 1.0,
+            "title": "Expected Revision",
+            "type": "integer"
+          },
+          "requested_date": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requested Date"
+          }
+        },
+        "required": [
+          "expected_revision"
+        ],
+        "title": "CoachAppointmentRescheduleSearch",
+        "type": "object"
+      },
+      "CoachAppointmentRescheduleSlot": {
+        "properties": {
+          "buffer_mins": {
+            "title": "Buffer Mins",
+            "type": "integer"
+          },
+          "display": {
+            "title": "Display",
+            "type": "string"
+          },
+          "distance_miles": {
+            "title": "Distance Miles",
+            "type": "number"
+          },
+          "end_iso": {
+            "format": "date-time",
+            "title": "End Iso",
+            "type": "string"
+          },
+          "evidence": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SlotFeasibilityEvidence"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "start_iso": {
+            "format": "date-time",
+            "title": "Start Iso",
+            "type": "string"
+          },
+          "travel_time_mins": {
+            "title": "Travel Time Mins",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "start_iso",
+          "end_iso",
+          "display",
+          "travel_time_mins",
+          "buffer_mins",
+          "distance_miles",
+          "evidence",
+          "id"
+        ],
+        "title": "CoachAppointmentRescheduleSlot",
         "type": "object"
       },
       "CoachAuthResponse": {
@@ -5502,6 +5685,250 @@
           }
         ],
         "summary": "Cancel Appointment",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/appointments/{appointment_id}/reschedule": {
+      "post": {
+        "operationId": "reschedule_appointment_api_coach_appointments__appointment_id__reschedule_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "appointment_id",
+            "required": true,
+            "schema": {
+              "title": "Appointment Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Expected-Instructor-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Expected-Instructor-Id"
+            }
+          },
+          {
+            "description": "Required anti-CSRF marker for provider mutations. The value must be `1`.",
+            "example": "1",
+            "in": "header",
+            "name": "X-CSRF-Protection",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "enum": [
+                "1"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CoachAppointmentReschedule"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoachAppointmentRescheduleResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The appointment could not be found."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The appointment or chosen replacement changed."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Availability could not be fully verified."
+          }
+        },
+        "security": [
+          {
+            "CoachSessionCookie": []
+          }
+        ],
+        "summary": "Reschedule Appointment",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/appointments/{appointment_id}/reschedule/search": {
+      "post": {
+        "operationId": "find_reschedule_options_api_coach_appointments__appointment_id__reschedule_search_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "appointment_id",
+            "required": true,
+            "schema": {
+              "title": "Appointment Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Expected-Instructor-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Expected-Instructor-Id"
+            }
+          },
+          {
+            "description": "Required anti-CSRF marker for provider mutations. The value must be `1`.",
+            "example": "1",
+            "in": "header",
+            "name": "X-CSRF-Protection",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "enum": [
+                "1"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CoachAppointmentRescheduleSearch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoachAppointmentRescheduleOptions"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The requested date is outside the search window."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The appointment could not be found."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The appointment changed or cannot be moved."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Availability could not be fully verified."
+          }
+        },
+        "security": [
+          {
+            "CoachSessionCookie": []
+          }
+        ],
+        "summary": "Find Reschedule Options",
         "tags": [
           "coach"
         ]

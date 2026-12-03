@@ -8,6 +8,7 @@ import {
   InstructorCommandApiError,
 } from "./api/instructorApi.js";
 import type {
+  AppointmentRescheduleSlot,
   AvailabilityDateRange,
   AvailabilityRangeRequest,
   AvailabilityRangeResult,
@@ -25,7 +26,11 @@ import type {
   SchedulingPolicy,
 } from "./api/types.js";
 import { resolveInstructorDataMode } from "./config/dataMode.js";
-import { renderAppointmentEditor, type AppointmentEditorModel } from "./components/AppointmentEditor.js";
+import {
+  renderAppointmentEditor,
+  type AppointmentEditorModel,
+  type AppointmentRescheduleModel,
+} from "./components/AppointmentEditor.js";
 import { renderAvailabilityFinder, renderAvailabilityResults } from "./components/AvailabilityFinder.js";
 import {
   renderBlockerEditor,
@@ -250,7 +255,7 @@ const policyRequestGate = new MonotonicRequestGate();
 const agendaRequestGate = new MonotonicRequestGate();
 const scheduleSnapshotRequestGate = new MonotonicRequestGate();
 const scheduleEditorRequestGate = new MonotonicRequestGate();
-const cancelledAppointmentIds = new Set<string>();
+const inactiveAppointmentIds = new Set<string>();
 const rejectedAppointmentRevisions = new Map<string, number>();
 
 window.addEventListener("pageshow", (event) => {
@@ -378,6 +383,7 @@ function render(): void {
   const body = renderActiveScreen(state.snapshot, now);
   const focused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const alternativesScroll = app.querySelector<HTMLElement>("[data-alternatives-results]")?.scrollTop ?? 0;
+  const appointmentScroll = app.querySelector<HTMLElement>("[data-appointment-scroll]")?.scrollTop ?? 0;
   const modal = state.calendarHandoff && !state.appointmentEditor && !state.blockerEditor
     ? renderCalendarHandoffModal(state.calendarHandoff, instructorApiBaseUrl, window.location.href)
     : "";
@@ -399,7 +405,7 @@ function render(): void {
   `;
   wireEvents();
   wireCalendarHandoffEvents();
-  wireAppointmentEditorEvents(focused?.dataset.appointmentFocus);
+  wireAppointmentEditorEvents(focused?.dataset.appointmentFocus, appointmentScroll);
   wireBlockerEditorEvents();
   wireRequestAlternativesEvents(focused?.dataset.alternativeFocus, alternativesScroll);
   restoreDeliveryFocus();
@@ -1136,7 +1142,7 @@ async function refreshAgenda(
       || parseCommandDate(agenda.today) !== agenda.today
       || typeof agenda.timezone !== "string" || !agenda.timezone
       || !Array.isArray(agenda.items)
-      || agenda.items.some((item) => item.kind === "lesson" && cancelledAppointmentIds.has(item.id))
+      || agenda.items.some((item) => item.kind === "lesson" && item.status === "scheduled" && inactiveAppointmentIds.has(item.id))
     ) {
       state.agenda = { status: "error", timezone: previousTimeZone };
     } else {
@@ -1190,7 +1196,7 @@ async function openAppointmentEditor(appointmentId: string): Promise<void> {
   const selected = scheduleItems(snapshot, date, agenda).find((item): item is EditableAppointment => (
     item.id === appointmentId && isEditableAppointment(item)
   ));
-  if (!selected || cancelledAppointmentIds.has(appointmentId)) return;
+  if (!selected || inactiveAppointmentIds.has(appointmentId)) return;
 
   const token = scheduleEditorRequestGate.next();
   const providerTimeZone = supportedScheduleTimeZone(agendaTimeZone(agenda) ?? snapshot.instructor.timezone);
@@ -1223,7 +1229,7 @@ async function openAppointmentEditor(appointmentId: string): Promise<void> {
   render();
 }
 
-function wireAppointmentEditorEvents(previousFocus?: string): void {
+function wireAppointmentEditorEvents(previousFocus: string | undefined, scrollTop: number): void {
   const dialog = app.querySelector<HTMLElement>("[data-appointment-dialog]");
   const editor = state.appointmentEditor;
   if (!dialog || !editor) return;
@@ -1237,6 +1243,20 @@ function wireAppointmentEditorEvents(previousFocus?: string): void {
   dialog.querySelector("[data-appointment-confirm]")?.addEventListener("click", () => {
     void cancelAppointment();
   });
+  dialog.querySelector("[data-appointment-reschedule]")?.addEventListener("click", () => {
+    if (editor.view.status !== "options") return;
+    const picker: AppointmentRescheduleModel = {
+      requestedDate: "", bounds: null, result: null, step: { status: "searching" },
+    };
+    editor.view = { status: "reschedule", picker };
+    void searchAppointmentReschedule(editor, picker, "");
+  });
+  if (editor.view.status === "reschedule") {
+    const { picker } = editor.view;
+    wireAppointmentRescheduleEvents(dialog, editor, picker);
+    const content = dialog.querySelector<HTMLElement>("[data-appointment-scroll]")!;
+    if (!("slot" in picker.step)) content.scrollTop = scrollTop;
+  }
   dialog.querySelector("[data-appointment-refresh]")?.addEventListener("click", () => {
     state.appointmentEditor = null;
     retrySchedule();
@@ -1258,12 +1278,176 @@ function wireAppointmentEditorEvents(previousFocus?: string): void {
 function closeAppointmentEditor(): void {
   const editor = state.appointmentEditor;
   if (!editor || editor.view.status === "pending") return;
+  const rescheduleStep = editor.view.status === "reschedule" ? editor.view.picker.step.status : null;
+  if (rescheduleStep === "saving") return;
   state.appointmentEditor = null;
+  if (rescheduleStep === "retry-confirm") {
+    retrySchedule();
+    return;
+  }
   render();
   if (state.calendarHandoff) return;
   const pencil = app.querySelector<HTMLButtonElement>(`[data-edit-appointment="${CSS.escape(editor.appointment.id)}"]`);
   if (pencil) pencil.focus({ preventScroll: true });
   else focusSelectedScheduleDate();
+}
+
+function wireAppointmentRescheduleEvents(
+  dialog: HTMLElement,
+  editor: AppointmentEditorModel,
+  picker: AppointmentRescheduleModel,
+): void {
+  const date = dialog.querySelector<HTMLInputElement>("[data-appointment-reschedule-date]");
+  date?.addEventListener("change", () => {
+    if (date.value !== picker.requestedDate) void searchAppointmentReschedule(editor, picker, date.value);
+  });
+  dialog.querySelector("[data-appointment-reschedule-all]")?.addEventListener("click", () => {
+    void searchAppointmentReschedule(editor, picker, "");
+  });
+  dialog.querySelector("[data-appointment-reschedule-retry]")?.addEventListener("click", () => {
+    void searchAppointmentReschedule(editor, picker, picker.requestedDate);
+  });
+  dialog.querySelectorAll<HTMLButtonElement>("[data-appointment-reschedule-slot]").forEach((button) => {
+    button.addEventListener("click", () => {
+      if (picker.step.status !== "ready") return;
+      const slot = picker.result?.slots.find((item) => item.id === button.dataset.appointmentRescheduleSlot);
+      if (!slot) return;
+      picker.step = { status: "confirm", slot };
+      render();
+    });
+  });
+  dialog.querySelector("[data-appointment-reschedule-back]")?.addEventListener("click", () => {
+    if (picker.step.status !== "confirm") return;
+    const slotId = picker.step.slot.id;
+    picker.step = { status: "ready" };
+    render();
+    app.querySelector<HTMLElement>(`[data-appointment-reschedule-slot="${CSS.escape(slotId)}"]`)?.focus();
+  });
+  dialog.querySelector("[data-appointment-reschedule-confirm]")?.addEventListener("click", () => {
+    void rescheduleAppointment(editor, picker);
+  });
+}
+
+function isCurrentAppointmentEditor(editor: AppointmentEditorModel, generation: number): boolean {
+  return isCurrentSignedInGeneration(generation)
+    && state.appointmentEditor === editor
+    && (state.authSession?.coach.instructor_id ?? state.provider?.id) === editor.instructorId;
+}
+
+async function searchAppointmentReschedule(
+  editor: AppointmentEditorModel,
+  picker: AppointmentRescheduleModel,
+  requestedDate: string,
+): Promise<void> {
+  const generation = authGeneration;
+  if (!isCurrentAppointmentEditor(editor, generation)) return;
+  if (requestedDate && picker.bounds && (
+    !parseCommandDate(requestedDate)
+    || requestedDate < picker.bounds.start_date || requestedDate > picker.bounds.end_date
+  )) {
+    picker.requestedDate = requestedDate;
+    picker.step = {
+      status: "retry-search",
+      message: `Choose a date from ${formatShortDate(picker.bounds.start_date)} through ${formatShortDate(picker.bounds.end_date)}.`,
+    };
+    render();
+    return;
+  }
+  const pending = { status: "searching" } as const;
+  picker.requestedDate = requestedDate;
+  picker.step = pending;
+  render();
+  const current = () => isCurrentAppointmentEditor(editor, generation) && picker.step === pending;
+  try {
+    const result = await instructorCommandApi.searchAppointmentReschedule(editor.appointment.id, {
+      expected_revision: editor.appointment.revision,
+      ...(requestedDate ? { requested_date: requestedDate } : {}),
+    }, editor.instructorId);
+    if (!current()) return;
+    if (
+      typeof result?.client_name !== "string" || typeof result.location_address !== "string"
+      || !Number.isSafeInteger(result.duration_mins) || result.duration_mins <= 0
+      || !supportedScheduleTimeZone(result.timezone)
+      || !parseCommandDate(result.start_date) || !parseCommandDate(result.end_date) || result.start_date > result.end_date
+      || !Array.isArray(result.slots)
+      || result.slots.some((slot) => (
+        typeof slot?.id !== "string" || !slot.id || !(Date.parse(slot.start_iso) < Date.parse(slot.end_iso))
+        || (requestedDate && dateKeyInTimeZone(new Date(slot.start_iso), result.timezone) !== requestedDate)
+      ))
+    ) throw new Error("Invalid reschedule options.");
+    if (!requestedDate) picker.bounds = { start_date: result.start_date, end_date: result.end_date };
+    picker.result = result;
+    picker.step = { status: "ready" };
+  } catch (error) {
+    if (!current() || handleAuthFailure(error, undefined, generation) || handleChangedProvider(error, generation)) return;
+    showRescheduleFailure(editor, picker, error);
+  }
+  render();
+}
+
+async function rescheduleAppointment(editor: AppointmentEditorModel, picker: AppointmentRescheduleModel): Promise<void> {
+  const generation = authGeneration;
+  if (!isCurrentAppointmentEditor(editor, generation) || !picker.result
+    || (picker.step.status !== "confirm" && picker.step.status !== "retry-confirm")) return;
+  const { slot } = picker.step;
+  const { appointment, instructorId } = editor;
+  const { timezone } = picker.result;
+  const pending = { status: "saving", slot } as const;
+  picker.step = pending;
+  render();
+  const current = () => isCurrentAppointmentEditor(editor, generation) && picker.step === pending;
+  let replacementDate: string;
+  try {
+    const replacement = await instructorCommandApi.rescheduleAppointment(appointment.id, {
+      expected_revision: appointment.revision, slot_id: slot.id,
+    }, instructorId);
+    if (!current()) return;
+    if (
+      typeof replacement?.appointment_id !== "string" || !replacement.appointment_id || replacement.appointment_id === appointment.id
+      || Date.parse(replacement.start_iso) !== Date.parse(slot.start_iso)
+      || Date.parse(replacement.end_iso) !== Date.parse(slot.end_iso)
+    ) throw new Error("Unexpected reschedule confirmation.");
+    replacementDate = dateKeyInTimeZone(new Date(replacement.start_iso), timezone);
+  } catch (error) {
+    if (!current() || handleAuthFailure(error, undefined, generation) || handleChangedProvider(error, generation)) return;
+    showRescheduleFailure(editor, picker, error, slot);
+    render();
+    return;
+  }
+
+  retireAppointment(appointment, instructorId);
+  state.appointmentEditor = null;
+  if (replacementDate !== activeScheduleDate()) {
+    state.scheduleDate = replacementDate;
+    persistScheduleSelection();
+  }
+  state.toast = "Appointment rescheduled.";
+  await refreshAfterAppointmentChange(generation, "rescheduled");
+}
+
+function showRescheduleFailure(
+  { appointment }: AppointmentEditorModel, picker: AppointmentRescheduleModel, error: unknown, slot?: AppointmentRescheduleSlot,
+): void {
+  if (error instanceof InstructorCommandApiError) {
+    const { code, status } = error;
+    if (code === "APPOINTMENT_STALE" || status === 404) {
+      rejectedAppointmentRevisions.set(appointment.id, appointment.revision);
+      updateCurrentScheduleItems();
+      picker.step = { status: "refresh-schedule", message: "This appointment changed. Refresh Schedule to see its latest details." };
+      return;
+    }
+    if (code === "APPOINTMENT_NOT_RESCHEDULABLE") {
+      picker.step = { status: "refresh-schedule", message: "Only scheduled one-time appointments can be rescheduled. Refresh Schedule to see its current status." };
+      return;
+    }
+    if (code === "RESCHEDULE_OPTION_UNAVAILABLE" || code === "SCHEDULING_CONFLICT") {
+      picker.step = { status: "retry-search", message: "That time is no longer available. Refresh times to choose another." };
+      return;
+    }
+  }
+  picker.step = slot
+    ? { status: "retry-confirm", slot, message: "We couldn’t confirm the move. Retry this exact time or refresh Schedule to check." }
+    : { status: "retry-search", message: "We couldn’t load recommended times. Refresh times to try again." };
 }
 
 async function cancelAppointment(): Promise<void> {
@@ -1275,7 +1459,7 @@ async function cancelAppointment(): Promise<void> {
   editor.view = { status: "pending" };
   render();
   const { appointment, instructorId } = editor;
-  const current = () => isCurrentSignedInGeneration(generation) && state.appointmentEditor === editor;
+  const current = () => isCurrentAppointmentEditor(editor, generation);
   try {
     await instructorCommandApi.cancelAppointment(appointment.id, appointment.revision, instructorId);
   } catch (error) {
@@ -1291,15 +1475,10 @@ async function cancelAppointment(): Promise<void> {
   }
   if (!current()) return;
 
-  recordAppointmentCancellation(appointment.id);
-  const context = state.availabilityContext;
-  if (context?.instructorId === instructorId && context.clientId === appointment.client_id) {
-    context.bookingAttempts.delete(Date.parse(appointment.start_time));
-  }
-  clearAvailability("stale");
+  retireAppointment(appointment, instructorId);
   state.appointmentEditor = null;
   state.toast = "Appointment cancelled.";
-  await refreshAfterAppointmentCancellation(generation);
+  await refreshAfterAppointmentChange(generation, "cancelled");
 }
 
 function appointmentCancellationError(error: unknown): Extract<AppointmentEditorModel["view"], { status: "error" }> {
@@ -1319,7 +1498,7 @@ function appointmentCancellationError(error: unknown): Extract<AppointmentEditor
 
 function currentScheduleItems(items: ScheduleItem[]): ScheduleItem[] {
   return items
-    .filter((item) => item.kind !== "lesson" || !cancelledAppointmentIds.has(item.id))
+    .filter((item) => item.kind !== "lesson" || (item.status !== "rescheduled" && !inactiveAppointmentIds.has(item.id)))
     .map((item) => {
       const rejectedRevision = rejectedAppointmentRevisions.get(item.id);
       if (isEditableAppointment(item) && rejectedRevision !== undefined && item.revision <= rejectedRevision) {
@@ -1339,15 +1518,24 @@ function updateCurrentScheduleItems(): void {
   }
 }
 
-function recordAppointmentCancellation(appointmentId: string): void {
-  cancelledAppointmentIds.add(appointmentId);
+function recordInactiveAppointment(appointmentId: string): void {
+  inactiveAppointmentIds.add(appointmentId);
   if (state.calendarHandoff?.appointmentId === appointmentId) state.calendarHandoff = null;
   updateCurrentScheduleItems();
 }
 
-async function refreshAfterAppointmentCancellation(generation: number): Promise<void> {
+function retireAppointment(appointment: EditableAppointment, instructorId: string): void {
+  recordInactiveAppointment(appointment.id);
+  const context = state.availabilityContext;
+  if (context?.instructorId === instructorId && context.clientId === appointment.client_id) {
+    context.bookingAttempts.delete(Date.parse(appointment.start_time));
+  }
+  clearAvailability("stale");
+}
+
+async function refreshAfterAppointmentChange(generation: number, action: "cancelled" | "rescheduled"): Promise<void> {
   const selection = state.scheduleDate;
-  const persistedMessage = "The appointment was cancelled. Sign in again to see the updated schedule.";
+  const persistedMessage = `The appointment was ${action}. Sign in again to see the updated schedule.`;
   const agenda = refreshAgenda(generation, persistedMessage);
   const snapshotFailure = refreshScheduleSnapshot(generation).then(
     () => false,
@@ -1359,10 +1547,13 @@ async function refreshAfterAppointmentCancellation(generation: number): Promise<
   render();
   if (!state.calendarHandoff) focusSelectedScheduleDate();
 
-  const [agendaRefreshed, snapshotFailed] = await Promise.all([agenda, snapshotFailure]);
+  const find = action === "rescheduled"
+    ? refreshAvailabilityContext(state.availabilityContext, generation, false, persistedMessage)
+    : undefined;
+  const [agendaRefreshed, snapshotFailed] = await Promise.all([agenda, snapshotFailure, find]);
   if (!isCurrentSignedInGeneration(generation) || state.activeScreen !== "today" || state.scheduleDate !== selection) return;
   if (agendaRefreshed === false || snapshotFailed) {
-    state.error = "The appointment was cancelled. Reload the page to get the latest schedule details.";
+    state.error = `The appointment was ${action}. Reload the page to get the latest schedule details.`;
   }
   renderScheduleUpdate();
 }
@@ -2874,6 +3065,7 @@ async function refreshAvailabilityContext(
   context: FinderSearchContext | null,
   generation: number,
   afterPolicySave: boolean,
+  persistedMessage?: string,
 ): Promise<void> {
   const instructorId = state.snapshot?.instructor.id;
   if (!instructorId || !isCurrentSignedInGeneration(generation) || !isProviderSetupComplete()) return;
@@ -2919,7 +3111,7 @@ async function refreshAvailabilityContext(
     state.availabilityResult = result;
     state.availability = { status: "current", message: "" };
   } catch (error) {
-    if (!isCurrent() || handleAuthFailure(error, undefined, generation) || handleChangedProvider(error, generation)) return;
+    if (!isCurrent() || handleAuthFailure(error, persistedMessage, generation) || handleChangedProvider(error, generation)) return;
     if (!handleProviderSetupRequired(error)) {
       state.availability = availabilityRefreshFailed(afterPolicySave);
       if (error instanceof Error && !(error instanceof TypeError)
@@ -2968,10 +3160,12 @@ async function bookSlot(slotId: string, returnFocusKey: string): Promise<void> {
     const ownsAttempt = context.bookingAttempts.get(start) === attempt;
     if (ownsAttempt) context.bookingAttempts.delete(start);
     if (!isCurrentSignedInGeneration(generation)) return;
-    if (booking.appointment_cancelled) {
-      recordAppointmentCancellation(booking.appointment_id);
+    if (booking.appointment_rescheduled || booking.appointment_cancelled) {
+      recordInactiveAppointment(booking.appointment_id);
       if (ownsAttempt && state.availabilityContext === context) {
-        clearAvailability("stale", "The previous booking was cancelled. Refresh safe starts to book it again.");
+        clearAvailability("stale", booking.appointment_rescheduled
+          ? "The previous booking was rescheduled. Check Schedule for the updated appointment. Refresh safe starts to make another booking."
+          : "The previous booking was cancelled. Refresh safe starts to book it again.");
       }
       return;
     }
@@ -2994,7 +3188,7 @@ async function completePersistedAction(
 ): Promise<void> {
   const current = () => (
     isCurrentSignedInGeneration(generation)
-    && (appointmentId === null || !cancelledAppointmentIds.has(appointmentId))
+    && (appointmentId === null || !inactiveAppointmentIds.has(appointmentId))
   );
   if (!current()) return;
   let links = mutationLinks;
@@ -3157,7 +3351,7 @@ function clearProtectedState(): void {
   agendaRequestGate.invalidate();
   scheduleSnapshotRequestGate.invalidate();
   scheduleEditorRequestGate.invalidate();
-  cancelledAppointmentIds.clear();
+  inactiveAppointmentIds.clear();
   rejectedAppointmentRevisions.clear();
   state.authSession = null;
   state.clientInvites = emptyClientInvites();
