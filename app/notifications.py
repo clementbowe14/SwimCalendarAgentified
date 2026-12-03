@@ -43,7 +43,9 @@ def utcnow():
 
 
 KNOWN_RESEND_FAILURES = {"provider_retryable", "provider_permanent", "attempts_exhausted"}
-EDITABLE_RECIPIENT_FAILURES = {"invalid_recipient", "missing_recipient", "recipient_changed"}
+MISSING_RECIPIENT_FAILURES = {"invalid_recipient", "missing_recipient"}
+_EMAIL_UNSUBMITTED = "email_unsubmitted"
+_EMAIL_FINGERPRINT = "email_payload_fingerprint"
 FAILURE_ISSUES = {
     "invalid_recipient": "invalid_address",
     "missing_recipient": "missing_address",
@@ -77,7 +79,8 @@ def _enqueue(session, invite_token, instructor_id, kind, logical_key, context, r
             instructor_id=instructor_id, invite_token=invite_token, request_id=request_id,
             kind=kind, channel=channel, logical_key=logical_key,
             status="queued" if recipient else "skipped", recipient=recipient,
-            template_context=context, next_attempt_at=utcnow() if recipient else None,
+            template_context=_unsubmitted_email_context(context) if channel == "email" else context,
+            next_attempt_at=utcnow() if recipient else None,
             failure_code=None if recipient else ("invalid_recipient" if raw and raw.strip() else "missing_recipient"),
         )
         session.add(event)
@@ -244,13 +247,11 @@ def resend_coach_email_delivery(
         if source_state != "active" or not graph.client_link_valid:
             raise _delivery_conflict()
 
+        if event.status == "queued" and not (_has_email_fingerprint(event) or _email_was_never_submitted(event)):
+            raise _delivery_conflict()
         if event.status in {"queued", "processing", "accepted", "delivered"}:
             return _coach_delivery_response(event, graph, source_state)
-        if (
-            event.status != "failed"
-            or event.failure_code not in KNOWN_RESEND_FAILURES
-            or not _email_recipient_is_current(event, graph)
-        ):
+        if not _can_retry_email(event, graph):
             raise _delivery_conflict()
 
         now = utcnow()
@@ -289,13 +290,9 @@ def correct_coach_email_delivery_contact(
         ):
             raise _delivery_conflict()
 
-        if event.status == "queued" and event.recipient == normalized:
+        if event.status == "queued" and event.recipient == normalized and _email_was_never_submitted(event):
             return _coach_delivery_response(event, graph, source_state)
-        if (
-            event.status != "skipped"
-            or event.attempt_count != 0
-            or event.failure_code not in EDITABLE_RECIPIENT_FAILURES
-        ):
+        if not _can_edit_email_recipient(event):
             raise _delivery_conflict()
 
         now = utcnow()
@@ -308,6 +305,7 @@ def correct_coach_email_delivery_contact(
         event.failure_code = None
         event.provider_message_id = None
         event.updated_at = now
+        event.template_context = _unsubmitted_email_context(_event_context(event))
 
         graph.intake.guardian_email = normalized
         graph.intake.updated_at = datetime.utcnow()
@@ -433,18 +431,11 @@ def _coach_delivery_response(
     from app.api_schemas import CoachEmailDeliveryResponse
 
     active = source_state == "active" and graph.client_link_valid
-    can_resend = (
-        active
-        and event.status == "failed"
-        and event.failure_code in KNOWN_RESEND_FAILURES
-        and _email_recipient_is_current(event, graph)
-    )
+    can_resend = active and _can_retry_email(event, graph)
     can_edit_contact = (
         active
         and graph.intake is not None
-        and event.status == "skipped"
-        and event.attempt_count == 0
-        and event.failure_code in EDITABLE_RECIPIENT_FAILURES
+        and _can_edit_email_recipient(event)
     )
     client_name = (
         graph.lesson_request.client_name
@@ -569,6 +560,53 @@ def _email_recipient_is_current(event: NotificationEventDB, graph: _DeliverySour
     )
 
 
+def _event_context(event: NotificationEventDB) -> dict:
+    return event.template_context if isinstance(event.template_context, dict) else {}
+
+
+def _unsubmitted_email_context(context: dict) -> dict:
+    return {**context, _EMAIL_UNSUBMITTED: True}
+
+
+def _has_email_fingerprint(event: NotificationEventDB) -> bool:
+    fingerprint = _event_context(event).get(_EMAIL_FINGERPRINT)
+    return isinstance(fingerprint, str) and re.fullmatch(r"[0-9a-f]{64}", fingerprint) is not None
+
+
+def _email_was_never_submitted(event: NotificationEventDB) -> bool:
+    context = _event_context(event)
+    if event.attempt_count or event.provider_message_id or _EMAIL_FINGERPRINT in context:
+        return False
+    if context.get(_EMAIL_UNSUBMITTED) is True:
+        return True
+    # Old producers set the first due time before insertion. Manual requeues
+    # and contact corrections wrote the exact same value to due and updated time.
+    return (
+        event.status == "queued"
+        and event.failure_code is None
+        and event.next_attempt_at is not None
+        and event.next_attempt_at <= event.created_at
+        and event.next_attempt_at != event.updated_at
+    )
+
+
+def _can_retry_email(event: NotificationEventDB, graph: _DeliverySourceGraph) -> bool:
+    return (
+        event.status == "failed"
+        and event.failure_code in KNOWN_RESEND_FAILURES
+        and _has_email_fingerprint(event)
+        and _email_recipient_is_current(event, graph)
+    )
+
+
+def _can_edit_email_recipient(event: NotificationEventDB) -> bool:
+    if event.status != "skipped" or event.attempt_count or _EMAIL_FINGERPRINT in _event_context(event):
+        return False
+    if event.failure_code in MISSING_RECIPIENT_FAILURES:
+        return not event.recipient and not event.provider_message_id
+    return event.failure_code == "recipient_changed" and _email_was_never_submitted(event)
+
+
 @dataclass(frozen=True)
 class NotificationMessage:
     kind: str
@@ -602,19 +640,20 @@ class Claim:
 def _bind_email_payload(event: NotificationEventDB, provider: NotificationProvider, message: NotificationMessage) -> str | None:
     if message.channel != "email":
         return None
-    context = event.template_context if isinstance(event.template_context, dict) else {}
-    original = context.get("email_payload_fingerprint")
+    context = _event_context(event)
+    original = context.get(_EMAIL_FINGERPRINT)
     fingerprint_for = getattr(provider, "payload_fingerprint", None)
-    if fingerprint_for is None:
-        return "payload_unverified" if original is not None else None
-    if original is None and (event.attempt_count > 0 or event.failure_code is not None):
+    if fingerprint_for is not None and original is None and not _email_was_never_submitted(event):
         return "payload_unverified"
-
-    fingerprint = fingerprint_for(message)
+    fingerprint = fingerprint_for(message) if fingerprint_for is not None else None
     if original is not None:
         return None if fingerprint == original else "payload_changed"
+
+    submitted_context = {key: value for key, value in context.items() if key != _EMAIL_UNSUBMITTED}
     if fingerprint is not None:
-        event.template_context = {**context, "email_payload_fingerprint": fingerprint}
+        submitted_context[_EMAIL_FINGERPRINT] = fingerprint
+    if submitted_context != context:
+        event.template_context = submitted_context
     return None
 
 
@@ -663,9 +702,13 @@ def claim_due(session_factory, provider, now=None, *, channel: Literal["email", 
                 if event.failure_code == "outcome_unknown":
                     event.status = "failed"
                 else:
+                    unsubmitted = _email_was_never_submitted(event)
                     event.status = "skipped"
-                    first_attempt = event.attempt_count == 0 and event.failure_code is None
-                    event.failure_code = "recipient_changed" if active and first_attempt else "source_inactive"
+                    if active and unsubmitted:
+                        event.failure_code = "recipient_changed"
+                        event.template_context = _unsubmitted_email_context(_event_context(event))
+                    else:
+                        event.failure_code = "source_inactive"
                 event.next_attempt_at = None
                 event.lease_expires_at = None
                 event.attempt_token = None
@@ -678,7 +721,8 @@ def claim_due(session_factory, provider, now=None, *, channel: Literal["email", 
         payload_failure = _bind_email_payload(event, provider, message)
         if payload_failure is not None:
             event.status = "failed"
-            event.failure_code = payload_failure
+            if event.failure_code != "outcome_unknown":
+                event.failure_code = payload_failure
             event.next_attempt_at = None
             event.lease_expires_at = None
             event.attempt_token = None

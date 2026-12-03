@@ -124,8 +124,10 @@ def test_every_email_state_projects_without_internal_fields(
         event.failure_code = failure_code
         event.attempt_count = 0 if status == "skipped" else max(event.attempt_count, 1)
         event.recipient = None if status == "skipped" else "private@example.com"
-        event.provider_message_id = "private-provider-id"
+        event.provider_message_id = None if status == "skipped" else "private-provider-id"
         event.template_context = {**event.template_context, "private": "do not expose"}
+        if can_resend:
+            event.template_context = {**event.template_context, "email_payload_fingerprint": "f" * 64}
         session.commit()
 
     payload = authenticated_api_client.get("/api/coach/email-deliveries").json()[0]
@@ -155,6 +157,7 @@ def test_confirmation_response_and_replay_return_current_email_state(authenticat
         event.failure_code = "provider_retryable"
         event.attempt_count = 5
         event.updated_at = n.utcnow()
+        event.template_context = {**event.template_context, "email_payload_fingerprint": "f" * 64}
         session.commit()
 
     replay = authenticated_api_client.post(
@@ -227,6 +230,7 @@ def test_safe_resend_requeues_same_row_once_and_clears_attempt_state(
         event.attempt_token = "private-attempt"
         event.lease_expires_at = n.utcnow() + timedelta(minutes=1)
         event.next_attempt_at = None
+        event.template_context = {**event.template_context, "email_payload_fingerprint": "f" * 64}
         session.commit()
 
     first = authenticated_api_client.post(
@@ -267,6 +271,7 @@ def test_concurrent_resend_produces_one_queued_mutation(authenticated_api_client
         event.status = "failed"
         event.failure_code = "attempts_exhausted"
         event.attempt_count = 5
+        event.template_context = {**event.template_context, "email_payload_fingerprint": "f" * 64}
         session.commit()
 
     with ThreadPoolExecutor(max_workers=4) as pool:

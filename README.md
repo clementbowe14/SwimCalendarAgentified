@@ -345,9 +345,9 @@ python -m scripts.email_worker
 `--check` validates the worker configuration without sending. `--once` processes
 at most one queued email. The worker passes the event identifier as a [Resend
 idempotency key](https://resend.com/docs/dashboard/emails/idempotency-keys).
-Retries require a fingerprint matching the original email payload. A changed
-or unverifiable payload requires a new delivery. The worker records ambiguous
-results for review and retries explicit temporary failures.
+Retries require a fingerprint matching the original email payload. The
+worker flags changed or unverifiable payloads for review. It preserves
+ambiguity about earlier attempts and retries explicit temporary failures.
 
 Authenticated coaches can explicitly queue invite notifications with
 `POST /api/coach/invites/{invite_token}/notifications` and an `Idempotency-Key`

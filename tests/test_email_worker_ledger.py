@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time, timedelta
+import json
 from threading import Event
 from urllib.parse import parse_qs, urlsplit
 
@@ -252,7 +253,13 @@ def test_contact_changes_cannot_recycle_a_submitted_email_key(authenticated_api_
     instructor = prepare(email="original-client@example.com")
     queued = n.enqueue_invite_for_coach(instructor, INVITE, "stable-provider-key").email_delivery
     path = f"/api/coach/email-deliveries/{queued.id}"
-    provider = Provider("permanent_failure")
+    requests = []
+
+    def respond(request):
+        requests.append((json.loads(request.content)["to"], request.headers["Idempotency-Key"]))
+        return httpx.Response(422)
+
+    provider = _resend_with_transport(respond)
     assert n.process_one(provider, channel="email")
     if contact_changed_after_requeue:
         assert client.post(f"{path}/resend").status_code == 200
@@ -268,9 +275,7 @@ def test_contact_changes_cannot_recycle_a_submitted_email_key(authenticated_api_
     assert delivery["can_edit_contact"] is False
     assert client.put(f"{path}/contact", json={"email": "changed-client@example.com"}).status_code == 409
     assert not n.process_one(provider, channel="email")
-    assert [(message.recipient, key) for message, key in provider.calls] == [
-        ("original-client@example.com", queued.id),
-    ]
+    assert requests == [(["original-client@example.com"], queued.id)]
 
 
 @pytest.mark.parametrize("status", [422, 429])
@@ -313,35 +318,90 @@ def test_resend_retries_keep_the_exact_submitted_payload(authenticated_api_clien
         assert len(requests) == 2 and requests[0] == requests[1]
 
 
-@pytest.mark.parametrize("manual", [False, True])
-def test_resend_cannot_retry_an_old_attempt_without_a_fingerprint(authenticated_api_client, manual):
+@pytest.mark.parametrize("history", ["automatic", "manual", "manual_contact_changed", "uncertain"])
+def test_resend_cannot_retry_an_old_attempt_without_a_fingerprint(authenticated_api_client, history):
     client = authenticated_api_client
     instructor = prepare()
     queued = n.enqueue_invite_for_coach(instructor, INVITE, "old-mail-payload").email_delivery
-    legacy = Provider("permanent_failure" if manual else "retryable_failure")
+    manual = history.startswith("manual")
+    outcome = "unknown" if history == "uncertain" else "permanent_failure" if manual else "retryable_failure"
+    legacy = Provider(outcome)
     assert n.process_one(legacy, channel="email")
     path = f"/api/coach/email-deliveries/{queued.id}"
+    [delivery] = client.get("/api/coach/email-deliveries").json()
+    assert delivery["can_resend"] is False
+    if history == "uncertain":
+        assert delivery["issue"] == "delivery_uncertain"
     if manual:
-        assert client.post(f"{path}/resend").status_code == 200
-    with db.SessionLocal() as session:
+        assert client.post(f"{path}/resend").status_code == 409
+    with db.SessionLocal.begin() as session:
         event = session.get(NotificationEventDB, queued.id)
+        if manual:
+            # The legacy manual requeue reset all attempt fields and used one timestamp.
+            event.status = "queued"
+            event.attempt_count = 0
+            event.failure_code = None
+            event.next_attempt_at = event.updated_at = n.utcnow()
         retry_at = event.next_attempt_at
         assert retry_at is not None
         assert "email_payload_fingerprint" not in event.template_context
+        assert "email_unsubmitted" not in event.template_context
+    if history == "manual_contact_changed":
+        prepare(email="replacement@example.com")
 
     def reject_send(_request):
         pytest.fail("The unverified email reached transport.")
 
-    provider = ResendEmailProvider(
-        api_key="re_synthetic", from_email="Migrated Studio <studio@example.com>",
-        transport=httpx.MockTransport(reject_send),
-    )
+    provider = _resend_with_transport(reject_send)
     assert not n.process_one(provider, now=retry_at, channel="email")
     with db.SessionLocal() as session:
         event = session.get(NotificationEventDB, queued.id)
-        assert (event.status, event.failure_code) == ("failed", "payload_unverified")
+        expected = {
+            "uncertain": ("failed", "outcome_unknown"),
+            "manual_contact_changed": ("skipped", "source_inactive"),
+        }.get(history, ("failed", "payload_unverified"))
+        assert (event.status, event.failure_code) == expected
+    if history == "uncertain":
+        [delivery] = client.get("/api/coach/email-deliveries").json()
+        assert delivery["issue"] == "delivery_uncertain"
     assert client.post(f"{path}/resend").status_code == 409
     assert client.put(f"{path}/contact", json={"email": "replacement@example.com"}).status_code == 409
+
+
+@pytest.mark.parametrize("address_changed", [False, True])
+def test_legacy_email_with_original_queue_state_can_send(authenticated_api_client, address_changed):
+    client = authenticated_api_client
+    instructor = prepare()
+    queued = n.enqueue_invite_for_coach(instructor, INVITE, "untouched-mail").email_delivery
+    with db.SessionLocal.begin() as session:
+        event = session.get(NotificationEventDB, queued.id)
+        event.template_context = {
+            key: value for key, value in event.template_context.items() if key != "email_unsubmitted"
+        }
+    sent = []
+
+    def respond(request):
+        sent.append((json.loads(request.content)["to"], request.headers["Idempotency-Key"]))
+        return httpx.Response(200, json={"id": "432a39b5-c783-4136-a673-c2dd33bdd205"})
+
+    provider = _resend_with_transport(respond)
+    recipient = "guardian@example.com"
+    if address_changed:
+        recipient = "replacement@example.com"
+        prepare(email=recipient)
+        assert not n.process_one(provider, channel="email")
+        assert not sent
+        path = f"/api/coach/email-deliveries/{queued.id}/contact"
+        assert client.put(path, json={"email": recipient}).status_code == 200
+    assert n.process_one(provider, channel="email")
+    assert sent == [([recipient], queued.id)]
+
+
+def _resend_with_transport(handler):
+    return ResendEmailProvider(
+        api_key="re_synthetic", from_email="Studio <studio@example.com>",
+        transport=httpx.MockTransport(handler),
+    )
 
 
 def test_changed_confirmation_contact_can_be_corrected_before_the_first_attempt(authenticated_api_client):
