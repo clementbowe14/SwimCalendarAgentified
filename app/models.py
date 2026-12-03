@@ -482,6 +482,15 @@ class AppointmentDB(Base):
         ),
         UniqueConstraint("replaces_appointment_id", name="uq_appointments_replaces"),
         UniqueConstraint("id", "instructor_id", name="uq_appointments_id_instructor_id"),
+        ForeignKeyConstraint(
+            ["client_profile_id", "instructor_id"], ["clients.id", "clients.instructor_id"],
+            name="fk_appointments_client_profile_tenant",
+        ),
+        CheckConstraint(
+            "client_profile_id IS NULL OR (request_id IS NULL AND event_type = 'lesson' "
+            "AND client_id IS NOT NULL AND client_profile_id = client_id)",
+            name="ck_appointments_client_profile",
+        ),
         CheckConstraint(
             "blocker_kind IS NULL OR blocker_kind IN ('break', 'personal', 'unavailable')",
             name="ck_appointments_blocker_kind",
@@ -532,6 +541,7 @@ class AppointmentDB(Base):
     calendar_uid = Column(String, nullable=False, unique=True, default=lambda: str(uuid4()), server_default=text("gen_random_uuid()::text"))
     instructor_id = Column(String, ForeignKey('instructors.id'), nullable=False)
     client_id = Column(String, nullable=True)
+    client_profile_id = Column(String, nullable=True)
     request_id = Column(String, ForeignKey("lesson_requests.id"), nullable=True)
     replaces_appointment_id = Column(String, ForeignKey("appointments.id", name="fk_appointments_replaces"))
     title = Column(String, nullable=False)

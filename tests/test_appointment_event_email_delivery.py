@@ -11,12 +11,12 @@ from sqlalchemy import event
 
 from app import coach_rescheduling, db, notifications, timezones
 from app.email_templates import render_email
-from app.models import ClientDB, InstructorDB, InviteTokenDB, LessonRequestDB
+from app.models import AppointmentDB, ClientDB, InstructorDB, InviteTokenDB, LessonRequestDB
 from app.resend_email import ResendEmailProvider
 from tests.test_appointment_event_emails import _cancel, _events
 from tests.test_coach_appointment_cancellation import _appointment_state, _test_appointment
 from tests.test_coach_appointment_rescheduling import _confirmed, _move, _options
-from tests.test_one_time_booking_scope import INVITE, INVITE_PATH
+from tests.test_one_time_booking_scope import INVITE, INVITE_PATH, _one_time_slot
 
 
 def test_email_worker_sends_each_committed_change_once(authenticated_api_client):
@@ -69,6 +69,44 @@ def test_cancellation_renderer_omits_calendar_details_even_if_present():
     assert email.subject == "Appointment cancelled"
     assert "https://" not in email.text
     assert email.ics is None
+
+
+@pytest.mark.parametrize("saved_client", [False, True])
+def test_only_an_explicit_direct_client_selection_can_receive_email(authenticated_api_client, saved_client):
+    client = authenticated_api_client
+    profile_id = "client_sofia"
+    email = "saved-profile@example.com"
+    with db.SessionLocal.begin() as session:
+        session.get(ClientDB, profile_id).email = email
+    slot = _one_time_slot(client)
+    payload = {
+        "client_name": "Sofia",
+        "client_address": "820 Lakeview Dr, Austin, TX",
+        "start_time": slot["start_iso"],
+        "duration_mins": 45,
+        "idempotency_key": "direct-recipient-provenance",
+    }
+    if saved_client:
+        payload["client_id"] = profile_id
+    booking = client.post("/api/coach/bookings", json=payload)
+    assert booking.status_code == 200, booking.text
+    appointment_id = booking.json()["appointment_id"]
+    with db.SessionLocal() as session:
+        appointment = session.get(AppointmentDB, appointment_id)
+        assert appointment.client_id == profile_id
+        assert appointment.client_profile_id == (profile_id if saved_client else None)
+
+    assert _cancel(client, appointment_id).status_code == 204
+    provider, sent = _fake_sender()
+    assert notifications.process_one(provider, channel="email") is saved_client
+    cancellation, = _events("cancelled")
+    if saved_client:
+        assert [(key, message["to"]) for key, message in sent] == [(cancellation.id, [email])]
+    else:
+        assert not sent and cancellation.recipient is None
+        assert (cancellation.status, cancellation.failure_code) == ("skipped", "missing_recipient")
+        [delivery] = client.get("/api/coach/email-deliveries").json()
+        assert not delivery["can_edit_contact"]
 
 
 def test_ambiguous_provider_failure_preserves_the_saved_reschedule(authenticated_api_client):
@@ -245,7 +283,7 @@ def _direct_appointment() -> str:
     with db.SessionLocal.begin() as session:
         session.get(ClientDB, "client_alice").email = "client-contact@example.com"
         session.get(InstructorDB, "inst_001").service_name = "On-site training"
-        session.add(_test_appointment(appointment_id))
+        session.add(_test_appointment(appointment_id, client_profile_id="client_alice"))
     return appointment_id
 
 

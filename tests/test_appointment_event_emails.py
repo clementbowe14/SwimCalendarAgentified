@@ -2,11 +2,15 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from urllib.parse import parse_qs, urlsplit
 
+from alembic import command
+from alembic.config import Config
 from icalendar import Calendar
 import pytest
+from sqlalchemy import text
 
 from app import coach_appointments, coach_rescheduling, db, notifications, timezones
 from app.models import AppointmentDB, ClientDB, InstructorDB, NotificationEventDB
+from tests.db_test_utils import TEST_DATABASE_URL
 from tests.test_coach_appointment_cancellation import _appointment_state, _test_appointment
 from tests.test_coach_appointment_rescheduling import _confirmed, _move, _options
 
@@ -106,7 +110,7 @@ def test_conflict_enqueues_nothing_and_concurrent_replays_enqueue_once(authentic
 def test_direct_cancellation_can_correct_a_missing_client_email(authenticated_api_client):
     client = authenticated_api_client
     with db.SessionLocal.begin() as session:
-        session.add(_test_appointment("direct_email_cancel"))
+        session.add(_test_appointment("direct_email_cancel", client_profile_id="client_alice"))
         session.get(InstructorDB, "inst_001").service_name = None
     cancelled = _cancel(client, "direct_email_cancel")
     assert cancelled.status_code == 204, cancelled.text
@@ -129,6 +133,29 @@ def test_direct_cancellation_can_correct_a_missing_client_email(authenticated_ap
     replay, = _events("cancelled")
     assert replay.id == row.id
     assert replay.recipient == payload["email"]
+
+
+def test_downgrade_keeps_earlier_email_and_refuses_to_drop_appointment_email(authenticated_api_client, monkeypatch):
+    client = authenticated_api_client
+    original_id, _, _ = _confirmed(client)
+    confirmation_ids = {event.id for event in _events("confirmation")}
+    assert confirmation_ids
+    monkeypatch.setenv("SWIM_DATABASE_URL", TEST_DATABASE_URL)
+    config = Config("alembic.ini")
+    command.downgrade(config, "20261203_0024")
+    with db.engine.connect() as connection:
+        assert set(connection.execute(text("SELECT id FROM notification_events")).scalars()) == confirmation_ids
+    command.upgrade(config, "20261203_0025")
+
+    assert _cancel(client, original_id).status_code == 204
+    cancelled, = _events("cancelled")
+    assert cancelled.status == "queued"
+    with pytest.raises(RuntimeError, match="Cannot downgrade after saving appointment change emails"):
+        command.downgrade(config, "20261203_0024")
+    after, = _events("cancelled")
+    assert (after.id, after.status) == (cancelled.id, "queued")
+    assert {event.id for event in _events("confirmation")} == confirmation_ids
+    assert _appointment_state(original_id)["status"] == "cancelled"
 
 
 def _cancel(client, appointment_id, *, revision=1):

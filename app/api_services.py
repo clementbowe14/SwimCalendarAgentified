@@ -1311,7 +1311,8 @@ def book_coach_lesson(
                     instructor_id=instructor_id, client_id=client_id, title=f"Lesson with {client_name}",
                     start_time=start_storage, end_time=start_storage + _duration_delta(request.duration_mins),
                     location_address=location.address, lat=location.lat, lng=location.lng,
-                    idempotency_key=request.idempotency_key, match_location=request.client_id is not None, session=session,
+                    idempotency_key=request.idempotency_key, client_profile_id=request.client_id,
+                    match_location=request.client_id is not None, session=session,
                 )
     except (
         AvailabilitySearchBudgetExceeded, CalendarAvailabilityUnavailable, ExternalCalendarUnavailable,

@@ -475,7 +475,7 @@ def _load_source_graph(
     if event.appointment_id is not None:
         original = next((item for item in appointments if item.id == event.appointment_id), None)
         if event.request_id is None and original is not None:
-            client_id = original.client_id
+            client_id = original.client_profile_id
         elif request_client_id is not None and original is not None and original.client_id != request_client_id:
             client_link_valid = False
         elif request_client_id is None and invite_client_id is not None:
@@ -616,6 +616,7 @@ def _appointment_change_source_is_active(
         and not replacement.is_break and replacement.cancelled_at is None
         and timezones.storage_to_aware_utc(replacement.end_time) > now
         and replacement.client_id == original.client_id
+        and replacement.client_profile_id == original.client_profile_id
         and _appointment_snapshot_matches(event, replacement)
     )
 

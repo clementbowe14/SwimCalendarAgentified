@@ -443,7 +443,7 @@ def _seed_sample_appointments(session, instructor: InstructorDB) -> None:
     appointment_columns = {
         column["name"] for column in inspect(session.get_bind()).get_columns("appointments")
     }
-    if {"blocker_kind", "revision"}.issubset(appointment_columns):
+    if "client_profile_id" in appointment_columns:
         session.add_all(
             [
                 AppointmentDB(
@@ -487,15 +487,18 @@ def _seed_sample_appointments(session, instructor: InstructorDB) -> None:
             ]
         )
     else:
+        has_blockers = "blocker_kind" in appointment_columns
+        blocker_column = ", blocker_kind" if has_blockers else ""
+        blocker_value = ", CASE WHEN :is_break THEN 'break' ELSE NULL END" if has_blockers else ""
         session.execute(
             text(
-                """
+                f"""
                 INSERT INTO appointments (
                     id, instructor_id, client_id, title, start_time, end_time,
-                    location_address, lat, lng, is_break, event_type, status
+                    location_address, lat, lng, is_break, event_type, status{blocker_column}
                 ) VALUES (
                     :id, 'inst_001', :client_id, :title, :start_time, :end_time,
-                    :location_address, :lat, :lng, :is_break, :event_type, 'scheduled'
+                    :location_address, :lat, :lng, :is_break, :event_type, 'scheduled'{blocker_value}
                 )
                 """
             ),
@@ -514,7 +517,7 @@ def _seed_sample_appointments(session, instructor: InstructorDB) -> None:
                 },
                 {
                     "id": "app_break_1",
-                    "client_id": "instructor_break",
+                    "client_id": None if has_blockers else "instructor_break",
                     "title": "Lunch Break",
                     "start_time": app2_start,
                     "end_time": app2_start + datetime.timedelta(hours=1),
@@ -1312,6 +1315,7 @@ def save_appointment(
     lng: float,
     *,
     idempotency_key: Optional[str] = None,
+    client_profile_id: str | None = None,
     event_type: str = "lesson",
     status: str = "scheduled",
     request_id: Optional[str] = None,
@@ -1369,6 +1373,7 @@ def save_appointment(
             id=app_id,
             instructor_id=instructor_id,
             client_id=None if event_type == "block" else client_id,
+            client_profile_id=client_profile_id,
             request_id=None if event_type == "block" else request_id,
             title=title,
             start_time=start_time,
