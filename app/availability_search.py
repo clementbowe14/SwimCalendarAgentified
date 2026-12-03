@@ -114,6 +114,17 @@ class _BoundedRouting(BaseRoutingProvider):
     def geocode(self, address: str) -> tuple[float, float]:
         return self._call(lambda: self.provider.geocode(address))
 
+    def get_distance_and_travel_time(
+        self,
+        origin_coords: tuple[float, float],
+        dest_coords: tuple[float, float],
+        departure_time: datetime | None = None,
+        traffic_mode: str = "none",
+    ) -> tuple[float, int]:
+        return self._call(lambda: self.provider.get_distance_and_travel_time(
+            origin_coords, dest_coords, departure_time=departure_time, traffic_mode=traffic_mode,
+        ))
+
     def estimate_route(
         self,
         origin_coords: tuple[float, float],
