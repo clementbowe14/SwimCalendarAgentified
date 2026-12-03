@@ -33,6 +33,17 @@ test("uncertain queued and failed states say the email may have sent and never i
   assert.match(failed.detail, /do not resend/i);
 });
 
+test("pending invite email reflects an inactive source and retains ambiguous delivery status", () => {
+  const inactive = { kind: "invite", source_state: "invite_inactive" } as const;
+  assert.equal(emailDeliveryPresentation(delivery({ ...inactive, status: "queued" })).label, "Invite inactive");
+  assert.equal(emailDeliveryPresentation(delivery({ ...inactive, status: "processing" })).label, "Invite inactive");
+  assert.equal(emailDeliveryPresentation(delivery({ ...inactive, status: "accepted" })).label, "Accepted by email service");
+  assert.equal(
+    emailDeliveryPresentation(delivery({ ...inactive, status: "queued", issue: "delivery_uncertain" })).label,
+    "Delivery status uncertain",
+  );
+});
+
 test("temporary failure only promises a safe resend when the server permits one", () => {
   const failed = delivery({ issue: "temporary_failure" });
   assert.doesNotMatch(emailDeliveryPresentation(failed).detail, /safely queued again/i);

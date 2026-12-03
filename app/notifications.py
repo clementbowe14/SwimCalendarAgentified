@@ -48,6 +48,7 @@ MISSING_RECIPIENT_FAILURES = {"invalid_recipient", "missing_recipient"}
 _EMAIL_UNSUBMITTED = "email_unsubmitted"
 _EMAIL_FINGERPRINT = "email_payload_fingerprint"
 _INVITE_RECIPIENT_CLIENT_ID = "invite_recipient_client_id"
+_INVITE_RECIPIENT_CLIENT_REVISION = "invite_recipient_client_revision"
 FAILURE_ISSUES = {
     "invalid_recipient": "invalid_address",
     "missing_recipient": "missing_address",
@@ -71,13 +72,22 @@ def _email_recipient(raw: str | None) -> str | None:
 
 def _enqueue_email(
     session, invite_token, instructor_id, kind, logical_key, context, request_id=None,
-    *, invite_client: ClientDB | None = None,
+    *, invite_client_id: str | None = None,
 ):
     intake = session.query(InviteIntakeDB).filter_by(invite_token=invite_token).first()
     raw = intake.guardian_email if intake is not None else None
-    if intake is None and invite_client is not None:
+    if intake is None and invite_client_id is not None:
+        invite_client = session.query(ClientDB).filter_by(
+            id=invite_client_id, instructor_id=instructor_id, status="active",
+        ).one_or_none()
+        if invite_client is None:
+            raise InviteNotFound()
         raw = invite_client.email
-        context = {**context, _INVITE_RECIPIENT_CLIENT_ID: invite_client.id}
+        context = {
+            **context,
+            _INVITE_RECIPIENT_CLIENT_ID: invite_client.id,
+            _INVITE_RECIPIENT_CLIENT_REVISION: invite_client.revision,
+        }
     recipient = _email_recipient(raw)
     event = NotificationEventDB(
         instructor_id=instructor_id, invite_token=invite_token, request_id=request_id,
@@ -238,16 +248,9 @@ def enqueue_invite_for_coach(instructor_id, invite_token, idempotency_key):
         if events and any(e.invite_token != invite_token for e in events):
             raise IdempotencyConflict()
         if not events:
-            invite_client = None
-            if invite.client_id is not None:
-                invite_client = session.query(ClientDB).filter_by(
-                    id=invite.client_id, instructor_id=instructor_id, status="active",
-                ).one_or_none()
-                if invite_client is None:
-                    raise InviteNotFound()
             events = [_enqueue_email(
                 session, invite_token, instructor_id, "invite", logical_key, _invite_context(invite_token, provider),
-                invite_client=invite_client,
+                invite_client_id=invite.client_id,
             )]
         result = CoachInviteNotificationResult(
             notifications=_email_statuses(events),
@@ -360,9 +363,8 @@ def correct_coach_email_delivery_contact(
 
         event.recipient = normalized
         _requeue_email(event)
-        event.template_context = _unsubmitted_email_context(_event_context(event))
-
-        uses_saved_client = _INVITE_RECIPIENT_CLIENT_ID in _event_context(event)
+        context = _unsubmitted_email_context(_event_context(event))
+        uses_saved_client = _INVITE_RECIPIENT_CLIENT_ID in context
         if graph.intake is not None and not uses_saved_client:
             graph.intake.guardian_email = normalized
             graph.intake.updated_at = datetime.utcnow()
@@ -370,10 +372,13 @@ def correct_coach_email_delivery_contact(
             graph.lesson_request.client_email = normalized
             graph.lesson_request.updated_at = datetime.utcnow()
         if graph.client is not None:
-            if uses_saved_client and graph.client.email != normalized:
+            if graph.client.email != normalized:
                 graph.client.revision += 1
             graph.client.email = normalized
             graph.client.updated_at = datetime.utcnow()
+            if uses_saved_client:
+                context[_INVITE_RECIPIENT_CLIENT_REVISION] = graph.client.revision
+        event.template_context = context
 
         session.flush()
         response = _coach_delivery_response(event, graph, source_state)
@@ -603,10 +608,13 @@ def _source_state(
             or invite.revoked_at is not None
             or invite.expires_at <= timezones.to_utc_storage(now)
             or client_email_link(context.get("invite_url"), token_field="invite_token") is None
-            or (invite.client_id is not None and (graph.client is None or graph.client.status != "active"))
             or (
                 _INVITE_RECIPIENT_CLIENT_ID in context
-                and invite.client_id != context[_INVITE_RECIPIENT_CLIENT_ID]
+                and (
+                    graph.client is None
+                    or graph.client.id != context[_INVITE_RECIPIENT_CLIENT_ID]
+                    or graph.client.status != "active"
+                )
             )
         ):
             return "invite_inactive"
@@ -659,10 +667,11 @@ def _appointment_snapshot_matches(event: NotificationEventDB, appointment: Appoi
 
 
 def _delivery_contact_is_editable(event: NotificationEventDB, graph: _DeliverySourceGraph) -> bool:
-    return graph.intake is not None or (
-        graph.client is not None
-        and (event.appointment_id is not None or _INVITE_RECIPIENT_CLIENT_ID in _event_context(event))
-    )
+    context = _event_context(event)
+    if _INVITE_RECIPIENT_CLIENT_ID in context:
+        # A queued invite cannot use contact recovery to overwrite a newer profile.
+        return graph.client is not None and graph.client.revision == context.get(_INVITE_RECIPIENT_CLIENT_REVISION)
+    return graph.intake is not None or (event.appointment_id is not None and graph.client is not None)
 
 
 def _confirmation_source_is_active(

@@ -228,6 +228,33 @@ test("emails a saved client's invite with one retry key and shows actual deliver
   expect(new Set(keys).size).toBe(1);
 });
 
+test("shows late invite email recovery in Requests after leaving Clients", async ({ page }) => {
+  await page.clock.setFixedTime(now);
+  const saved = invite("saved-missing-address", { client_id: client.id, client_name: client.name });
+  const pending = deferred();
+  await mockProvider(page, async (route) => {
+    if (route.request().method() === "GET") return route.fulfill({ json: { invites: [saved] } });
+    await pending.promise;
+    return route.fulfill({ status: 202, json: { email_delivery: {
+      id: "late-invite", kind: "invite", status: "skipped", updated_at: now.toISOString(),
+      client_id: client.id, client_name: client.name, issue: "missing_address",
+      source_state: "active", can_resend: false, can_edit_contact: true,
+    } } });
+  });
+  await page.goto("/");
+  await openClients(page);
+  const row = inviteRow(page, client.name);
+  await row.getByRole("button", { name: "Email invite" }).click();
+  await expect(row.getByRole("status")).toContainText("Queuing invite email");
+  await page.getByRole("button", { name: "Requests", exact: true }).click();
+  const delivery = page.getByRole("region", { name: "Email delivery" })
+    .getByRole("article", { name: client.name });
+  await expect(delivery).toHaveCount(0);
+  pending.release();
+  await expect(delivery).toContainText("Not sent");
+  await expect(delivery.getByLabel("Corrected email address")).toBeVisible();
+});
+
 test("a missing share origin leaves existing invites revocable", async ({ page }) => {
   await page.clock.setFixedTime(now);
   const existing = invite("no-origin", { client_name: "Existing invite", share_url: null });

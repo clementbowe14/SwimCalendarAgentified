@@ -369,7 +369,8 @@ In **Clients**, providers can use **Email invite** on an active link for a saved
 client. The API uses the saved client's email before intake and the invite's
 intake email when intake exists. Use **Copy link** to share a new-client invite.
 Missing and invalid saved-client addresses can be corrected under **Requests**
-in **Email delivery**.
+in **Email delivery**. If the profile has since changed, use its current
+contact details to create a fresh invitation.
 
 Set `SWIM_CLIENT_INVITE_ORIGIN` to the trusted HTTPS origin of the client app
 (for example `https://lessons.example.com`). Invitation records snapshot a link

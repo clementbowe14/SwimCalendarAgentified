@@ -983,12 +983,16 @@ async function emailClientInvite(invite: ClientInvite): Promise<void> {
 
   try {
     const delivery = await request;
-    if (!isCurrent()) return;
+    if (!isCurrentSignedInGeneration(generation) || state.snapshot?.instructor.id !== instructorId) return;
     if (delivery) {
       patchEmailDeliveries([delivery]);
-      const { label } = emailDeliveryPresentation(delivery);
+      if (state.activeScreen === "requests") render();
+    }
+    if (!isCurrent()) return;
+    if (delivery) {
+      const { label, tone } = emailDeliveryPresentation(delivery);
       view.feedback = {
-        kind: delivery.status === "failed" || delivery.status === "skipped" ? "alert" : "status",
+        kind: tone === "warning" || tone === "danger" ? "alert" : "status",
         text: `${label}. ${delivery.can_edit_contact ? "Update the email address in Requests." : "See Email delivery in Requests."}`,
         inviteId: invite.id,
       };

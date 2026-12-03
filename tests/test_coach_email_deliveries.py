@@ -534,7 +534,12 @@ def test_saved_client_invite_before_intake_rechecks_profile_at_dispatch(authenti
             client.deactivated_at = datetime.utcnow()
         elif change == "address_changed":
             client.email = "updated.contact@example.com"
+            client.revision += 1
         assert session.query(InviteIntakeDB).filter_by(invite_token=token).count() == 0
+
+    if change == "deactivated":
+        replay = authenticated_api_client.post(path, headers=headers).json()["email_delivery"]
+        assert (replay["status"], replay["source_state"]) == ("queued", "invite_inactive")
 
     provider = Provider()
     assert n.process_one(provider) is (change is None)
@@ -546,7 +551,7 @@ def test_saved_client_invite_before_intake_rechecks_profile_at_dispatch(authenti
         assert not provider.calls
         state = authenticated_api_client.get("/api/coach/email-deliveries").json()[0]
         assert state["status"] == "skipped"
-        assert state["can_edit_contact"] is (change == "address_changed")
+        assert state["can_edit_contact"] is False
         if change == "deactivated":
             assert state["source_state"] == "invite_inactive"
             assert authenticated_api_client.post(path, headers={"Idempotency-Key": "fresh"}).status_code == 404
@@ -569,12 +574,58 @@ def test_saved_client_invite_recovers_address_on_profile_without_intake(authenti
     )
     assert corrected.status_code == 200, corrected.text
     assert corrected.json()["status"] == "queued"
+    replay = authenticated_api_client.put(
+        f"/api/coach/email-deliveries/{delivery['id']}/contact", json={"email": "repaired@example.com"},
+    )
+    assert replay.status_code == 200, replay.text
+    assert replay.json() == corrected.json()
     provider = Provider()
     assert n.process_one(provider)
     assert [message.recipient for message, _ in provider.calls] == ["repaired@example.com"]
     with db.SessionLocal() as session:
         assert session.get(ClientDB, "client_sofia").email == "repaired@example.com"
         assert session.query(InviteIntakeDB).filter_by(invite_token=token).count() == 0
+
+
+def test_saved_invite_recovery_cannot_overwrite_email_saved_at_intake(authenticated_api_client):
+    from tests.test_client_invite_completion import _complete, _provider_location
+
+    api = authenticated_api_client
+    token = _create_saved_client_invite(api, None)
+    queued = api.post(f"/api/coach/invites/{token}/notifications", headers={"Idempotency-Key": "stale-contact"})
+    assert queued.status_code == 202, queued.text
+    delivery = queued.json()["email_delivery"]
+    assert (delivery["status"], delivery["can_edit_contact"]) == ("skipped", True)
+
+    updated_email = "intake.contact@example.com"
+    completed = _complete(api, token, _provider_location() | {"email": updated_email})
+    assert completed.status_code == 200, completed.text
+    stale = api.put(
+        f"/api/coach/email-deliveries/{delivery['id']}/contact", json={"email": "stale.address@example.com"},
+    )
+    assert stale.status_code == 409, stale.text
+    current = api.get("/api/coach/email-deliveries").json()[0]
+    assert (current["status"], current["can_edit_contact"]) == ("skipped", False)
+    with db.SessionLocal() as session:
+        assert session.get(ClientDB, "client_sofia").email == updated_email
+        assert session.get(NotificationEventDB, delivery["id"]).recipient is None
+    provider = Provider()
+    assert not n.process_one(provider)
+    assert not provider.calls
+
+
+def test_intake_invite_retains_delivery_when_its_linked_profile_is_deactivated(authenticated_api_client):
+    delivery_id = _enqueue_invite_email(authenticated_api_client, "intake-recipient")
+    with db.SessionLocal.begin() as session:
+        client = session.get(ClientDB, "client_sofia")
+        client.status = "deactivated"
+        client.deactivated_at = datetime.utcnow()
+
+    provider = Provider()
+    assert n.process_one(provider)
+    assert [message.recipient for message, _ in provider.calls] == ["guardian@example.com"]
+    with db.SessionLocal() as session:
+        assert session.get(NotificationEventDB, delivery_id).status == "accepted"
 
 
 def _create_saved_client_invite(authenticated_api_client, email: str | None) -> str:

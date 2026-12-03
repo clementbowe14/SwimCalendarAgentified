@@ -14,6 +14,13 @@ export function emailDeliveryPresentation(delivery: CoachEmailDelivery): EmailDe
       tone: "warning",
     };
   }
+  if (delivery.source_state === "invite_inactive" && (delivery.status === "queued" || delivery.status === "processing")) {
+    return {
+      label: "Invite inactive",
+      detail: "Refresh delivery status to check for an earlier send.",
+      tone: "warning",
+    };
+  }
   if (delivery.status === "queued") {
     return {
       label: "Queued to send",
