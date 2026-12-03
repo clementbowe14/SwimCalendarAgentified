@@ -89,21 +89,34 @@ def _database_url_is_valid(value: str) -> bool:
             return False
         if url.port is not None and not 1 <= url.port <= 65535:
             return False
+        host_values = url.normalized_query.get("host", ())
+        embedded_ports = (
+            endpoint.rsplit(":", 1)[1]
+            for hosts in host_values
+            for endpoint in hosts.split(",")
+            if (endpoint.count(":") == 1 and (len(host_values) > 1 or not endpoint.startswith("/")))
+            or (endpoint.startswith("[") and "]:" in endpoint)
+        )
+        # Check explicit query ports before SQLAlchemy converts zero to a blank entry.
+        if not all(_ports_are_valid(ports) for ports in (*url.normalized_query.get("port", ()), *embedded_ports)):
+            return False
         dialect = url.get_dialect()
         if dialect.is_async:
             return False
         dialect.import_dbapi()
         _, parameters = dialect().create_connect_args(url)
         port = parameters.get("port")
-        if port is not None:
-            # Libpq allows blank entries to use the default port for individual hosts.
-            return all(
-                not entry or (entry.isascii() and entry.isdecimal() and 1 <= int(entry) <= 65535)
-                for entry in str(port).split(",")
-            )
+        return port is None or _ports_are_valid(str(port))
     except (ArgumentError, ImportError, ValueError):
         return False
-    return True
+
+
+def _ports_are_valid(ports: str) -> bool:
+    # Libpq allows blank entries to use the default port for individual hosts.
+    return all(
+        not port or (port.isascii() and port.isdecimal() and 1 <= int(port) <= 65535)
+        for port in ports.split(",")
+    )
 
 
 def _validate_send_environment() -> None:

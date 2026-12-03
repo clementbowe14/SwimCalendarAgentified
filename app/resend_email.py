@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from base64 import b64encode
+from hashlib import sha256
+import json
 import re
 from typing import TYPE_CHECKING
 
@@ -56,18 +58,10 @@ class ResendEmailProvider:
         self._from_email = from_email
         self._transport = transport
 
-    def send(self, message: NotificationMessage, idempotency_key: str) -> ProviderResult:
+    def _payload(self, message: NotificationMessage) -> bytes:
         from app.email_templates import render_email
-        from app.notifications import ProviderResult
 
-        if message.channel != "email" or not _UUID.fullmatch(idempotency_key):
-            return ProviderResult("permanent_failure")
-
-        try:
-            content = render_email(message)
-        except ValueError:
-            return ProviderResult("permanent_failure")
-
+        content = render_email(message)
         payload: dict[str, object] = {
             "from": self._from_email,
             "to": [message.recipient],
@@ -81,6 +75,23 @@ class ResendEmailProvider:
                     "content": b64encode(content.ics.encode("utf-8")).decode("ascii"),
                 }
             ]
+        return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+    def payload_fingerprint(self, message: NotificationMessage) -> str | None:
+        try:
+            return sha256(self._payload(message)).hexdigest()
+        except ValueError:
+            return None
+
+    def send(self, message: NotificationMessage, idempotency_key: str) -> ProviderResult:
+        from app.notifications import ProviderResult
+
+        if message.channel != "email" or not _UUID.fullmatch(idempotency_key):
+            return ProviderResult("permanent_failure")
+        try:
+            payload = self._payload(message)
+        except ValueError:
+            return ProviderResult("permanent_failure")
 
         try:
             response = anyio.run(self._post, payload, idempotency_key)
@@ -104,7 +115,7 @@ class ResendEmailProvider:
         # A 409 can refer to another attempt for this event that already sent.
         return ProviderResult("unknown")
 
-    async def _post(self, payload: dict[str, object], idempotency_key: str) -> httpx.Response:
+    async def _post(self, payload: bytes, idempotency_key: str) -> httpx.Response:
         with anyio.fail_after(self.timeout_seconds):
             async with httpx.AsyncClient(
                 transport=self._transport,
@@ -116,7 +127,8 @@ class ResendEmailProvider:
                     _SEND_URL,
                     headers={
                         "Authorization": f"Bearer {self._api_key}",
+                        "Content-Type": "application/json",
                         "Idempotency-Key": idempotency_key,
                     },
-                    json=payload,
+                    content=payload,
                 )

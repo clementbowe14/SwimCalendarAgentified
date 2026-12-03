@@ -64,6 +64,9 @@ def test_check_validates_configuration_only(monkeypatch, worker_calls, capsys):
         ("SWIM_DATABASE_URL", "postgresql+psycopg://127.0.0.1:70000/dayweave"),
         ("SWIM_DATABASE_URL", "postgresql+psycopg:///dayweave?host=local&port=70000"),
         ("SWIM_DATABASE_URL", "postgresql+psycopg:///dayweave?host=main:70000&host=fallback"),
+        ("SWIM_DATABASE_URL", "postgresql+psycopg:///dayweave?host=main,fallback&port=5432,0"),
+        ("SWIM_DATABASE_URL", "postgresql+psycopg:///dayweave?host=main:0"),
+        ("SWIM_DATABASE_URL", "postgresql+psycopg:///dayweave?host=main:5432&host=fallback:0"),
         ("SWIM_DATABASE_URL", "sqlite:///example.db"),
         ("SWIM_ENV", None),
         ("SWIM_ENV", "unsupported-environment"),
@@ -101,6 +104,8 @@ def test_check_accepts_numeric_origins_and_postgres_socket_parameters(monkeypatc
     assert email_worker.main(["--check"]) == 0
     monkeypatch.setenv("SWIM_CLIENT_INVITE_ORIGIN", "https://192.0.2.1")
     monkeypatch.setenv("SWIM_DATABASE_URL", "postgresql+psycopg:///dayweave?host=main:5432&host=fallback")
+    assert email_worker.main(["--check"]) == 0
+    monkeypatch.setenv("SWIM_DATABASE_URL", "postgresql+psycopg:///dayweave?host=main,fallback&port=5432,")
     assert email_worker.main(["--check"]) == 0
     assert worker_calls.mock_calls == []
     httpx.AsyncClient.assert_not_called()

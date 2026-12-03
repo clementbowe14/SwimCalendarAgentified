@@ -3,6 +3,7 @@ from datetime import datetime, time, timedelta
 from threading import Event
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
 from icalendar import Calendar
 import pytest
 from sqlalchemy import event
@@ -11,6 +12,7 @@ from app import db, notifications as n, timezones
 from app.client_invite_links import client_invite_share_url, client_request_status_url
 from app.email_templates import EmailContent, render_email
 from app.models import AppointmentDB, InstructorDB, InviteTokenDB, LessonRequestDB, NotificationEventDB
+from app.resend_email import ResendEmailProvider
 from tests.test_notifications import INVITE, REQUEST, Provider, prepare
 
 
@@ -269,6 +271,46 @@ def test_contact_changes_cannot_recycle_a_submitted_email_key(authenticated_api_
     assert [(message.recipient, key) for message, key in provider.calls] == [
         ("original-client@example.com", queued.id),
     ]
+
+
+@pytest.mark.parametrize("status", [422, 429])
+@pytest.mark.parametrize("sender_changed", [True, False])
+def test_resend_retries_keep_the_exact_submitted_payload(authenticated_api_client, status, sender_changed):
+    client = authenticated_api_client
+    instructor = prepare()
+    queued = n.enqueue_invite_for_coach(instructor, INVITE, "stable-mail-payload").email_delivery
+    requests = []
+
+    def respond(request):
+        requests.append((request.headers["Idempotency-Key"], request.content))
+        return httpx.Response(status)
+
+    def sender(address):
+        return ResendEmailProvider(
+            api_key="re_synthetic", from_email=address, transport=httpx.MockTransport(respond),
+        )
+
+    original = "First Studio <first@example.com>"
+    assert n.process_one(sender(original), channel="email")
+    if status == 422:
+        assert client.post(f"/api/coach/email-deliveries/{queued.id}/resend").status_code == 200
+    with db.SessionLocal() as session:
+        event = session.get(NotificationEventDB, queued.id)
+        retry_at = event.next_attempt_at
+        assert len(event.template_context["email_payload_fingerprint"]) == 64
+
+    address = "Second Studio <second@example.com>" if sender_changed else original
+    assert n.process_one(sender(address), now=retry_at, channel="email") is not sender_changed
+    if sender_changed:
+        assert len(requests) == 1
+        with db.SessionLocal() as session:
+            event = session.get(NotificationEventDB, queued.id)
+            assert (event.status, event.failure_code) == ("failed", "payload_changed")
+        [delivery] = client.get("/api/coach/email-deliveries").json()
+        assert (delivery["status"], delivery["can_resend"], delivery["can_edit_contact"]) == ("failed", False, False)
+        assert client.post(f"/api/coach/email-deliveries/{queued.id}/resend").status_code == 409
+    else:
+        assert len(requests) == 2 and requests[0] == requests[1]
 
 
 def test_changed_confirmation_contact_can_be_corrected_before_the_first_attempt(authenticated_api_client):

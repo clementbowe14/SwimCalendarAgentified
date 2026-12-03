@@ -599,6 +599,19 @@ class Claim:
     message: NotificationMessage
 
 
+def _bind_email_payload(event: NotificationEventDB, provider: NotificationProvider, message: NotificationMessage) -> bool:
+    if message.channel != "email":
+        return True
+    fingerprint_for = getattr(provider, "payload_fingerprint", None)
+    fingerprint = fingerprint_for(message) if fingerprint_for is not None else None
+    context = event.template_context if isinstance(event.template_context, dict) else {}
+    if "email_payload_fingerprint" in context:
+        return fingerprint == context["email_payload_fingerprint"]
+    if fingerprint is not None:
+        event.template_context = {**context, "email_payload_fingerprint": fingerprint}
+    return True
+
+
 def claim_due(session_factory, provider, now=None, *, channel: Literal["email", "sms"] | None = None):
     if provider is None:
         return None
@@ -653,13 +666,25 @@ def claim_due(session_factory, provider, now=None, *, channel: Literal["email", 
                 event.updated_at = claimed_at
                 session.commit()
                 return None
+        message = NotificationMessage(
+            event.kind, event.channel, event.recipient, event.template_version, event.template_context,
+        )
+        if not _bind_email_payload(event, provider, message):
+            event.status = "failed"
+            event.failure_code = "payload_changed"
+            event.next_attempt_at = None
+            event.lease_expires_at = None
+            event.attempt_token = None
+            event.updated_at = claimed_at
+            session.commit()
+            return None
         event.status = "processing"
         event.attempt_count += 1
         event.attempt_token = str(uuid4())
         event.lease_expires_at = claimed_at + timedelta(seconds=120)
         event.next_attempt_at = None
         event.updated_at = claimed_at
-        claim = Claim(event.id, event.attempt_token, NotificationMessage(event.kind, event.channel, event.recipient, event.template_version, event.template_context))
+        claim = Claim(event.id, event.attempt_token, message)
         session.commit()
         return claim
 
