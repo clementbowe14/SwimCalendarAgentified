@@ -161,7 +161,7 @@ def test_inactive_invite_is_skipped_without_consuming_an_attempt(migrated_postgr
     assert provider.calls[0][0].channel == "sms"
 
 
-def _confirm_future_appointment(client):
+def _schedule_seed_request_in_the_future():
     today = timezones.requested_local_date(n.utcnow(), "America/Chicago")
     day = today + timedelta(days=(3 - today.weekday()) % 7 or 7)
     start = timezones.validate_local_datetime(datetime.combine(day, time(16, 15)), "America/Chicago")
@@ -170,6 +170,10 @@ def _confirm_future_appointment(client):
         request.requested_date = day
         request.slot_start = timezones.to_utc_storage(start)
         request.slot_end = request.slot_start + timedelta(minutes=45)
+
+
+def _confirm_future_appointment(client):
+    _schedule_seed_request_in_the_future()
     response = client.post(f"/api/coach/lesson-requests/{REQUEST}/confirm", json={})
     assert response.status_code == 200, response.text
     return response.json()
@@ -187,6 +191,50 @@ def test_worker_skips_a_confirmation_after_the_appointment_ends(authenticated_ap
     with db.SessionLocal() as session:
         row = session.get(NotificationEventDB, booked["email_delivery"]["id"])
         assert (row.status, row.failure_code, row.attempt_count) == ("skipped", "source_inactive", 0)
+
+
+@pytest.mark.parametrize("action", ["resend", "contact"])
+def test_ended_confirmation_cannot_be_requeued(authenticated_api_client, monkeypatch, action):
+    client = authenticated_api_client
+    prepare(email="original-client@example.com" if action == "resend" else "invalid-address")
+    booked = _confirm_future_appointment(client)
+    email_id = booked["email_delivery"]["id"]
+    path = f"/api/coach/email-deliveries/{email_id}"
+    with db.SessionLocal.begin() as session:
+        end = timezones.storage_to_aware_utc(session.get(AppointmentDB, booked["appointment_id"]).end_time)
+        if action == "resend":
+            row = session.get(NotificationEventDB, email_id)
+            row.status = "failed"
+            row.failure_code = "provider_retryable"
+            row.attempt_count = 5
+    monkeypatch.setattr(n, "utcnow", lambda: end)
+    delivery, = client.get("/api/coach/email-deliveries").json()
+    assert (delivery["source_state"], delivery["can_resend"], delivery["can_edit_contact"]) == (
+        "appointment_inactive", False, False,
+    )
+    request = client.post(f"{path}/resend") if action == "resend" else client.put(
+        f"{path}/contact", json={"email": "current-client@example.com"},
+    )
+    assert request.status_code == 409, request.text
+    with db.SessionLocal() as session:
+        row = session.get(NotificationEventDB, email_id)
+        assert row.status == ("failed" if action == "resend" else "skipped")
+        assert row.recipient != "current-client@example.com"
+
+
+def test_legacy_invite_with_an_invalid_saved_link_cannot_be_requeued(authenticated_api_client):
+    instructor = prepare()
+    n.enqueue_invite(instructor, INVITE, "old-invite")
+    with db.SessionLocal.begin() as session:
+        row = session.query(NotificationEventDB).filter_by(channel="email").one()
+        email_id = row.id
+        row.template_context = {**row.template_context, "invite_url": "https://<client-origin>/?invite_token=legacy"}
+        row.status = "failed"
+        row.failure_code = "provider_permanent"
+    client = authenticated_api_client
+    delivery, = client.get("/api/coach/email-deliveries").json()
+    assert (delivery["source_state"], delivery["can_resend"]) == ("invite_inactive", False)
+    assert client.post(f"/api/coach/email-deliveries/{email_id}/resend").status_code == 409
 
 
 def test_changed_confirmation_contact_can_be_corrected_before_the_first_attempt(authenticated_api_client):

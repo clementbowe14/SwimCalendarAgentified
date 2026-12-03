@@ -14,7 +14,13 @@ from app.models import (
     LessonRequestDB,
     NotificationEventDB,
 )
+from tests.test_email_worker_ledger import _schedule_seed_request_in_the_future
 from tests.test_notifications import INVITE, REQUEST, Provider, prepare
+
+
+@pytest.fixture(autouse=True)
+def scheduled_email_fixture(api_client):
+    _schedule_seed_request_in_the_future()
 
 
 DELIVERY_KEYS = {

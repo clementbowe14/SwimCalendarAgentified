@@ -85,9 +85,15 @@ def _database_url_is_valid(value: str) -> bool:
         return False
     try:
         url = make_url(value)
-    except (ArgumentError, ValueError):
+        if url.get_backend_name() != "postgresql" or not url.database:
+            return False
+        dialect = url.get_dialect()
+        if dialect.is_async:
+            return False
+        dialect.import_dbapi()
+    except (ArgumentError, ImportError, ValueError):
         return False
-    return url.get_backend_name() == "postgresql" and bool(url.database)
+    return True
 
 
 def _validate_send_environment() -> None:

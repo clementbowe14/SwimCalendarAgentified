@@ -22,7 +22,7 @@ from app.api_errors import (
     InviteNotFound,
 )
 from app.calendar_handoff import calendar_ics, calendar_links
-from app.client_invite_links import client_invite_origin, client_invite_share_url, client_request_status_url
+from app.client_invite_links import client_email_link, client_invite_origin, client_invite_share_url, client_request_status_url
 from app.config import demo_data_access_enabled_from_env
 from app.models import (
     AppointmentDB,
@@ -480,16 +480,19 @@ def _source_state(
     *,
     now: datetime | None = None,
 ) -> str:
+    now = now or utcnow()
     if event.kind == "invite":
         invite = graph.invite
+        context = event.template_context if isinstance(event.template_context, dict) else {}
         if (
             invite is None
             or invite.revoked_at is not None
-            or invite.expires_at <= timezones.to_utc_storage(now or utcnow())
+            or invite.expires_at <= timezones.to_utc_storage(now)
+            or client_email_link(context.get("invite_url"), token_field="invite_token") is None
         ):
             return "invite_inactive"
         return "active"
-    if now is not None and any(
+    if any(
         timezones.storage_to_aware_utc(appointment.end_time) <= now for appointment in graph.appointments
     ):
         return "appointment_inactive"

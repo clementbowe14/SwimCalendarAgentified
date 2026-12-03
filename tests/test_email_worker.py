@@ -56,6 +56,7 @@ def test_check_validates_configuration_only(monkeypatch, worker_calls, capsys):
         ("SWIM_DATABASE_URL", " "),
         ("SWIM_DATABASE_URL", "postgresql+psycopg:/dayweave"),
         ("SWIM_DATABASE_URL", "postgresql+psycopg://127.0.0.1"),
+        ("SWIM_DATABASE_URL", "postgresql+psycpog://127.0.0.1/dayweave"),
         ("SWIM_DATABASE_URL", "sqlite:///example.db"),
         ("SWIM_ENV", None),
         ("SWIM_ENV", "unsupported-environment"),
