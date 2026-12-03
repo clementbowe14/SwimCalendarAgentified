@@ -744,7 +744,7 @@ class CoachLessonRequestResponse(BaseModel):
 
 class CoachEmailDeliveryResponse(BaseModel):
     id: str
-    kind: Literal["invite", "confirmation"]
+    kind: Literal["invite", "confirmation", "rescheduled", "cancelled"]
     status: Literal["queued", "processing", "accepted", "delivered", "failed", "skipped"]
     updated_at: AwareDatetime
     client_id: Optional[str] = None

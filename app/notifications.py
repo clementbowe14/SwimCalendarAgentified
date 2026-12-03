@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from email_validator import EmailNotValidError, validate_email
 from sqlalchemy import and_, or_
+from sqlalchemy.orm import Session
 
 from app import db, timezones
 from app.api_errors import (
@@ -128,6 +129,59 @@ def enqueue_confirmation(session, lesson_request, appointments):
     return _enqueue(session, lesson_request.invite_token, lesson_request.instructor_id,
                     "confirmation", f"confirmation:{lesson_request.id}",
                     context, lesson_request.id)
+
+
+def enqueue_appointment_change(
+    session: Session,
+    appointment: AppointmentDB,
+    request: LessonRequestDB | None,
+    *,
+    replacement: AppointmentDB | None = None,
+) -> None:
+    """Persist the email in the appointment transaction for dispatch after commit."""
+    kind = "rescheduled" if replacement is not None else "cancelled"
+    event = NotificationEventDB(
+        instructor_id=appointment.instructor_id,
+        invite_token=request.invite_token if request is not None else None,
+        request_id=request.id if request is not None else None,
+        appointment_id=appointment.id,
+        appointment_revision=appointment.revision,
+        kind=kind,
+        channel="email",
+        logical_key=f"appointment:{appointment.id}:revision:{appointment.revision}",
+    )
+    # These reads use the command's identity map and leave the flush to its transaction.
+    with session.no_autoflush:
+        graph = _load_source_graph(session, event, for_update=False)
+        instructor = session.get(InstructorDB, appointment.instructor_id)
+    raw = _appointment_contact(graph)
+    recipient = _recipient("email", raw)
+    event.recipient = recipient
+    event.status = "queued" if recipient else "skipped"
+    event.next_attempt_at = utcnow() if recipient else None
+    event.failure_code = None if recipient else ("invalid_recipient" if raw and raw.strip() else "missing_recipient")
+    subject = replacement if replacement is not None else appointment
+    context = _provider_template_context(instructor)
+    context.update(
+        address=subject.location_address,
+        occurrences=[{
+            "start_iso": timezones.storage_to_aware_utc(subject.start_time).isoformat(),
+            "end_iso": timezones.storage_to_aware_utc(subject.end_time).isoformat(),
+        }],
+    )
+    if replacement is not None:
+        title = context["title"]
+        description = "Rescheduled appointment."
+        try:
+            google = calendar_links(replacement.id, [replacement], title=title, description=description).google
+            ics = calendar_ics([replacement], title=title, description=description)
+        except CalendarLinksUnavailable:
+            # Legacy values that cannot be encoded as calendar text still allow the change notice.
+            pass
+        else:
+            context.update(google_calendar_url=google, ics=ics)
+    event.template_context = _unsubmitted_email_context(context)
+    session.add(event)
 
 
 def _statuses(events):
@@ -278,7 +332,7 @@ def correct_coach_email_delivery_contact(
         if (
             source_state != "active"
             or not graph.client_link_valid
-            or graph.intake is None
+            or not _delivery_contact_is_editable(event, graph)
         ):
             raise _delivery_conflict()
 
@@ -291,8 +345,9 @@ def correct_coach_email_delivery_contact(
         _requeue_email(event)
         event.template_context = _unsubmitted_email_context(_event_context(event))
 
-        graph.intake.guardian_email = normalized
-        graph.intake.updated_at = datetime.utcnow()
+        if graph.intake is not None:
+            graph.intake.guardian_email = normalized
+            graph.intake.updated_at = datetime.utcnow()
         if graph.lesson_request is not None:
             graph.lesson_request.client_email = normalized
             graph.lesson_request.updated_at = datetime.utcnow()
@@ -380,11 +435,13 @@ def _load_source_graph(
             for_update,
         )
 
-    invite_query = session.query(InviteTokenDB).filter_by(
-        token=event.invite_token,
-        instructor_id=event.instructor_id,
-    )
-    invite = _first(invite_query, for_update)
+    invite = None
+    if event.invite_token is not None:
+        invite_query = session.query(InviteTokenDB).filter_by(
+            token=event.invite_token, instructor_id=event.instructor_id,
+        )
+        # Serialize invite edits while allowing an outbox insert's foreign-key check.
+        invite = (invite_query.with_for_update(key_share=True) if for_update else invite_query).first()
 
     intake = None
     if invite is not None:
@@ -394,15 +451,15 @@ def _load_source_graph(
         )
 
     appointments: list[AppointmentDB] = []
-    if lesson_request is not None:
-        appointment_query = (
-            session.query(AppointmentDB)
-            .filter_by(
-                request_id=lesson_request.id,
-                instructor_id=event.instructor_id,
-            )
-            .order_by(AppointmentDB.id.asc())
-        )
+    if event.appointment_id is not None or lesson_request is not None:
+        appointment_query = session.query(AppointmentDB).filter_by(
+            request_id=event.request_id, instructor_id=event.instructor_id,
+        ).order_by(AppointmentDB.id.asc())
+        if event.appointment_id is not None:
+            appointment_query = appointment_query.filter(or_(
+                AppointmentDB.id == event.appointment_id,
+                AppointmentDB.replaces_appointment_id == event.appointment_id,
+            ))
         if for_update:
             appointment_query = appointment_query.with_for_update()
         appointments = appointment_query.all()
@@ -415,6 +472,15 @@ def _load_source_graph(
         and invite_client_id != request_client_id
     )
     client_id = request_client_id or invite_client_id
+    if event.appointment_id is not None:
+        original = next((item for item in appointments if item.id == event.appointment_id), None)
+        if event.request_id is None and original is not None:
+            client_id = original.client_profile_id
+        elif request_client_id is not None and original is not None and original.client_id != request_client_id:
+            client_link_valid = False
+        elif request_client_id is None and invite_client_id is not None:
+            # A legacy appointment can predate the profile created through this same invite.
+            client_link_valid = intake is not None and intake.completion is not None
     client = None
     if client_link_valid and client_id is not None:
         client = _first(
@@ -434,6 +500,16 @@ def _load_source_graph(
         client=client,
         client_link_valid=client_link_valid,
     )
+
+
+def _appointment_contact(graph: _DeliverySourceGraph) -> str | None:
+    if not graph.client_link_valid:
+        return None
+    if graph.client is not None:
+        return graph.client.email
+    if graph.intake is not None:
+        return graph.intake.guardian_email
+    return graph.lesson_request.client_email if graph.lesson_request is not None else None
 
 
 def _first(query, for_update: bool):
@@ -458,16 +534,16 @@ def _coach_delivery_response(
     can_resend = active and _can_retry_email(event, graph)
     can_edit_contact = (
         active
-        and graph.intake is not None
+        and _delivery_contact_is_editable(event, graph)
         and _can_edit_email_recipient(event)
     )
-    client_name = (
-        graph.lesson_request.client_name
-        if graph.lesson_request is not None
-        else graph.intake.client_name
-        if graph.intake is not None
-        else "Client"
-    )
+    client_name = "Client"
+    if graph.lesson_request is not None:
+        client_name = graph.lesson_request.client_name
+    elif graph.intake is not None:
+        client_name = graph.intake.client_name
+    elif event.appointment_id is not None and graph.client is not None:
+        client_name = graph.client.name
     updated_at = event.updated_at
     if updated_at.tzinfo is None:
         updated_at = updated_at.replace(tzinfo=timezone.utc)
@@ -508,11 +584,55 @@ def _source_state(
         ):
             return "invite_inactive"
         return "active"
+    if event.appointment_id is not None:
+        return "active" if _appointment_change_source_is_active(event, graph, now=now) else "appointment_inactive"
     if any(
         timezones.storage_to_aware_utc(appointment.end_time) <= now for appointment in graph.appointments
     ):
         return "appointment_inactive"
     return "active" if _confirmation_source_is_active(event, graph) else "appointment_inactive"
+
+
+def _appointment_change_source_is_active(
+    event: NotificationEventDB,
+    graph: _DeliverySourceGraph,
+    *,
+    now: datetime,
+) -> bool:
+    original = next((item for item in graph.appointments if item.id == event.appointment_id), None)
+    if (
+        original is None or original.event_type != "lesson" or original.is_break
+        or original.revision != event.appointment_revision or original.status != event.kind
+        or (event.request_id is not None and graph.lesson_request is None)
+    ):
+        return False
+    if event.kind == "cancelled":
+        return original.cancelled_at is not None and _appointment_snapshot_matches(event, original)
+    if graph.lesson_request is not None and graph.lesson_request.status != "confirmed":
+        return False
+    replacement = next((item for item in graph.appointments if item.replaces_appointment_id == original.id), None)
+    return (
+        replacement is not None and replacement.status == "scheduled" and replacement.event_type == "lesson"
+        and not replacement.is_break and replacement.cancelled_at is None
+        and timezones.storage_to_aware_utc(replacement.end_time) > now
+        and replacement.client_id == original.client_id
+        and replacement.client_profile_id == original.client_profile_id
+        and _appointment_snapshot_matches(event, replacement)
+    )
+
+
+def _appointment_snapshot_matches(event: NotificationEventDB, appointment: AppointmentDB) -> bool:
+    context = event.template_context
+    if not isinstance(context, dict) or context.get("address") != appointment.location_address:
+        return False
+    return parse_occurrences(context.get("occurrences")) == [(
+        timezones.storage_to_aware_utc(appointment.start_time),
+        timezones.storage_to_aware_utc(appointment.end_time),
+    )]
+
+
+def _delivery_contact_is_editable(event: NotificationEventDB, graph: _DeliverySourceGraph) -> bool:
+    return graph.intake is not None or (event.appointment_id is not None and graph.client is not None)
 
 
 def _confirmation_source_is_active(
@@ -577,11 +697,11 @@ def _delivery_conflict() -> ApiException:
 
 
 def _email_recipient_is_current(event: NotificationEventDB, graph: _DeliverySourceGraph) -> bool:
-    return (
-        bool(event.recipient)
-        and graph.intake is not None
-        and _recipient("email", graph.intake.guardian_email) == event.recipient
-    )
+    if event.appointment_id is not None:
+        raw = _appointment_contact(graph)
+    else:
+        raw = graph.intake.guardian_email if graph.intake is not None else None
+    return bool(event.recipient and _recipient("email", raw) == event.recipient)
 
 
 def _event_context(event: NotificationEventDB) -> dict:
@@ -719,7 +839,7 @@ def claim_due(session_factory, provider, now=None, *, channel: Literal["email", 
             session.commit()
             return None
         claimed_at = due_at
-        if channel == "email":
+        if channel == "email" or event.appointment_id is not None:
             graph = _load_source_graph(session, event, for_update=True)
             claimed_at = now or utcnow()
             active = _source_state(event, graph, now=claimed_at) == "active" and graph.client_link_valid
@@ -767,7 +887,7 @@ def claim_due(session_factory, provider, now=None, *, channel: Literal["email", 
 
 
 def _visible_notification_events(session):
-    query = session.query(NotificationEventDB).join(
+    query = session.query(NotificationEventDB).outerjoin(
         InviteTokenDB,
         and_(
             NotificationEventDB.invite_token == InviteTokenDB.token,
@@ -775,7 +895,7 @@ def _visible_notification_events(session):
         ),
     )
     if not demo_data_access_enabled_from_env():
-        query = query.filter(InviteTokenDB.is_demo.is_(False))
+        query = query.filter(or_(NotificationEventDB.invite_token.is_(None), InviteTokenDB.is_demo.is_(False)))
     return query
 
 

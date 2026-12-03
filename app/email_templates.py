@@ -9,6 +9,13 @@ from app.client_invite_links import client_email_link, email_link_parts
 from app.notifications import NotificationMessage, parse_occurrences
 
 
+_APPOINTMENT_COPY = {
+    "confirmation": ("confirmed", "Your appointment is confirmed."),
+    "rescheduled": ("rescheduled", "Your appointment was rescheduled. The new time is below."),
+    "cancelled": ("cancelled", "Your appointment was cancelled."),
+}
+
+
 @dataclass(frozen=True)
 class EmailContent:
     subject: str
@@ -75,10 +82,13 @@ def render_email(message: NotificationMessage) -> EmailContent:
         subject = f"Appointment invitation from {provider}" if provider else "Appointment invitation"
         return EmailContent(subject[:200].rstrip(), "\n\n".join(paragraphs))
 
-    if message.kind != "confirmation":
+    appointment_copy = _APPOINTMENT_COPY.get(message.kind)
+    if appointment_copy is None:
         raise ValueError("Unsupported email notification kind.")
+    state, introduction = appointment_copy
+    subject = f"{(title or 'Appointment')[:160].rstrip()} {state}"
 
-    paragraphs = ["Your appointment is confirmed.", *details]
+    paragraphs = [introduction, *details]
     occurrences = parse_occurrences(context.get("occurrences"))
     if occurrences:
         zone = _display_zone(context.get("timezone"))
@@ -87,9 +97,13 @@ def render_email(message: NotificationMessage) -> EmailContent:
     address = _single_line(context.get("address"))
     if address:
         paragraphs.append(f"Location\n{address}")
-    status = client_email_link(context.get("request_status_url"), token_field="request_token")
-    if status:
-        paragraphs.append(f"View your request and calendar options\n{status}")
+    if message.kind == "cancelled":
+        return EmailContent(subject, "\n\n".join(paragraphs))
+
+    if message.kind == "confirmation":
+        status = client_email_link(context.get("request_status_url"), token_field="request_token")
+        if status:
+            paragraphs.append(f"View your request and calendar options\n{status}")
     google = _google_calendar_link(context.get("google_calendar_url"))
     if google:
         label = "Add the first appointment to Google Calendar" if len(occurrences) > 1 else "Add to Google Calendar"
@@ -98,5 +112,4 @@ def render_email(message: NotificationMessage) -> EmailContent:
     ics = attachment if isinstance(attachment, str) and attachment.strip() else None
     if ics:
         paragraphs.append("You can also use the attached calendar file.")
-    subject = f"{(title or 'Appointment')[:160].rstrip()} confirmed"
     return EmailContent(subject, "\n\n".join(paragraphs), ics)

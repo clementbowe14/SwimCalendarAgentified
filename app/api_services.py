@@ -1311,7 +1311,9 @@ def book_coach_lesson(
                     instructor_id=instructor_id, client_id=client_id, title=f"Lesson with {client_name}",
                     start_time=start_storage, end_time=start_storage + _duration_delta(request.duration_mins),
                     location_address=location.address, lat=location.lat, lng=location.lng,
-                    idempotency_key=request.idempotency_key, match_location=request.client_id is not None, session=session,
+                    idempotency_key=request.idempotency_key, client_profile_id=request.client_id,
+                    record_client_selection=True,
+                    match_location=request.client_id is not None, session=session,
                 )
     except (
         AvailabilitySearchBudgetExceeded, CalendarAvailabilityUnavailable, ExternalCalendarUnavailable,
@@ -1361,6 +1363,7 @@ def _validate_coach_booking_replay(
     if (
         existing["instructor_id"] != instructor_id
         or existing["client_id"] != client_id
+        or (existing.get("client_selection_recorded") and existing["client_profile_id"] != request.client_id)
         or (
             request.client_id is not None
             and (existing["location_address"] or "").strip() != request.client_address.strip()

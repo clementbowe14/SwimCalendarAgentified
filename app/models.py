@@ -481,6 +481,17 @@ class AppointmentDB(Base):
             name="ck_appointments_status",
         ),
         UniqueConstraint("replaces_appointment_id", name="uq_appointments_replaces"),
+        UniqueConstraint("id", "instructor_id", name="uq_appointments_id_instructor_id"),
+        ForeignKeyConstraint(
+            ["client_profile_id", "instructor_id"], ["clients.id", "clients.instructor_id"],
+            name="fk_appointments_client_profile_tenant",
+        ),
+        CheckConstraint(
+            "(NOT client_selection_recorded OR (request_id IS NULL AND event_type = 'lesson')) "
+            "AND (client_profile_id IS NULL OR (client_selection_recorded "
+            "AND client_id IS NOT NULL AND client_profile_id = client_id))",
+            name="ck_appointments_client_profile",
+        ),
         CheckConstraint(
             "blocker_kind IS NULL OR blocker_kind IN ('break', 'personal', 'unavailable')",
             name="ck_appointments_blocker_kind",
@@ -531,6 +542,8 @@ class AppointmentDB(Base):
     calendar_uid = Column(String, nullable=False, unique=True, default=lambda: str(uuid4()), server_default=text("gen_random_uuid()::text"))
     instructor_id = Column(String, ForeignKey('instructors.id'), nullable=False)
     client_id = Column(String, nullable=True)
+    client_profile_id = Column(String, nullable=True)
+    client_selection_recorded = Column(Boolean, nullable=False, default=False, server_default=text("false"))
     request_id = Column(String, ForeignKey("lesson_requests.id"), nullable=True)
     replaces_appointment_id = Column(String, ForeignKey("appointments.id", name="fk_appointments_replaces"))
     title = Column(String, nullable=False)
@@ -878,20 +891,36 @@ class NotificationEventDB(Base):
     __table_args__ = (
         ForeignKeyConstraint(["invite_token", "instructor_id"], ["invite_tokens.token", "invite_tokens.instructor_id"], name="fk_notifications_invite_tenant"),
         ForeignKeyConstraint(["request_id", "invite_token", "instructor_id"], ["lesson_requests.id", "lesson_requests.invite_token", "lesson_requests.instructor_id"], name="fk_notifications_request_tenant"),
+        ForeignKeyConstraint(
+            ["appointment_id", "instructor_id"], ["appointments.id", "appointments.instructor_id"],
+            name="fk_notifications_appointment_tenant",
+        ),
         UniqueConstraint("instructor_id", "logical_key", "channel", name="uq_notifications_channel"),
-        CheckConstraint("kind in ('invite', 'confirmation')", name="ck_notifications_kind"),
+        CheckConstraint(
+            "kind in ('invite', 'confirmation', 'rescheduled', 'cancelled')", name="ck_notifications_kind",
+        ),
         CheckConstraint("channel in ('sms', 'email')", name="ck_notifications_channel"),
         CheckConstraint("status in ('queued', 'processing', 'accepted', 'delivered', 'failed', 'skipped')", name="ck_notifications_status"),
         CheckConstraint("attempt_count between 0 and 5", name="ck_notifications_attempts"),
-        CheckConstraint("(kind = 'confirmation' AND request_id IS NOT NULL) OR (kind = 'invite' AND request_id IS NULL)", name="ck_notifications_request_kind"),
+        CheckConstraint(
+            "(kind IN ('invite', 'confirmation') AND invite_token IS NOT NULL "
+            "AND (kind = 'confirmation') = (request_id IS NOT NULL) "
+            "AND appointment_id IS NULL AND appointment_revision IS NULL) "
+            "OR (kind IN ('rescheduled', 'cancelled') AND channel = 'email' AND appointment_id IS NOT NULL "
+            "AND appointment_revision IS NOT NULL AND appointment_revision >= 2 "
+            "AND (request_id IS NULL) = (invite_token IS NULL))",
+            name="ck_notifications_request_kind",
+        ),
         Index("ix_notifications_due", "status", "next_attempt_at", "lease_expires_at"),
         Index("ix_notifications_request", "request_id"),
     )
 
     id = Column(String, primary_key=True, default=lambda: str(uuid4()))
     instructor_id = Column(String, ForeignKey("instructors.id"), nullable=False)
-    invite_token = Column(String, nullable=False)
+    invite_token = Column(String, nullable=True)
     request_id = Column(String, nullable=True)
+    appointment_id = Column(String, nullable=True)
+    appointment_revision = Column(BigInteger, nullable=True)
     kind = Column(String, nullable=False)
     channel = Column(String, nullable=False)
     logical_key = Column(String, nullable=False)

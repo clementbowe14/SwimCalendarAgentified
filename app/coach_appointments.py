@@ -6,6 +6,7 @@ from app import db
 from app.api_errors import AppointmentNotCancellable, AppointmentStale, ResourceNotFound
 from app.config import demo_data_access_enabled_from_env
 from app.models import AppointmentDB, InstructorDB, InviteTokenDB, LessonRequestDB
+from app.notifications import enqueue_appointment_change
 
 
 def cancel_coach_appointment(instructor_id: str, appointment_id: str, expected_revision: int) -> None:
@@ -43,6 +44,7 @@ def cancel_coach_appointment(instructor_id: str, appointment_id: str, expected_r
             if remaining is None:
                 request.status = "cancelled"
                 request.updated_at = now
+        enqueue_appointment_change(session, appointment, request)
 
 
 def load_coach_appointment(

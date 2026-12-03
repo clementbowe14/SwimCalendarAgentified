@@ -12,7 +12,7 @@ export type AppointmentKind = "lesson" | "travel" | "buffer" | BlockerKind | "op
 
 export type LessonStatus = "scheduled" | "rescheduled" | "canceled";
 
-export type EmailDeliveryKind = "invite" | "confirmation";
+export type EmailDeliveryKind = "invite" | "confirmation" | "rescheduled" | "cancelled";
 
 export type EmailDeliveryStatus = "queued" | "processing" | "accepted" | "delivered" | "failed" | "skipped";
 
