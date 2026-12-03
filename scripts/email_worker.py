@@ -25,10 +25,17 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--check", action="store_true", help="Validate local email configuration.")
     mode.add_argument("--once", action="store_true", help="Process at most one email ledger entry.")
     mode.add_argument(
-        "--restore-verified-unsent", type=UUID, metavar="DELIVERY_ID",
+        "--restore-verified-unsent", metavar="DELIVERY_ID",
         help="Queue a held legacy email after independent verification that it was never submitted.",
     )
     args = parser.parse_args(argv)
+    restoration_id = None
+    if args.restore_verified_unsent is not None:
+        try:
+            restoration_id = str(UUID(args.restore_verified_unsent))
+        except ValueError:
+            print("Enter a valid email delivery ID.", file=sys.stderr)
+            return 1
 
     try:
         provider: NotificationProvider = ResendEmailProvider(
@@ -69,8 +76,8 @@ def main(argv: list[str] | None = None) -> int:
 
         from app.notifications import process_one, restore_verified_unsent_email
 
-        if args.restore_verified_unsent is not None:
-            if not restore_verified_unsent_email(str(args.restore_verified_unsent)):
+        if restoration_id is not None:
+            if not restore_verified_unsent_email(restoration_id):
                 print("The email is unavailable for verified first-send recovery.", file=sys.stderr)
                 return 1
             print("Verified legacy email queued.")

@@ -25,7 +25,13 @@ def valid_client_hostname(value: str | None) -> bool:
             return False
         return True
     try:
-        host = idna.encode(value, uts46=True).decode("ascii").lower().removesuffix(".")
+        mapped = idna.uts46_remap(value, std3_rules=True).removesuffix(".")
+        # Validate internationalized labels without imposing their reserved
+        # hyphen positions on ordinary ASCII DNS labels.
+        host = ".".join(
+            label if label.isascii() and not label.startswith("xn--") else idna.alabel(label).decode("ascii")
+            for label in mapped.split(".")
+        )
     except idna.IDNAError:
         return False
     # Browsers treat these hostnames as IP addresses and reject invalid octets.

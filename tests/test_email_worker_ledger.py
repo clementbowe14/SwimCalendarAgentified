@@ -68,6 +68,23 @@ def test_invite_renderer_normalizes_untrusted_subject_text():
     assert url in content.text
 
 
+def test_invitation_on_an_ascii_dns_label_with_double_hyphens_sends(migrated_postgres_db, monkeypatch):
+    origin = "https://qa--booking.example.test"
+    monkeypatch.setenv("SWIM_CLIENT_INVITE_ORIGIN", origin)
+    instructor = prepare()
+    n.enqueue_invite(instructor, INVITE, "ascii-double-hyphen")
+    sent = []
+
+    def respond(request):
+        sent.append(json.loads(request.content)["text"])
+        return httpx.Response(200, json={"id": "432a39b5-c783-4136-a673-c2dd33bdd205"})
+
+    provider = _resend_with_transport(respond)
+    assert n.process_one(provider, channel="email")
+    assert len(sent) == 1
+    assert client_invite_share_url(origin, INVITE) in sent[0]
+
+
 def test_confirmation_renderer_rejects_unsafe_links_and_malformed_occurrences():
     content = _render(
         "confirmation",
@@ -318,7 +335,7 @@ def test_resend_retries_keep_the_exact_submitted_payload(authenticated_api_clien
         assert len(requests) == 2 and requests[0] == requests[1]
 
 
-@pytest.mark.parametrize("history", ["automatic", "manual", "manual_contact_changed", "uncertain"])
+@pytest.mark.parametrize("history", ["automatic", "manual", "manual_contact_changed", "manual_marker", "uncertain"])
 def test_resend_cannot_retry_an_old_attempt_without_a_fingerprint(authenticated_api_client, history):
     client = authenticated_api_client
     instructor = prepare()
@@ -340,7 +357,7 @@ def test_resend_cannot_retry_an_old_attempt_without_a_fingerprint(authenticated_
             # The legacy manual requeue reset all attempt fields and used one timestamp.
             event.status = "queued"
             event.attempt_count = 0
-            event.failure_code = None
+            event.failure_code = "manual_resend" if history == "manual_marker" else None
             event.next_attempt_at = event.updated_at = n.utcnow()
         retry_at = event.next_attempt_at
         assert retry_at is not None
@@ -359,12 +376,14 @@ def test_resend_cannot_retry_an_old_attempt_without_a_fingerprint(authenticated_
         expected = {
             "uncertain": ("failed", "outcome_unknown"),
             "manual_contact_changed": ("skipped", "source_inactive"),
+            "automatic": ("failed", "payload_retry_unverified"),
+            "manual_marker": ("failed", "payload_retry_unverified"),
         }.get(history, ("failed", "payload_unverified"))
         assert (event.status, event.failure_code) == expected
     if history == "uncertain":
         [delivery] = client.get("/api/coach/email-deliveries").json()
         assert delivery["issue"] == "delivery_uncertain"
-    if history in {"automatic", "uncertain"}:
+    if history in {"automatic", "manual_marker", "uncertain"}:
         assert not n.restore_verified_unsent_email(queued.id)
     assert client.post(f"{path}/resend").status_code == 409
     assert client.put(f"{path}/contact", json={"email": "replacement@example.com"}).status_code == 409

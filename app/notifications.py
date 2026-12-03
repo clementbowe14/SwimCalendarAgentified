@@ -668,6 +668,8 @@ def _bind_email_payload(event: NotificationEventDB, provider: NotificationProvid
     original = context.get(_EMAIL_FINGERPRINT)
     fingerprint_for = getattr(provider, "payload_fingerprint", None)
     if fingerprint_for is not None and original is None and not _email_was_never_submitted(event):
+        if event.failure_code == "manual_resend" or event.failure_code in KNOWN_RESEND_FAILURES:
+            return "payload_retry_unverified"
         return "payload_unverified"
     fingerprint = fingerprint_for(message) if fingerprint_for is not None else None
     if original is not None:

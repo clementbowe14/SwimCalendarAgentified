@@ -109,6 +109,8 @@ def test_check_accepts_numeric_origins_and_postgres_socket_parameters(monkeypatc
     assert email_worker.main(["--check"]) == 0
     monkeypatch.setenv("SWIM_CLIENT_INVITE_ORIGIN", "https://xn--bcher-kva.example")
     assert email_worker.main(["--check"]) == 0
+    monkeypatch.setenv("SWIM_CLIENT_INVITE_ORIGIN", "https://qa--booking.xn--bcher-kva.example")
+    assert email_worker.main(["--check"]) == 0
     monkeypatch.setenv("SWIM_DATABASE_URL", "postgresql+psycopg:///dayweave?host=main,fallback&port=5432,")
     assert email_worker.main(["--check"]) == 0
     assert worker_calls.mock_calls == []
@@ -170,6 +172,13 @@ def test_restore_mode_only_queues_verified_legacy_email(worker_calls, queued, ca
     assert result.out == ("Verified legacy email queued.\n" if queued else "")
     assert delivery_id not in result.err
     assert worker_calls.mock_calls == [call.demo_guard(), call.restore(delivery_id)]
+    httpx.AsyncClient.assert_not_called()
+
+
+def test_restore_mode_does_not_display_a_malformed_id(worker_calls, capsys):
+    assert email_worker.main(["--restore-verified-unsent", "synthetic-recipient@example.com"]) == 1
+    assert capsys.readouterr().err == "Enter a valid email delivery ID.\n"
+    assert worker_calls.mock_calls == []
     httpx.AsyncClient.assert_not_called()
 
 
