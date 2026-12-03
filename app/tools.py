@@ -705,6 +705,7 @@ def _book_swim_lesson(
         lng=location.lng,
         idempotency_key=idempotency_key,
         request_id=request_id,
+        record_client_selection=request_id is None,
         match_location=expected_location_address is not None,
     )
 

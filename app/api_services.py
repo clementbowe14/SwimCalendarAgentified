@@ -1312,6 +1312,7 @@ def book_coach_lesson(
                     start_time=start_storage, end_time=start_storage + _duration_delta(request.duration_mins),
                     location_address=location.address, lat=location.lat, lng=location.lng,
                     idempotency_key=request.idempotency_key, client_profile_id=request.client_id,
+                    record_client_selection=True,
                     match_location=request.client_id is not None, session=session,
                 )
     except (
