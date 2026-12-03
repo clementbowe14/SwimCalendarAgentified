@@ -254,16 +254,8 @@ def resend_coach_email_delivery(
         if not _can_retry_email(event, graph):
             raise _delivery_conflict()
 
-        now = utcnow()
-        event.status = "queued"
-        event.attempt_count = 0
-        event.next_attempt_at = now
-        event.lease_expires_at = None
-        event.attempt_token = None
         # Keep evidence of a prior submission when resetting the retry counter.
-        event.failure_code = "manual_resend"
-        event.provider_message_id = None
-        event.updated_at = now
+        _requeue_email(event, failure_code="manual_resend")
         session.flush()
         response = _coach_delivery_response(event, graph, source_state)
         session.commit()
@@ -295,16 +287,8 @@ def correct_coach_email_delivery_contact(
         if not _can_edit_email_recipient(event):
             raise _delivery_conflict()
 
-        now = utcnow()
         event.recipient = normalized
-        event.status = "queued"
-        event.attempt_count = 0
-        event.next_attempt_at = now
-        event.lease_expires_at = None
-        event.attempt_token = None
-        event.failure_code = None
-        event.provider_message_id = None
-        event.updated_at = now
+        _requeue_email(event)
         event.template_context = _unsubmitted_email_context(_event_context(event))
 
         graph.intake.guardian_email = normalized
@@ -320,6 +304,46 @@ def correct_coach_email_delivery_contact(
         response = _coach_delivery_response(event, graph, source_state)
         session.commit()
         return response
+
+
+def _requeue_email(event: NotificationEventDB, *, failure_code: str | None = None) -> None:
+    now = utcnow()
+    event.status = "queued"
+    event.attempt_count = 0
+    event.next_attempt_at = now
+    event.lease_expires_at = None
+    event.attempt_token = None
+    event.failure_code = failure_code
+    event.provider_message_id = None
+    event.updated_at = now
+
+
+def restore_verified_unsent_email(delivery_id: str) -> bool:
+    """Restore a legacy first send after an operator verifies its history."""
+    with db.SessionLocal.begin() as session:
+        event = (
+            _visible_notification_events(session)
+            .filter(NotificationEventDB.id == delivery_id, NotificationEventDB.channel == "email")
+            .with_for_update(of=NotificationEventDB)
+            .one_or_none()
+        )
+        if (
+            event is None or event.kind not in {"invite", "confirmation"}
+            or event.status != "failed" or event.failure_code != "payload_unverified"
+            or event.attempt_count or event.provider_message_id
+            or _EMAIL_FINGERPRINT in _event_context(event)
+        ):
+            return False
+        graph = _load_source_graph(session, event, for_update=True)
+        if (
+            _source_state(event, graph) != "active"
+            or not graph.client_link_valid
+            or not _email_recipient_is_current(event, graph)
+        ):
+            return False
+        _requeue_email(event)
+        event.template_context = _unsubmitted_email_context(_event_context(event))
+        return True
 
 
 def _lock_email_event(session, instructor_id: str, delivery_id: str) -> NotificationEventDB:

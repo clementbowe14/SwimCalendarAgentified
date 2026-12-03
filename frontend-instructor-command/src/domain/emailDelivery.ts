@@ -109,7 +109,9 @@ function failedDeliveryDetail(delivery: CoachEmailDelivery): string {
     return "Automatic delivery attempts ended without a confirmed send.";
   }
   if (delivery.issue === "temporary_failure") {
-    return "The email service could not send this message. It can be safely queued again.";
+    return delivery.can_resend
+      ? "The email service could not send this message. It can be safely queued again."
+      : "The email service could not send this message.";
   }
   if (delivery.issue === "permanent_failure") {
     return "The email service rejected this message. Review the contact before future notifications.";

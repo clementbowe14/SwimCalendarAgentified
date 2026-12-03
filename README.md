@@ -349,6 +349,17 @@ Retries require a fingerprint matching the original email payload. The
 worker flags changed or unverifiable payloads for review. It preserves
 ambiguity about earlier attempts and retries explicit temporary failures.
 
+During cutover, old corrected contacts can have the same stored state as
+an old resend. If delivery records independently verify that a held legacy
+email was never submitted, queue that specific delivery for its first send.
+
+```bash
+python -m scripts.email_worker --restore-verified-unsent DELIVERY_ID
+```
+
+The command queues the original event for the worker after checking that its
+appointment or invitation and email address are still current.
+
 Authenticated coaches can explicitly queue invite notifications with
 `POST /api/coach/invites/{invite_token}/notifications` and an `Idempotency-Key`
 header. Reusing the key for the same invite replays the original result; using it

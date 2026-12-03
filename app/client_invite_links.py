@@ -5,6 +5,8 @@ import os
 import re
 from urllib.parse import SplitResult, urlencode, urlsplit, urlunsplit
 
+import idna
+
 from app.api_errors import InviteLinkUnavailable
 
 
@@ -23,8 +25,8 @@ def valid_client_hostname(value: str | None) -> bool:
             return False
         return True
     try:
-        host = value.encode("idna").decode("ascii").lower().removesuffix(".")
-    except UnicodeError:
+        host = idna.encode(value, uts46=True).decode("ascii").lower().removesuffix(".")
+    except idna.IDNAError:
         return False
     # Browsers treat these hostnames as IP addresses and reject invalid octets.
     if _NUMERIC_HOST_LABEL.fullmatch(host.rsplit(".", 1)[-1]):

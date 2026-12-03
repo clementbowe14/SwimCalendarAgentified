@@ -26,6 +26,7 @@ def worker_calls(monkeypatch):
     calls = Mock()
     monkeypatch.setattr(db, "_reject_deployed_demo_artifacts", calls.demo_guard)
     monkeypatch.setattr(notifications, "process_one", calls.process_one)
+    monkeypatch.setattr(notifications, "restore_verified_unsent_email", calls.restore)
     monkeypatch.setattr(email_worker, "sleep", calls.sleep)
     return calls
 
@@ -55,6 +56,7 @@ def test_check_validates_configuration_only(monkeypatch, worker_calls, capsys):
         ("SWIM_CLIENT_INVITE_ORIGIN", "https://192.0.2.256"),
         ("SWIM_CLIENT_INVITE_ORIGIN", "https://[v1.example.test]"),
         ("SWIM_CLIENT_INVITE_ORIGIN", "https://[::1]example.test"),
+        ("SWIM_CLIENT_INVITE_ORIGIN", "https://xn--a.example.test"),
         ("SWIM_DATABASE_URL", None),
         ("SWIM_DATABASE_URL", " "),
         ("SWIM_DATABASE_URL", "postgresql+psycopg:/dayweave"),
@@ -105,6 +107,8 @@ def test_check_accepts_numeric_origins_and_postgres_socket_parameters(monkeypatc
     monkeypatch.setenv("SWIM_CLIENT_INVITE_ORIGIN", "https://192.0.2.1")
     monkeypatch.setenv("SWIM_DATABASE_URL", "postgresql+psycopg:///dayweave?host=main:5432&host=fallback")
     assert email_worker.main(["--check"]) == 0
+    monkeypatch.setenv("SWIM_CLIENT_INVITE_ORIGIN", "https://xn--bcher-kva.example")
+    assert email_worker.main(["--check"]) == 0
     monkeypatch.setenv("SWIM_DATABASE_URL", "postgresql+psycopg:///dayweave?host=main,fallback&port=5432,")
     assert email_worker.main(["--check"]) == 0
     assert worker_calls.mock_calls == []
@@ -154,6 +158,19 @@ def test_once_checks_the_database_then_processes_email_only(worker_calls, proces
     assert email_worker.main(["--once"]) == 0
     assert worker_calls.mock_calls == [call.demo_guard(), call.process_one(ANY, channel="email")]
     assert isinstance(worker_calls.process_one.call_args.args[0], ResendEmailProvider)
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_restore_mode_only_queues_verified_legacy_email(worker_calls, queued, capsys):
+    delivery_id = "cbd42474-de92-4518-8aca-9a408ab1034c"
+    worker_calls.restore.return_value = queued
+    exit_code = email_worker.main(["--restore-verified-unsent", delivery_id])
+    result = capsys.readouterr()
+    assert exit_code == (0 if queued else 1)
+    assert result.out == ("Verified legacy email queued.\n" if queued else "")
+    assert delivery_id not in result.err
+    assert worker_calls.mock_calls == [call.demo_guard(), call.restore(delivery_id)]
+    httpx.AsyncClient.assert_not_called()
 
 
 def test_polling_checks_the_database_and_waits_between_attempts(worker_calls):

@@ -33,6 +33,12 @@ test("uncertain queued and failed states say the email may have sent and never i
   assert.match(failed.detail, /do not resend/i);
 });
 
+test("temporary failure only promises a safe resend when the server permits one", () => {
+  const failed = delivery({ issue: "temporary_failure" });
+  assert.doesNotMatch(emailDeliveryPresentation(failed).detail, /safely queued again/i);
+  assert.match(emailDeliveryPresentation({ ...failed, can_resend: true }).detail, /safely queued again/i);
+});
+
 test("delivery renderer exposes only server-authorized recovery with card-local accessibility state", () => {
   const editable = delivery({
     id: "editable",

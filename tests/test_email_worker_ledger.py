@@ -225,7 +225,7 @@ def test_ended_confirmation_cannot_be_requeued(authenticated_api_client, monkeyp
         assert row.recipient != "current-client@example.com"
 
 
-@pytest.mark.parametrize("hostname", ["<client-origin>", "192.0.2.256", "[v1.example.test]"])
+@pytest.mark.parametrize("hostname", ["<client-origin>", "192.0.2.256", "[v1.example.test]", "xn--a.example.test"])
 def test_legacy_invite_with_an_invalid_saved_link_cannot_be_sent_or_requeued(authenticated_api_client, hostname):
     instructor = prepare()
     n.enqueue_invite(instructor, INVITE, "old-invite")
@@ -364,6 +364,8 @@ def test_resend_cannot_retry_an_old_attempt_without_a_fingerprint(authenticated_
     if history == "uncertain":
         [delivery] = client.get("/api/coach/email-deliveries").json()
         assert delivery["issue"] == "delivery_uncertain"
+    if history in {"automatic", "uncertain"}:
+        assert not n.restore_verified_unsent_email(queued.id)
     assert client.post(f"{path}/resend").status_code == 409
     assert client.put(f"{path}/contact", json={"email": "replacement@example.com"}).status_code == 409
 
@@ -395,6 +397,37 @@ def test_legacy_email_with_original_queue_state_can_send(authenticated_api_clien
         assert client.put(path, json={"email": recipient}).status_code == 200
     assert n.process_one(provider, channel="email")
     assert sent == [([recipient], queued.id)]
+
+
+def test_verified_cutover_restores_a_legacy_confirmation_contact_correction(authenticated_api_client):
+    client = authenticated_api_client
+    prepare(email=None)
+    delivery_id = _confirm_future_appointment(client)["email_delivery"]["id"]
+    contact_path = f"/api/coach/email-deliveries/{delivery_id}/contact"
+    recipient = "verified-first-send@example.com"
+    assert client.put(contact_path, json={"email": recipient}).status_code == 200
+    with db.SessionLocal.begin() as session:
+        event = session.get(NotificationEventDB, delivery_id)
+        event.template_context = {
+            key: value for key, value in event.template_context.items() if key != "email_unsubmitted"
+        }
+        assert event.next_attempt_at == event.updated_at
+    sent = []
+
+    def respond(request):
+        sent.append((json.loads(request.content)["to"], request.headers["Idempotency-Key"]))
+        return httpx.Response(200, json={"id": "432a39b5-c783-4136-a673-c2dd33bdd205"})
+
+    provider = _resend_with_transport(respond)
+    assert not n.process_one(provider, channel="email")
+    assert not sent
+    assert client.post(f"/api/coach/email-deliveries/{delivery_id}/resend").status_code == 409
+    assert n.restore_verified_unsent_email(delivery_id)
+    assert not n.restore_verified_unsent_email(delivery_id)
+    assert n.process_one(provider, channel="email")
+    assert sent == [([recipient], delivery_id)]
+    assert not n.restore_verified_unsent_email(delivery_id)
+    assert not n.process_one(provider, channel="email")
 
 
 def _resend_with_transport(handler):

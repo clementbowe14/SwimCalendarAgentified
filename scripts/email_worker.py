@@ -5,6 +5,7 @@ import os
 import sys
 from time import sleep
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError, SQLAlchemyError
@@ -23,6 +24,10 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="Validate local email configuration.")
     mode.add_argument("--once", action="store_true", help="Process at most one email ledger entry.")
+    mode.add_argument(
+        "--restore-verified-unsent", type=UUID, metavar="DELIVERY_ID",
+        help="Queue a held legacy email after independent verification that it was never submitted.",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -62,7 +67,14 @@ def main(argv: list[str] | None = None) -> int:
             print(error, file=sys.stderr)
             return 1
 
-        from app.notifications import process_one
+        from app.notifications import process_one, restore_verified_unsent_email
+
+        if args.restore_verified_unsent is not None:
+            if not restore_verified_unsent_email(str(args.restore_verified_unsent)):
+                print("The email is unavailable for verified first-send recovery.", file=sys.stderr)
+                return 1
+            print("Verified legacy email queued.")
+            return 0
 
         while True:
             processed = process_one(provider, channel="email")
