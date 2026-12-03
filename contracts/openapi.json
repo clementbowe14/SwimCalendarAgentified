@@ -2929,7 +2929,9 @@
           "kind": {
             "enum": [
               "invite",
-              "confirmation"
+              "confirmation",
+              "rescheduled",
+              "cancelled"
             ],
             "title": "Kind",
             "type": "string"

@@ -109,6 +109,17 @@ test("missing-intake and inactive delivery rows remain readable but non-editable
   assert.match(emailDeliveryLifecycleCopy(inactive), /appointment changed or is no longer active/i);
 });
 
+test("appointment changes show the email kind in the delivery list", () => {
+  const deliveries = [
+    delivery({ id: "move", kind: "rescheduled", status: "queued" }),
+    delivery({ id: "cancel", kind: "cancelled", status: "accepted" }),
+  ];
+  const html = renderRequestManagement({ ...snapshot, email_deliveries: deliveries });
+
+  assert.match(html, /Reschedule email/);
+  assert.match(html, /Cancellation email/);
+});
+
 test("delivery merge is monotonic by ID and updated_at and preserves omitted last-known cards", () => {
   const current = delivery({ id: "same", status: "delivered", updated_at: "2026-08-27T16:05:00Z" });
   const stale = delivery({ id: "same", status: "queued", updated_at: "2026-08-27T16:04:00Z" });

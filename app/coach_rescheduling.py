@@ -27,6 +27,7 @@ from app.coach_appointments import load_coach_appointment
 from app.external_calendar import CalendarBusySource, ExternalCalendarUnavailable
 from app.google_calendar_availability_fence import lock_current_google_calendar_availability_fence
 from app.models import AppointmentDB, AppointmentRescheduleOptionDB, LessonRequestDB, LocationInfo
+from app.notifications import enqueue_appointment_change
 from app.provider_settings import ProviderNotFound, ProviderSetupIncomplete, require_provider_setup
 from app.public_tokens import SLOT_OFFER_TTL_MINUTES
 
@@ -144,7 +145,9 @@ def reschedule_coach_appointment(
             now = _utc_now()
             if min(selection.expires_at, selection.start_time) <= now:
                 raise RescheduleOptionUnavailable()
-            return _replace_appointment(session, original, selection, now)
+            replacement = _replace_appointment(session, original, selection, now)
+            enqueue_appointment_change(session, original, linked, replacement=replacement)
+            return _response(replacement)
     except IntegrityError:
         raise SchedulingConflict("This time is no longer available. Refresh recommended times.") from None
     finally:
@@ -252,7 +255,7 @@ def _lock_calendar(session: Session, result: AvailabilityRange) -> None:
 
 def _replace_appointment(
     session: Session, original: AppointmentDB, option: AppointmentRescheduleOptionDB, now: datetime,
-) -> CoachAppointmentRescheduleResponse:
+) -> AppointmentDB:
     original.status = "rescheduled"
     original.revision += 1
     original.updated_at = now
@@ -269,7 +272,7 @@ def _replace_appointment(
         AppointmentRescheduleOptionDB.appointment_id == original.id,
         AppointmentRescheduleOptionDB.id != option.id,
     ).delete()
-    return _response(replacement)
+    return replacement
 
 
 def _response(appointment: AppointmentDB) -> CoachAppointmentRescheduleResponse:

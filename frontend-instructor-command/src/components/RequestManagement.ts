@@ -1,4 +1,4 @@
-import type { CoachEmailDelivery, CommandCenterSnapshot, LessonRequest } from "../api/types.js";
+import type { CoachEmailDelivery, CommandCenterSnapshot, EmailDeliveryKind, LessonRequest } from "../api/types.js";
 import {
   emailDeliveryLifecycleCopy,
   emailDeliveryPresentation,
@@ -147,6 +147,13 @@ function renderEmailDeliverySection(state: DeliverySectionUiState): string {
   `;
 }
 
+const emailDeliveryLabels: Record<EmailDeliveryKind, string> = {
+  invite: "Invitation email",
+  confirmation: "Confirmation email",
+  rescheduled: "Reschedule email",
+  cancelled: "Cancellation email",
+};
+
 function renderEmailDeliveryCard(
   delivery: CoachEmailDelivery,
   cardState: DeliveryCardUiState | undefined,
@@ -172,7 +179,7 @@ function renderEmailDeliveryCard(
       >
         <div class="email-delivery-card-head">
           <div>
-            <p class="eyebrow">${delivery.kind === "invite" ? "Invitation email" : "Confirmation email"}</p>
+            <p class="eyebrow">${emailDeliveryLabels[delivery.kind]}</p>
             <h3 id="${cardId}-title">${escapeHtml(delivery.client_name)}</h3>
           </div>
           <span class="delivery-status delivery-status-${presentation.tone}">${escapeHtml(presentation.label)}</span>
