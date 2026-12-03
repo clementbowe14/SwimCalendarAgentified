@@ -181,11 +181,10 @@ def find_available_swim_slots(
     calendar_busy_source: Optional[CalendarBusySource] = None,
     requested_start: datetime.datetime | None = None,
     target_location: LocationInfo | None = None,
-    session: Session | None = None,
 ) -> List[TimeSlotDTO]:
     """Find valid slots without retaining a secret-bearing busy source."""
 
-    try: source_handoff: list[Optional[CalendarBusySource]] = [calendar_busy_source]; calendar_busy_source = None; return _find_available_swim_slots(instructor_id, date_str, client_address, is_instructor_facility, duration_mins, buffer_policy, source_handoff, requested_start, target_location, session=session)
+    try: source_handoff: list[Optional[CalendarBusySource]] = [calendar_busy_source]; calendar_busy_source = None; return _find_available_swim_slots(instructor_id, date_str, client_address, is_instructor_facility, duration_mins, buffer_policy, source_handoff, requested_start, target_location)
     finally:
         try: calendar_busy_source = None; _clear_optional_calendar_busy_source_handoff(locals().get("source_handoff"))
         except BaseException:
@@ -206,16 +205,13 @@ def _find_available_swim_slots(
     calendar_busy_source_handoff: list[Optional[CalendarBusySource]],
     requested_start: datetime.datetime | None,
     target_location: LocationInfo | None,
-    *,
-    session: Session | None,
 ) -> List[TimeSlotDTO]:
     """
     Finds all valid swim lesson slots for a given client request on a specific date.
     Handles geocoding, instructor facility location preference, existing bookings, and distance buffers.
     """
-    session_options = {"session": session} if session is not None else {}
     try:
-        provider = require_provider_setup(instructor_id, **session_options)
+        provider = require_provider_setup(instructor_id)
     except ProviderNotFound as exc:
         raise ValueError(f"Instructor {instructor_id} not found.") from exc
 
@@ -235,7 +231,7 @@ def _find_available_swim_slots(
     ):
         return []
     target_loc = target_location or resolve_availability_location(provider, client_address, is_instructor_facility)
-    internal_events = routing_events_for_date(instructor_id, target_date, provider.timezone, **session_options)
+    internal_events = routing_events_for_date(instructor_id, target_date, provider.timezone)
     busy_start, busy_end = routing_calendar_window(day_start, day_end, internal_events)
     external_events = _external_busy_events(
         calendar_busy_source_handoff,
@@ -244,7 +240,7 @@ def _find_available_swim_slots(
         day_end=busy_end,
         internal_events=internal_events,
     )
-    policy = buffer_policy or load_buffer_policy(instructor_id, operation="availability", **session_options)
+    policy = buffer_policy or load_buffer_policy(instructor_id, operation="availability")
     start_utc = timezones.ensure_aware_utc(requested_start) if requested_start is not None else None
     return slots_for_working_day(
         provider, target_date, working_window, target_loc, [*internal_events, *external_events],
@@ -599,11 +595,10 @@ def book_swim_lesson(
     calendar_busy_source: Optional[CalendarBusySource] = None,
     expected_location_address: str | None = None,
     target_location: LocationInfo | None = None,
-    session: Session | None = None,
 ) -> dict:
     """Book a lesson without retaining a secret-bearing busy source."""
 
-    try: source_handoff: list[Optional[CalendarBusySource]] = [calendar_busy_source]; calendar_busy_source = None; return _book_swim_lesson(instructor_id, client_id, client_name, start_time_iso, duration_mins, location_address, idempotency_key, request_id, is_instructor_facility, buffer_policy, source_handoff, expected_location_address, target_location, session=session)
+    try: source_handoff: list[Optional[CalendarBusySource]] = [calendar_busy_source]; calendar_busy_source = None; return _book_swim_lesson(instructor_id, client_id, client_name, start_time_iso, duration_mins, location_address, idempotency_key, request_id, is_instructor_facility, buffer_policy, source_handoff, expected_location_address, target_location)
     finally:
         try: calendar_busy_source = None; _clear_optional_calendar_busy_source_handoff(locals().get("source_handoff"))
         except BaseException:
@@ -628,13 +623,10 @@ def _book_swim_lesson(
     calendar_busy_source_handoff: list[Optional[CalendarBusySource]],
     expected_location_address: str | None,
     target_location: LocationInfo | None,
-    *,
-    session: Session | None,
 ) -> dict:
     """Books an appointment after revalidating the authoritative schedule."""
-    session_options = {"session": session} if session is not None else {}
     try:
-        provider = load_provider_configuration(instructor_id, **session_options)
+        provider = load_provider_configuration(instructor_id)
     except ProviderNotFound as exc:
         raise ValueError(f"Instructor {instructor_id} not found.") from exc
     parsed_start = datetime.datetime.fromisoformat(start_time_iso)
@@ -670,7 +662,7 @@ def _book_swim_lesson(
             "message": f"Successfully booked swim lesson for {client_name} on {timezones.aware_to_local(start_time, provider.timezone).strftime('%b %d, %Y at %I:%M %p')}!",
         }
 
-    existing = db.get_appointment_by_idempotency_key(instructor_id, idempotency_key, **session_options)
+    existing = db.get_appointment_by_idempotency_key(instructor_id, idempotency_key)
     if existing is not None:
         return replay(existing, target_location)
 
@@ -680,7 +672,7 @@ def _book_swim_lesson(
     if expected_location_address is not None and location.address.strip() != expected_location_address:
         raise db.ScheduleConflictError("The appointment location changed after the availability search.")
 
-    policy = buffer_policy or load_buffer_policy(instructor_id, operation="direct_booking", **session_options)
+    policy = buffer_policy or load_buffer_policy(instructor_id, operation="direct_booking")
     available_slots = find_available_swim_slots(
         instructor_id=instructor_id,
         date_str=timezones.requested_local_date(start_time, provider.timezone).isoformat(),
@@ -693,11 +685,10 @@ def _book_swim_lesson(
         ),
         requested_start=start_time,
         target_location=location,
-        **session_options,
     )
     if not any(timezones.to_utc_storage(slot.start_time) == start_time_storage for slot in available_slots):
         if idempotency_key:
-            existing = db.get_appointment_by_idempotency_key(instructor_id, idempotency_key, **session_options)
+            existing = db.get_appointment_by_idempotency_key(instructor_id, idempotency_key)
             if existing is not None:
                 return replay(existing, location)
         raise db.ScheduleConflictError("The requested start is no longer available.")
@@ -714,7 +705,6 @@ def _book_swim_lesson(
         idempotency_key=idempotency_key,
         request_id=request_id,
         match_location=expected_location_address is not None,
-        **session_options,
     )
 
     return {

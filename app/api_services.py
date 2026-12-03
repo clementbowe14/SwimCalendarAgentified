@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 import math
 import re
+from threading import BoundedSemaphore
 from typing import NoReturn, Optional
 from urllib.parse import quote
 import uuid
@@ -92,6 +93,9 @@ from app.availability_search import (
     AvailabilityRange,
     availability_search_deadline,
     availability_search_session,
+    availability_write_transaction,
+    exact_slot_inputs_are_current,
+    lock_provider_scheduling_configuration,
     search_one_time_availability,
 )
 from app.calendar_connections import (
@@ -1063,6 +1067,7 @@ def _search_coach_one_time_availability(
     client_address: str,
     is_instructor_facility: bool,
     build_calendar_source: Callable[[Callable[[], Session]], CalendarBusySource],
+    compatibility_day: bool = False,
     excluded_start: datetime | None = None,
     deadline: float | None = None,
     excluded_appointment_id: str | None = None,
@@ -1075,6 +1080,7 @@ def _search_coach_one_time_availability(
             client_address=client_address,
             is_instructor_facility=is_instructor_facility,
             build_calendar_source=build_calendar_source,
+            compatibility_day=compatibility_day,
             excluded_start=excluded_start,
             deadline=deadline,
             excluded_appointment_id=excluded_appointment_id,
@@ -1220,7 +1226,8 @@ def book_coach_lesson(
     instructor_id: str,
     request: CoachBookLessonRequest,
     *,
-    build_calendar_source: Optional[Callable[[], CalendarBusySource]] = None,
+    permits: BoundedSemaphore,
+    build_calendar_source: Callable[[Callable[[], Session]], CalendarBusySource],
 ) -> BookLessonResponse:
     client_id = request.client_id or _client_id_from_name(request.client_name)
     try:
@@ -1271,32 +1278,49 @@ def book_coach_lesson(
             raise SchedulingConflict("The saved client location changed. Find new times for this client.")
         client_name = client["name"]
 
+    if not permits.acquire(blocking=False):
+        raise AvailabilitySearchBudgetExceeded()
     try:
-        with db.SessionLocal.begin() as session:
+        day = timezones.requested_local_date(requested_start, provider.timezone)
+        result = _search_coach_one_time_availability(
+            instructor_id,
+            OneTimeAvailabilityCriteria(start_date=day, end_date=day, duration_mins=request.duration_mins, limit=1),
+            client_address=client_address,
+            is_instructor_facility=request.is_instructor_facility,
+            build_calendar_source=build_calendar_source,
+            compatibility_day=True,
+            requested_start=requested_start,
+        )
+        location = result.location
+        if request.client_id is not None and location.address.strip() != client_address:
+            raise SchedulingConflict("The saved client location changed. Find new times for this client.")
+
+        start_storage = timezones.to_utc_storage(requested_start)
+        with availability_write_transaction(result) as session:
             db.lock_provider_schedule_starts(
-                session, instructor_id, provider.timezone, timezones.to_utc_storage(requested_start),
+                session, instructor_id, result.timezone, start_storage,
             )
-            policy = load_buffer_policy(instructor_id, operation="coach_booking", session=session)
-            location = _resolve_location(instructor_id, client_address, request.is_instructor_facility)
-            result = tools.book_swim_lesson(
-                instructor_id=instructor_id,
-                client_id=client_id,
-                client_name=client_name,
-                start_time_iso=requested_start.isoformat(),
-                duration_mins=request.duration_mins,
-                location_address=location.address,
-                expected_location_address=client_address if request.client_id is not None else None,
-                target_location=LocationInfo(**location.model_dump()),
-                idempotency_key=request.idempotency_key,
-                is_instructor_facility=request.is_instructor_facility,
-                buffer_policy=policy,
-                calendar_busy_source=(
-                    build_calendar_source() if build_calendar_source is not None else None
-                ),
-                session=session,
-            )
+            existing = db.get_appointment_by_idempotency_key(instructor_id, request.idempotency_key, session=session)
+            if existing:
+                _validate_coach_booking_replay(existing, instructor_id, client_id, request, requested_start)
+                if request.client_id is not None and (existing["lat"], existing["lng"]) != (location.lat, location.lng):
+                    raise IdempotencyConflict()
+            else:
+                if not result.slots:
+                    raise SchedulingConflict()
+                if result.calendar_fence is not None:
+                    lock_current_google_calendar_availability_fence(session, fence=result.calendar_fence)
+                lock_provider_scheduling_configuration(session, instructor_id)
+                if not exact_slot_inputs_are_current(session, result):
+                    raise SchedulingConflict()
+                appointment_id = db.save_appointment(
+                    instructor_id=instructor_id, client_id=client_id, title=f"Lesson with {client_name}",
+                    start_time=start_storage, end_time=start_storage + _duration_delta(request.duration_mins),
+                    location_address=location.address, lat=location.lat, lng=location.lng,
+                    idempotency_key=request.idempotency_key, match_location=request.client_id is not None, session=session,
+                )
     except ExternalCalendarUnavailable:
-        result = None
+        _raise_calendar_availability_unavailable()
     except db.ScheduleConflictError as exc:
         raise SchedulingConflict() from exc
     except db.IdempotencyKeyConflictError as exc:
@@ -1304,10 +1328,15 @@ def book_coach_lesson(
     except ProviderSetupIncomplete as exc:
         raise ProviderSetupRequired(list(exc.missing_fields)) from exc
     finally:
+        permits.release()
         del build_calendar_source
-    if result is None:
-        _raise_calendar_availability_unavailable()
-    return _coach_booking_response(instructor_id, result["appointment_id"], result["message"])
+    if existing:
+        return _coach_booking_replay_response(existing, request, result.timezone)
+    local_start = timezones.aware_to_local(requested_start, result.timezone)
+    return _coach_booking_response(
+        instructor_id, appointment_id,
+        f"Successfully booked swim lesson for {client_name} on {local_start.strftime('%b %d, %Y at %I:%M %p')}!",
+    )
 
 
 def _validate_coach_booking_replay(

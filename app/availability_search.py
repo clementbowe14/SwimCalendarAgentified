@@ -1,6 +1,7 @@
 """Bounded, provider-local search using the existing one-day scheduler."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from functools import partial
@@ -33,7 +34,9 @@ from app.google_calendar_availability_fence import (
     claim_google_calendar_availability_fence,
     revalidate_google_calendar_availability_fence,
 )
-from app.models import AppointmentDB, InstructorDB, LocationInfo, ProviderWorkingHoursDB, TimeSlotDTO
+from app.models import (
+    AppointmentDB, InstructorDB, LocationInfo, ProviderWorkingHoursDB, SchedulerSettingsDB, TimeSlotDTO,
+)
 from app.provider_settings import (
     ProviderConfiguration,
     ProviderNotFound,
@@ -124,7 +127,7 @@ class _BoundedRouting(BaseRoutingProvider):
 
 
 @dataclass(frozen=True)
-class _RescheduleInputs:
+class _ExactSlotInputs:
     provider: ProviderConfiguration
     policy: BufferPolicy
     day: date
@@ -142,7 +145,7 @@ class AvailabilityRange:
     empty_reason: AvailabilityEmptyReason | None
     calendar_fence: GoogleCalendarAvailabilityFence | None
     session_factory: Callable[[], Session]
-    reschedule_inputs: _RescheduleInputs | None = field(default=None, repr=False)
+    exact_slot_inputs: _ExactSlotInputs | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -228,7 +231,7 @@ def search_one_time_availability(
     if policy is not None:
         earliest = None
         limit = None
-        if not compatibility_day or requested_start is not None:
+        if not compatibility_day:
             earliest = timezones.ensure_aware_utc(now or datetime.now(timezones.UTC))
             limit = criteria.limit
         if requested_start is not None:
@@ -239,10 +242,10 @@ def search_one_time_availability(
             earliest=earliest, limit=limit, excluded_start=excluded_start, requested_start=requested_start,
         )
 
-    reschedule_inputs = None
+    exact_slot_inputs = None
     if requested_start is not None and start_date == end_date and slots and policy is not None:
         day = days[0]
-        reschedule_inputs = _RescheduleInputs(provider, policy, day.date, tuple(day.events), excluded_appointment_id)
+        exact_slot_inputs = _ExactSlotInputs(provider, policy, day.date, tuple(day.events), excluded_appointment_id)
 
     routing.check_deadline()
     if fence is not None:
@@ -250,19 +253,42 @@ def search_one_time_availability(
     routing.check_deadline()
     return AvailabilityRange(
         start_date, end_date, provider.timezone, location,
-        slots, None if slots else empty_reason, fence, sessions, reschedule_inputs,
+        slots, None if slots else empty_reason, fence, sessions, exact_slot_inputs,
     )
 
 
-def reschedule_inputs_are_current(
+@contextmanager
+def availability_write_transaction(result: AvailabilityRange) -> Iterator[Session]:
+    try:
+        with result.session_factory() as session, session.begin():
+            yield session
+    except OperationalError as exc:
+        if getattr(exc.orig, "sqlstate", None) in {"55P03", "57014"}:
+            raise AvailabilitySearchBudgetExceeded() from None
+        raise
+
+
+def lock_provider_scheduling_configuration(session: Session, instructor_id: str) -> None:
+    # Provider settings hold this row while replacing working hours.
+    # Its foreign key lock also keeps a first-time scheduling policy insert behind this commit.
+    session.query(InstructorDB.id).filter_by(id=instructor_id).with_for_update().one()
+    session.query(ProviderWorkingHoursDB.weekday).filter_by(instructor_id=instructor_id).order_by(
+        ProviderWorkingHoursDB.weekday,
+    ).with_for_update(read=True).all()
+    session.query(SchedulerSettingsDB.instructor_id).filter_by(
+        instructor_id=instructor_id,
+    ).with_for_update(read=True).one_or_none()
+
+
+def exact_slot_inputs_are_current(
     session: Session,
     result: AvailabilityRange,
     *,
-    excluded_appointment_id: str,
+    excluded_appointment_id: str | None = None,
 ) -> bool:
     """Compare the exact slot's database inputs in the caller's write transaction."""
-    inputs = result.reschedule_inputs
-    if inputs is None or not excluded_appointment_id or inputs.excluded_appointment_id != excluded_appointment_id:
+    inputs = result.exact_slot_inputs
+    if inputs is None or inputs.excluded_appointment_id != excluded_appointment_id:
         return False
 
     instructor_id = inputs.provider.id

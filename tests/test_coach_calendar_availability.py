@@ -1,10 +1,13 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
+from threading import BoundedSemaphore
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import event
 
 from app import api_services, config, db, google_calendar_freebusy_deadline, google_calendar_token_deadline, timezones
 from app.api import create_app
@@ -519,14 +522,77 @@ def test_direct_booking_replay_needs_no_calendar_source(connected_calendar, monk
     booked = connected_calendar.post(BOOKINGS_PATH, json=booking)
     assert booked.status_code == 200, booked.text
     del connected_calendar.app.state.calendar_busy_source_factory
-    replayed = connected_calendar.post(BOOKINGS_PATH, json=booking)
-    mismatched = connected_calendar.post(BOOKINGS_PATH, json={**booking, "duration_mins": 30})
+    permits = BoundedSemaphore(1)
+    permits.acquire()
+    monkeypatch.setattr(connected_calendar.app.state, "provider_availability_reads", permits)
+    try:
+        replayed = connected_calendar.post(BOOKINGS_PATH, json=booking)
+        mismatched = connected_calendar.post(BOOKINGS_PATH, json={**booking, "duration_mins": 30})
+        waiting = connected_calendar.post(BOOKINGS_PATH, json={**booking, "idempotency_key": "new-booking-when-busy"})
+    finally:
+        permits.release()
 
     assert replayed.status_code == 200, replayed.text
     assert replayed.json()["appointment_id"] == booked.json()["appointment_id"]
     assert mismatched.status_code == 409, mismatched.text
     assert mismatched.json()["error"]["code"] == "IDEMPOTENCY_KEY_CONFLICT"
+    assert waiting.status_code == 503, waiting.text
+    assert waiting.json()["error"]["code"] == "AVAILABILITY_SEARCH_BUDGET_EXCEEDED"
     assert query.call_count == 2
+
+
+def test_booking_verifies_calendar_and_releases_connections_before_taking_the_write_lock(connected_calendar, monkeypatch):
+    query = _install_booking_calendar(monkeypatch)
+    booking = _request_first_available_booking(connected_calendar)
+    lock = db.lock_provider_schedule_starts
+    write_connection = None
+    nested_checkouts = []
+    calendar_calls_at_lock = []
+
+    def enter_write(session, *args):
+        nonlocal write_connection
+        lock(session, *args)
+        write_connection = session.connection()
+        calendar_calls_at_lock.append(query.call_count)
+
+    def track_checkout(*args):
+        if write_connection is not None:
+            nested_checkouts.append(True)
+
+    def exit_write(connection):
+        nonlocal write_connection
+        if connection is write_connection:
+            write_connection = None
+
+    monkeypatch.setattr(db, "lock_provider_schedule_starts", enter_write)
+    event.listen(db.engine, "checkout", track_checkout)
+    event.listen(db.engine, "commit", exit_write)
+    event.listen(db.engine, "rollback", exit_write)
+    try:
+        response = connected_calendar.post(BOOKINGS_PATH, json=booking)
+    finally:
+        event.remove(db.engine, "checkout", track_checkout)
+        event.remove(db.engine, "commit", exit_write)
+        event.remove(db.engine, "rollback", exit_write)
+    assert response.status_code == 200, response.text
+    assert calendar_calls_at_lock == [2]
+    assert not nested_checkouts
+
+
+def test_waiting_for_the_booking_write_lock_fails_quickly_and_can_retry(connected_calendar, monkeypatch):
+    _install_booking_calendar(monkeypatch)
+    booking = _request_first_available_booking(connected_calendar)
+    start = timezones.to_utc_storage(datetime.fromisoformat(booking["start_time"]))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with db.SessionLocal.begin() as holder:
+            db.lock_provider_schedule_starts(holder, "inst_001", "America/Chicago", start)
+            response = pool.submit(connected_calendar.post, BOOKINGS_PATH, json=booking).result(timeout=6)
+            assert response.status_code == 503, response.text
+            assert response.json()["error"]["code"] == "AVAILABILITY_SEARCH_BUDGET_EXCEEDED"
+
+    assert db.get_appointment_by_idempotency_key("inst_001", booking["idempotency_key"]) is None
+    retried = connected_calendar.post(BOOKINGS_PATH, json=booking)
+    assert retried.status_code == 200, retried.text
 
 
 def _install_booking_calendar(monkeypatch):

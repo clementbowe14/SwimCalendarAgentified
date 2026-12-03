@@ -63,9 +63,9 @@ def test_finder_books_the_selected_client_in_the_expected_account(authenticated_
     assert different_location.json()["error"]["code"] == "IDEMPOTENCY_KEY_CONFLICT"
     geocode.assert_called_once_with(payload["client_address"])
 
-    # An identical booking may commit after both early idempotency reads.
+    # An identical booking may commit before the locked idempotency read.
     lookup = db.get_appointment_by_idempotency_key
-    found_on_retry = iter([False, False, True])
+    found_on_retry = iter([False, True])
 
     def see_concurrent_booking(*args, **kwargs):
         return lookup(*args, **kwargs) if next(found_on_retry) else None
@@ -104,13 +104,13 @@ def test_finder_booking_rejects_a_facility_change_for_the_selected_slot(
             session.get(InstructorDB, "inst_001").service_address = "New service location"
 
     if change_during_recheck:
-        require_setup = tools.require_provider_setup
+        lock = db.lock_provider_schedule_starts
 
-        def load_changed_provider(instructor_id, **kwargs):
+        def lock_after_facility_move(*args, **kwargs):
             change_facility()
-            return require_setup(instructor_id, **kwargs)
+            return lock(*args, **kwargs)
 
-        monkeypatch.setattr(tools, "require_provider_setup", load_changed_provider)
+        monkeypatch.setattr(db, "lock_provider_schedule_starts", lock_after_facility_move)
     else:
         change_facility()
     key = "book-stale-finder-facility"

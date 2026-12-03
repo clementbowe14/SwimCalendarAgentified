@@ -542,6 +542,7 @@ def create_booking(
         return book_coach_lesson(
             coach.instructor_id,
             request,
+            permits=http_request.app.state.provider_availability_reads,
             build_calendar_source=partial(
                 _google_calendar_availability_source, http_request.app.state, coach.instructor_id
             ),

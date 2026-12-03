@@ -116,16 +116,16 @@ def test_exact_reschedule_search_uses_saved_location_and_checks_candidate_filter
     assert slot.start_time.isoformat() == "2026-11-24T13:15:00-06:00"
     assert slot.evidence is not None
     assert result.location == reschedule_search.keywords["target_location"]
-    assert result.reschedule_inputs is not None
-    assert search().reschedule_inputs is None
+    assert result.exact_slot_inputs is not None
+    assert search().exact_slot_inputs is None
     range_criteria = criteria.model_copy(update={"end_date": date(2026, 11, 25)})
     range_result = reschedule_search(range_criteria, requested_start=requested, excluded_appointment_id="original")
     assert [item.start_time for item in range_result.slots] == [slot.start_time]
-    assert range_result.reschedule_inputs is None
+    assert range_result.exact_slot_inputs is None
     for unavailable in (NOW - timedelta(minutes=15), requested + timedelta(minutes=1), requested + timedelta(minutes=30)):
         rejected = search(requested_start=unavailable)
         assert rejected.slots == []
-        assert rejected.reschedule_inputs is None
+        assert rejected.exact_slot_inputs is None
 
     query = Mock(return_value=CalendarBusySnapshot(
         "verified", (CalendarBusyInterval(requested, requested + timedelta(minutes=30)),),
@@ -161,7 +161,7 @@ def test_reschedule_rechecks_snapshot_in_the_supplied_transaction(reschedule_sea
         criteria, requested_start=datetime.fromisoformat("2026-11-24T13:15:00-06:00"),
         excluded_appointment_id="original",
     )
-    recheck = availability_search.reschedule_inputs_are_current
+    recheck = availability_search.exact_slot_inputs_are_current
     factory = db.SessionLocal
     with factory.begin() as session:
         unexpected = Mock(side_effect=AssertionError("Revalidation should only read the supplied session."))
