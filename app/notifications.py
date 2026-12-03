@@ -47,6 +47,7 @@ KNOWN_RESEND_FAILURES = {"provider_retryable", "provider_permanent", "attempts_e
 MISSING_RECIPIENT_FAILURES = {"invalid_recipient", "missing_recipient"}
 _EMAIL_UNSUBMITTED = "email_unsubmitted"
 _EMAIL_FINGERPRINT = "email_payload_fingerprint"
+_INVITE_RECIPIENT_CLIENT_ID = "invite_recipient_client_id"
 FAILURE_ISSUES = {
     "invalid_recipient": "invalid_address",
     "missing_recipient": "missing_address",
@@ -68,9 +69,15 @@ def _email_recipient(raw: str | None) -> str | None:
         return None
 
 
-def _enqueue_email(session, invite_token, instructor_id, kind, logical_key, context, request_id=None):
+def _enqueue_email(
+    session, invite_token, instructor_id, kind, logical_key, context, request_id=None,
+    *, invite_client: ClientDB | None = None,
+):
     intake = session.query(InviteIntakeDB).filter_by(invite_token=invite_token).first()
     raw = intake.guardian_email if intake is not None else None
+    if intake is None and invite_client is not None:
+        raw = invite_client.email
+        context = {**context, _INVITE_RECIPIENT_CLIENT_ID: invite_client.id}
     recipient = _email_recipient(raw)
     event = NotificationEventDB(
         instructor_id=instructor_id, invite_token=invite_token, request_id=request_id,
@@ -231,8 +238,16 @@ def enqueue_invite_for_coach(instructor_id, invite_token, idempotency_key):
         if events and any(e.invite_token != invite_token for e in events):
             raise IdempotencyConflict()
         if not events:
+            invite_client = None
+            if invite.client_id is not None:
+                invite_client = session.query(ClientDB).filter_by(
+                    id=invite.client_id, instructor_id=instructor_id, status="active",
+                ).one_or_none()
+                if invite_client is None:
+                    raise InviteNotFound()
             events = [_enqueue_email(
                 session, invite_token, instructor_id, "invite", logical_key, _invite_context(invite_token, provider),
+                invite_client=invite_client,
             )]
         result = CoachInviteNotificationResult(
             notifications=_email_statuses(events),
@@ -347,13 +362,16 @@ def correct_coach_email_delivery_contact(
         _requeue_email(event)
         event.template_context = _unsubmitted_email_context(_event_context(event))
 
-        if graph.intake is not None:
+        uses_saved_client = _INVITE_RECIPIENT_CLIENT_ID in _event_context(event)
+        if graph.intake is not None and not uses_saved_client:
             graph.intake.guardian_email = normalized
             graph.intake.updated_at = datetime.utcnow()
         if graph.lesson_request is not None:
             graph.lesson_request.client_email = normalized
             graph.lesson_request.updated_at = datetime.utcnow()
         if graph.client is not None:
+            if uses_saved_client and graph.client.email != normalized:
+                graph.client.revision += 1
             graph.client.email = normalized
             graph.client.updated_at = datetime.utcnow()
 
@@ -542,6 +560,8 @@ def _coach_delivery_response(
     client_name = "Client"
     if graph.lesson_request is not None:
         client_name = graph.lesson_request.client_name
+    elif _INVITE_RECIPIENT_CLIENT_ID in _event_context(event) and graph.client is not None:
+        client_name = graph.client.name
     elif graph.intake is not None:
         client_name = graph.intake.client_name
     elif event.appointment_id is not None and graph.client is not None:
@@ -583,6 +603,11 @@ def _source_state(
             or invite.revoked_at is not None
             or invite.expires_at <= timezones.to_utc_storage(now)
             or client_email_link(context.get("invite_url"), token_field="invite_token") is None
+            or (invite.client_id is not None and (graph.client is None or graph.client.status != "active"))
+            or (
+                _INVITE_RECIPIENT_CLIENT_ID in context
+                and invite.client_id != context[_INVITE_RECIPIENT_CLIENT_ID]
+            )
         ):
             return "invite_inactive"
         return "active"
@@ -634,7 +659,10 @@ def _appointment_snapshot_matches(event: NotificationEventDB, appointment: Appoi
 
 
 def _delivery_contact_is_editable(event: NotificationEventDB, graph: _DeliverySourceGraph) -> bool:
-    return graph.intake is not None or (event.appointment_id is not None and graph.client is not None)
+    return graph.intake is not None or (
+        graph.client is not None
+        and (event.appointment_id is not None or _INVITE_RECIPIENT_CLIENT_ID in _event_context(event))
+    )
 
 
 def _confirmation_source_is_active(
@@ -701,6 +729,8 @@ def _delivery_conflict() -> ApiException:
 def _email_recipient_is_current(event: NotificationEventDB, graph: _DeliverySourceGraph) -> bool:
     if event.appointment_id is not None:
         raw = _appointment_contact(graph)
+    elif _INVITE_RECIPIENT_CLIENT_ID in _event_context(event):
+        raw = graph.client.email if graph.client is not None else None
     else:
         raw = graph.intake.guardian_email if graph.intake is not None else None
     return bool(event.recipient and _email_recipient(raw) == event.recipient)

@@ -176,6 +176,58 @@ test("New client stays keyboard-accessible when invites load and expire", async 
   await expect(page.getByRole("heading", { name: "Availability finder" })).toBeVisible();
 });
 
+test("emails a saved client's invite with one retry key and shows actual delivery status", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.clock.setFixedTime(now);
+  const saved = invite("saved /+%", { client_id: client.id, client_name: client.name });
+  const pending = deferred();
+  const keys: string[] = [];
+  await mockProvider(page, async (route) => {
+    const request = route.request();
+    if (request.method() === "GET") return route.fulfill({ json: { invites: [saved, invite("new-client")] } });
+    expect(new URL(request.url()).pathname).toBe(`${invitePath}/${encodeURIComponent(saved.id)}/notifications`);
+    expect(await request.headerValue("x-expected-instructor-id")).toBe(encodeURIComponent(firstOwner));
+    expect(await request.headerValue("x-csrf-protection")).toBe("1");
+    expect(request.postData()).toBeNull();
+    const key = await request.headerValue("idempotency-key");
+    expect(key).toMatch(/^invite-email-[a-f0-9]{64}$/);
+    keys.push(key!);
+    if (keys.length === 1) {
+      await pending.promise;
+      return route.abort();
+    }
+    return route.fulfill({ status: 202, json: { email_delivery: {
+      id: "invite-delivery", kind: "invite", status: keys.length === 2 ? "queued" : "accepted",
+      updated_at: now.toISOString(), client_id: client.id, client_name: client.name,
+      issue: null, source_state: "active", can_resend: false, can_edit_contact: false,
+    } } });
+  });
+
+  await page.goto("/");
+  await openClients(page);
+  const row = inviteRow(page, client.name);
+  const email = row.getByRole("button", { name: "Email invite" });
+  await expect(email).toBeEnabled();
+  const bounds = await email.boundingBox();
+  expect(bounds?.height).toBeGreaterThanOrEqual(44);
+  expect((bounds?.x ?? 0) + (bounds?.width ?? 0)).toBeLessThanOrEqual(320);
+  await expect(inviteRow(page, "New client").getByRole("button", { name: "Email invite" })).toHaveCount(0);
+  await email.click();
+  await expect(email).toBeDisabled();
+  await expect(row.getByRole("status")).toContainText("Queuing invite email");
+  pending.release();
+  await expect(row.getByRole("alert")).toContainText("Couldn’t confirm the invite email");
+  await email.click();
+  await expect(row.getByRole("status")).toContainText("Queued to send.");
+  await expect(row.getByRole("status")).toBeFocused();
+  await page.reload();
+  await openClients(page);
+  await email.click();
+  await expect(row.getByRole("status")).toContainText("Accepted by email service.");
+  expect(keys).toHaveLength(3);
+  expect(new Set(keys).size).toBe(1);
+});
+
 test("a missing share origin leaves existing invites revocable", async ({ page }) => {
   await page.clock.setFixedTime(now);
   const existing = invite("no-origin", { client_name: "Existing invite", share_url: null });

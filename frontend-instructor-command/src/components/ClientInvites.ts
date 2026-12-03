@@ -98,6 +98,9 @@ function renderInvite(
           ${canCopy ? `<button class="secondary-action" type="button" data-invite-action="copy"
             data-invite-focus="copy-${index}"
             aria-describedby="client-invite-recipient-${index}"${disabled}>Copy link</button>` : ""}
+          ${canCopy && invite.client_id !== null ? `<button class="secondary-action" type="button" data-invite-action="email"
+            data-invite-focus="email-${index}"
+            aria-describedby="client-invite-recipient-${index}"${disabled}>Email invite</button>` : ""}
           <button class="secondary-compact" type="button" data-invite-action="revoke"
             data-invite-focus="revoke-${index}"
             aria-describedby="client-invite-recipient-${index}"${disabled}>Revoke</button>

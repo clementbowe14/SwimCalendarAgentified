@@ -490,14 +490,13 @@ def test_worker_and_contact_replay_serialize_on_event_lock(authenticated_api_cli
 
 
 def test_missing_intake_is_noneditable_and_never_fabricated(authenticated_api_client):
-    with db.SessionLocal() as session:
-        session.query(InviteIntakeDB).filter_by(invite_token=INVITE).delete()
-        session.commit()
-    delivery_id = _enqueue_invite_email(
-        authenticated_api_client,
-        "missing-intake",
-        ensure_contact=False,
+    invite = authenticated_api_client.post("/api/coach/invites", json={"client_id": None}).json()
+    response = authenticated_api_client.post(
+        f"/api/coach/invites/{invite['id']}/notifications",
+        headers={"Idempotency-Key": "missing-intake"},
     )
+    assert response.status_code == 202, response.text
+    delivery_id = response.json()["email_delivery"]["id"]
     listed = authenticated_api_client.get("/api/coach/email-deliveries").json()[0]
     assert listed["id"] == delivery_id
     assert listed["status"] == "skipped"
@@ -509,7 +508,81 @@ def test_missing_intake_is_noneditable_and_never_fabricated(authenticated_api_cl
     )
     assert response.status_code == 409
     with db.SessionLocal() as session:
-        assert session.query(InviteIntakeDB).filter_by(invite_token=INVITE).count() == 0
+        assert session.query(InviteIntakeDB).filter_by(invite_token=invite["id"]).count() == 0
+
+
+@pytest.mark.parametrize("change", [None, "address_changed", "deactivated"])
+def test_saved_client_invite_before_intake_rechecks_profile_at_dispatch(authenticated_api_client, change):
+    token = _create_saved_client_invite(authenticated_api_client, "saved.contact@example.com")
+    path = f"/api/coach/invites/{token}/notifications"
+    headers = {"Idempotency-Key": "saved-client-email", "X-Expected-Instructor-Id": "inst_001"}
+    wrong_owner = authenticated_api_client.post(path, headers={**headers, "X-Expected-Instructor-Id": "changed"})
+    assert wrong_owner.status_code == 409
+    first = authenticated_api_client.post(path, headers=headers)
+    assert first.status_code == 202, first.text
+    delivery = first.json()["email_delivery"]
+    assert delivery["status"] == "queued"
+    assert delivery["client_id"] == "client_sofia"
+    assert delivery["client_name"] == "Sofia Martinez"
+    assert "saved.contact@example.com" not in first.text
+    assert authenticated_api_client.post(path, headers=headers).json() == first.json()
+
+    with db.SessionLocal.begin() as session:
+        client = session.get(ClientDB, "client_sofia")
+        if change == "deactivated":
+            client.status = "deactivated"
+            client.deactivated_at = datetime.utcnow()
+        elif change == "address_changed":
+            client.email = "updated.contact@example.com"
+        assert session.query(InviteIntakeDB).filter_by(invite_token=token).count() == 0
+
+    provider = Provider()
+    assert n.process_one(provider) is (change is None)
+    if change is None:
+        assert [message.recipient for message, _ in provider.calls] == ["saved.contact@example.com"]
+        assert authenticated_api_client.post(path, headers=headers).json()["email_delivery"]["status"] == "accepted"
+        assert not n.process_one(provider)
+    else:
+        assert not provider.calls
+        state = authenticated_api_client.get("/api/coach/email-deliveries").json()[0]
+        assert state["status"] == "skipped"
+        assert state["can_edit_contact"] is (change == "address_changed")
+        if change == "deactivated":
+            assert state["source_state"] == "invite_inactive"
+            assert authenticated_api_client.post(path, headers={"Idempotency-Key": "fresh"}).status_code == 404
+    with db.SessionLocal() as session:
+        assert session.query(NotificationEventDB).filter_by(invite_token=token).count() == 1
+
+
+@pytest.mark.parametrize(("email", "issue"), [(None, "missing_address"), ("invalid", "invalid_address")])
+def test_saved_client_invite_recovers_address_on_profile_without_intake(authenticated_api_client, email, issue):
+    token = _create_saved_client_invite(authenticated_api_client, email)
+    response = authenticated_api_client.post(
+        f"/api/coach/invites/{token}/notifications", headers={"Idempotency-Key": "repair-saved-email"},
+    )
+    assert response.status_code == 202, response.text
+    delivery = response.json()["email_delivery"]
+    assert (delivery["status"], delivery["issue"], delivery["can_edit_contact"]) == ("skipped", issue, True)
+
+    corrected = authenticated_api_client.put(
+        f"/api/coach/email-deliveries/{delivery['id']}/contact", json={"email": "repaired@example.com"},
+    )
+    assert corrected.status_code == 200, corrected.text
+    assert corrected.json()["status"] == "queued"
+    provider = Provider()
+    assert n.process_one(provider)
+    assert [message.recipient for message, _ in provider.calls] == ["repaired@example.com"]
+    with db.SessionLocal() as session:
+        assert session.get(ClientDB, "client_sofia").email == "repaired@example.com"
+        assert session.query(InviteIntakeDB).filter_by(invite_token=token).count() == 0
+
+
+def _create_saved_client_invite(authenticated_api_client, email: str | None) -> str:
+    with db.SessionLocal.begin() as session:
+        session.get(ClientDB, "client_sofia").email = email
+    invite = authenticated_api_client.post("/api/coach/invites", json={"client_id": "client_sofia"})
+    assert invite.status_code == 201, invite.text
+    return invite.json()["id"]
 
 
 def test_empty_confirmation_snapshot_and_appointment_set_fail_closed(

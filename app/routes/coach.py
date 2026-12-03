@@ -184,7 +184,7 @@ async def send_invite_notification(
     request: Request,
     response: Response,
     idempotency_key: str = Header(min_length=1, max_length=200),
-    coach: CoachContext = Depends(get_current_coach),
+    coach: CoachContext = Depends(get_expected_instructor_coach),
 ) -> InviteNotificationResponse:
     if await request.body():
         raise ApiException("VALIDATION_ERROR", "This endpoint does not accept a request body.", 422)

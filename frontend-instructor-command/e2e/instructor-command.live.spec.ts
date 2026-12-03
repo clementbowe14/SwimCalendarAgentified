@@ -12,6 +12,7 @@ import type {
   CalendarLinks,
   ClientInvite,
   CoachAgenda,
+  CoachEmailDelivery,
   CoachLessonRequestConfirmResponse,
   CommandCenterSnapshot,
   ProviderBlocker,
@@ -721,7 +722,7 @@ test.describe("instructor command real-backend integration", () => {
     }
   });
 
-  test("creates and copies both kinds of invite, then revokes only the selected link", async ({ browser, page }) => {
+  test("creates both kinds of invite, emails the saved client, and revokes only the selected link", async ({ browser, page }) => {
     await page.setViewportSize({ width: 360, height: 800 });
     const copiedLinks: string[] = [];
     await page.exposeFunction("captureInviteLink", (url: string) => { copiedLinks.push(url); });
@@ -770,6 +771,16 @@ test.describe("instructor command real-backend integration", () => {
     const linked = await createAndCopy(existing!.id, existing!.name);
     const clientPage = await browser.newPage({ viewport: { width: 393, height: 851 } });
     try {
+      const inviteEmail = page.waitForResponse((response) =>
+        response.request().method() === "POST" && response.url().endsWith(`/invites/${linked.id}/notifications`),
+      );
+      const linkedRow = history.getByRole("listitem").first();
+      await linkedRow.getByRole("button", { name: "Email invite" }).click();
+      const queued = await jsonResponse<{ email_delivery: CoachEmailDelivery }>(await inviteEmail, "queue saved client email");
+      expect(queued.email_delivery).toMatchObject({ kind: "invite", status: "queued", client_id: existing!.id });
+      expect(queued.email_delivery).not.toHaveProperty("recipient");
+      await expect(linkedRow.getByRole("status")).toContainText("Queued to send.");
+
       await clientPage.goto(newLink.url);
       await expect(clientPage.getByLabel("Client name")).toHaveValue("");
       await clientPage.getByLabel("Client name").fill("Live invite client");
