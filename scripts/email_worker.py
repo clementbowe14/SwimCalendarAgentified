@@ -4,7 +4,7 @@ import argparse
 import os
 import sys
 from time import sleep
-from typing import TYPE_CHECKING
+from typing import NoReturn, TYPE_CHECKING
 from uuid import UUID
 
 from sqlalchemy.engine import make_url
@@ -19,8 +19,13 @@ if TYPE_CHECKING:
     from app.notifications import NotificationProvider
 
 
+class _WorkerArgumentParser(argparse.ArgumentParser):
+    def error(self, _message: str) -> NoReturn:
+        super().error("Invalid email worker arguments.")
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = _WorkerArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="Validate local email configuration.")
     mode.add_argument("--once", action="store_true", help="Process at most one email ledger entry.")

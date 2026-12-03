@@ -182,6 +182,19 @@ def test_restore_mode_does_not_display_a_malformed_id(worker_calls, capsys):
     httpx.AsyncClient.assert_not_called()
 
 
+@pytest.mark.parametrize("extra", ["3149fbec-6f37-4cb4-8693-dfe08a762da3", "synthetic-recipient@example.com"])
+def test_worker_argument_errors_hide_extra_values(worker_calls, capsys, extra):
+    with pytest.raises(SystemExit) as error:
+        email_worker.main(["--restore-verified-unsent", "cbd42474-de92-4518-8aca-9a408ab1034c", extra])
+    assert error.value.code == 2
+    stderr = capsys.readouterr().err
+    assert "Invalid email worker arguments." in stderr
+    assert extra not in stderr
+    assert "cbd42474-de92-4518-8aca-9a408ab1034c" not in stderr
+    assert worker_calls.mock_calls == []
+    httpx.AsyncClient.assert_not_called()
+
+
 def test_polling_checks_the_database_and_waits_between_attempts(worker_calls):
     worker_calls.process_one.side_effect = [True, False, KeyboardInterrupt]
     assert email_worker.main([]) == 130
