@@ -1,13 +1,13 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import event
+from sqlalchemy import event, text
 
 from app import api_services, config, db, google_calendar_freebusy_deadline, google_calendar_token_deadline, timezones
 from app.api import create_app
@@ -579,13 +579,47 @@ def test_booking_verifies_calendar_and_releases_connections_before_taking_the_wr
     assert not nested_checkouts
 
 
-def test_waiting_for_the_booking_write_lock_fails_quickly_and_can_retry(connected_calendar, monkeypatch):
+def test_direct_booking_replays_an_identical_commit_that_finishes_during_calendar_verification(
+    connected_calendar, monkeypatch,
+):
+    query = _install_booking_calendar(monkeypatch)
+    booking = _request_first_available_booking(connected_calendar)
+    checking_calendar, other_finished = Event(), Event()
+
+    def verify_calendar(**_):
+        if not checking_calendar.is_set():
+            checking_calendar.set()
+            other_finished.wait(timeout=6)
+            raise ExternalCalendarTimeout()
+        return CalendarBusySnapshot("verified", ())
+
+    query.side_effect = verify_calendar
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        waiting = pool.submit(connected_calendar.post, BOOKINGS_PATH, json=booking)
+        try:
+            assert checking_calendar.wait(timeout=6)
+            committed = connected_calendar.post(BOOKINGS_PATH, json=booking)
+        finally:
+            other_finished.set()
+        replayed = waiting.result(timeout=6)
+
+    assert committed.status_code == 200, committed.text
+    assert replayed.status_code == 200, replayed.text
+    assert replayed.json() == committed.json()
+    assert query.call_count == 3
+
+
+@pytest.mark.parametrize("locked_write", ["schedule", "insert"])
+def test_waiting_for_the_booking_write_lock_fails_quickly_and_can_retry(connected_calendar, monkeypatch, locked_write):
     _install_booking_calendar(monkeypatch)
     booking = _request_first_available_booking(connected_calendar)
     start = timezones.to_utc_storage(datetime.fromisoformat(booking["start_time"]))
     with ThreadPoolExecutor(max_workers=1) as pool:
         with db.SessionLocal.begin() as holder:
-            db.lock_provider_schedule_starts(holder, "inst_001", "America/Chicago", start)
+            if locked_write == "schedule":
+                db.lock_provider_schedule_starts(holder, "inst_001", "America/Chicago", start)
+            else:
+                holder.execute(text("LOCK TABLE appointments IN SHARE MODE"))
             response = pool.submit(connected_calendar.post, BOOKINGS_PATH, json=booking).result(timeout=6)
             assert response.status_code == 503, response.text
             assert response.json()["error"]["code"] == "AVAILABILITY_SEARCH_BUDGET_EXCEEDED"

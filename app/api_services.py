@@ -1234,13 +1234,7 @@ def book_coach_lesson(
         provider = load_provider_configuration(instructor_id)
     except ProviderNotFound as exc:
         raise ResourceNotFound("The instructor could not be found.") from exc
-    try:
-        existing = db.get_appointment_by_idempotency_key(
-            instructor_id,
-            request.idempotency_key,
-        )
-    except db.IdempotencyKeyConflictError as exc:
-        raise IdempotencyConflict() from exc
+    existing = _find_coach_booking_replay(instructor_id, request.idempotency_key)
     try:
         requested_start = _canonical_request_time(request.start_time, provider.timezone)
     except timezones.InvalidTimezoneError as exc:
@@ -1319,8 +1313,17 @@ def book_coach_lesson(
                     location_address=location.address, lat=location.lat, lng=location.lng,
                     idempotency_key=request.idempotency_key, match_location=request.client_id is not None, session=session,
                 )
-    except ExternalCalendarUnavailable:
-        _raise_calendar_availability_unavailable()
+    except (
+        AvailabilitySearchBudgetExceeded, CalendarAvailabilityUnavailable, ExternalCalendarUnavailable,
+        RoutingEstimateFailedApiError, RoutingProviderUnavailableApiError, RoutingTimeoutApiError,
+    ) as exc:
+        existing = _find_coach_booking_replay(instructor_id, request.idempotency_key)
+        if existing is not None:
+            _validate_coach_booking_replay(existing, instructor_id, client_id, request, requested_start)
+            return _coach_booking_replay_response(existing, request, provider.timezone)
+        if isinstance(exc, ExternalCalendarUnavailable):
+            _raise_calendar_availability_unavailable()
+        raise
     except db.ScheduleConflictError as exc:
         raise SchedulingConflict() from exc
     except db.IdempotencyKeyConflictError as exc:
@@ -1337,6 +1340,13 @@ def book_coach_lesson(
         instructor_id, appointment_id,
         f"Successfully booked swim lesson for {client_name} on {local_start.strftime('%b %d, %Y at %I:%M %p')}!",
     )
+
+
+def _find_coach_booking_replay(instructor_id: str, idempotency_key: str | None) -> dict | None:
+    try:
+        return db.get_appointment_by_idempotency_key(instructor_id, idempotency_key)
+    except db.IdempotencyKeyConflictError as exc:
+        raise IdempotencyConflict() from exc
 
 
 def _validate_coach_booking_replay(

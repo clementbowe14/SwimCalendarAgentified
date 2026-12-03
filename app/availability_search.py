@@ -73,7 +73,10 @@ def availability_search_session(deadline: float) -> Session:
     @event.listens_for(session, "after_begin")
     def apply_query_timeouts(_session, _transaction, connection):
         @event.listens_for(connection, "before_cursor_execute")
-        def set_timeouts(_connection, cursor, _statement, _parameters, _context, _executemany):
+        def set_timeouts(_connection, cursor, statement, _parameters, _context, _executemany):
+            # A failed statement can leave the transaction aborted until the savepoint is rolled back.
+            if statement.startswith("ROLLBACK TO SAVEPOINT "):
+                return
             remaining_ms = max(1, int(_remaining_seconds(deadline) * 1000))
             cursor.execute(
                 "SELECT set_config('statement_timeout', %s, true), set_config('lock_timeout', %s, true)",
