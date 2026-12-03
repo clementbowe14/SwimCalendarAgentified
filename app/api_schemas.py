@@ -754,6 +754,7 @@ class CoachEmailDeliveryResponse(BaseModel):
         Literal[
             "invalid_address",
             "missing_address",
+            "address_changed",
             "temporary_failure",
             "permanent_failure",
             "delivery_uncertain",

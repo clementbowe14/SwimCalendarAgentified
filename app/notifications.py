@@ -12,9 +12,17 @@ from uuid import uuid4
 from email_validator import EmailNotValidError, validate_email
 from sqlalchemy import and_, or_
 
-from app import db
-from app.api_errors import ApiException, IdempotencyConflict, InviteExpired, InviteLinkUnavailable, InviteNotFound
-from app.client_invite_links import client_invite_origin, client_invite_share_url, client_request_status_url
+from app import db, timezones
+from app.api_errors import (
+    ApiException,
+    CalendarLinksUnavailable,
+    IdempotencyConflict,
+    InviteExpired,
+    InviteLinkUnavailable,
+    InviteNotFound,
+)
+from app.calendar_handoff import calendar_ics, calendar_links
+from app.client_invite_links import client_email_link, client_invite_origin, client_invite_share_url, client_request_status_url
 from app.config import demo_data_access_enabled_from_env
 from app.models import (
     AppointmentDB,
@@ -35,10 +43,13 @@ def utcnow():
 
 
 KNOWN_RESEND_FAILURES = {"provider_retryable", "provider_permanent", "attempts_exhausted"}
-EDITABLE_RECIPIENT_FAILURES = {"invalid_recipient", "missing_recipient"}
+MISSING_RECIPIENT_FAILURES = {"invalid_recipient", "missing_recipient"}
+_EMAIL_UNSUBMITTED = "email_unsubmitted"
+_EMAIL_FINGERPRINT = "email_payload_fingerprint"
 FAILURE_ISSUES = {
     "invalid_recipient": "invalid_address",
     "missing_recipient": "missing_address",
+    "recipient_changed": "address_changed",
     "provider_retryable": "temporary_failure",
     "provider_permanent": "permanent_failure",
     "outcome_unknown": "delivery_uncertain",
@@ -68,7 +79,8 @@ def _enqueue(session, invite_token, instructor_id, kind, logical_key, context, r
             instructor_id=instructor_id, invite_token=invite_token, request_id=request_id,
             kind=kind, channel=channel, logical_key=logical_key,
             status="queued" if recipient else "skipped", recipient=recipient,
-            template_context=context, next_attempt_at=utcnow() if recipient else None,
+            template_context=_unsubmitted_email_context(context) if channel == "email" else context,
+            next_attempt_at=utcnow() if recipient else None,
             failure_code=None if recipient else ("invalid_recipient" if raw and raw.strip() else "missing_recipient"),
         )
         session.add(event)
@@ -77,11 +89,36 @@ def _enqueue(session, invite_token, instructor_id, kind, logical_key, context, r
     return events
 
 
+def _provider_template_context(provider: InstructorDB) -> dict:
+    return {
+        "title": (provider.service_name or "").strip() or "Appointment",
+        "provider_name": (provider.business_name or "").strip() or provider.name,
+        "timezone": provider.timezone,
+    }
+
+
 def enqueue_confirmation(session, lesson_request, appointments):
-    occurrences = [{"start_iso": a.start_time.replace(tzinfo=timezone.utc).isoformat(),
-                    "end_iso": a.end_time.replace(tzinfo=timezone.utc).isoformat()}
-                   for a in sorted(appointments, key=lambda a: a.start_time)]
-    context = {"title": "Swim lesson", "address": lesson_request.client_address, "occurrences": occurrences}
+    appointments = sorted(appointments, key=lambda a: timezones.storage_to_aware_utc(a.start_time))
+    context = _provider_template_context(lesson_request.instructor)
+    context["address"] = appointments[0].location_address if appointments else lesson_request.client_address
+    context["occurrences"] = [
+        {
+            "start_iso": timezones.storage_to_aware_utc(a.start_time).isoformat(),
+            "end_iso": timezones.storage_to_aware_utc(a.end_time).isoformat(),
+        }
+        for a in appointments
+    ]
+    title = context["title"]
+    description = "Confirmed appointment."
+    try:
+        google = calendar_links(
+            lesson_request.request_token, appointments, title=title, description=description,
+        ).google
+        ics = calendar_ics(appointments, title=title, description=description)
+    except CalendarLinksUnavailable:
+        pass
+    else:
+        context.update(google_calendar_url=google, ics=ics)
     try:
         origin = client_invite_origin()
     except InviteLinkUnavailable:
@@ -103,14 +140,16 @@ def public_notifications(session, request_id):
     return _statuses(session.query(NotificationEventDB).filter_by(request_id=request_id, kind="confirmation").all())
 
 
-def _invite_context(invite_token):
+def _invite_context(invite_token, provider: InstructorDB):
     try:
         origin = client_invite_origin()
     except InviteLinkUnavailable:
         raise ApiException(
             "NOTIFICATION_CONFIGURATION_ERROR", "The client invitation origin is not configured.", 503,
         ) from None
-    return {"title": "Swim lesson invitation", "invite_url": client_invite_share_url(origin, invite_token)}
+    context = _provider_template_context(provider)
+    context["invite_url"] = client_invite_share_url(origin, invite_token)
+    return context
 
 
 @dataclass(frozen=True)
@@ -122,7 +161,7 @@ class CoachInviteNotificationResult:
 def enqueue_invite_for_coach(instructor_id, invite_token, idempotency_key):
     logical_key = "invite:" + hashlib.sha256(json.dumps([instructor_id, "invite", idempotency_key]).encode()).hexdigest()
     with db.SessionLocal() as session:
-        session.query(InstructorDB).filter_by(id=instructor_id).with_for_update().first()
+        provider = session.query(InstructorDB).filter_by(id=instructor_id).with_for_update().first()
         invite = session.query(InviteTokenDB).filter_by(token=invite_token, instructor_id=instructor_id).first()
         if (
             invite is None
@@ -136,7 +175,9 @@ def enqueue_invite_for_coach(instructor_id, invite_token, idempotency_key):
         if events and any(e.invite_token != invite_token for e in events):
             raise IdempotencyConflict()
         if not events:
-            events = _enqueue(session, invite_token, instructor_id, "invite", logical_key, _invite_context(invite_token))
+            events = _enqueue(
+                session, invite_token, instructor_id, "invite", logical_key, _invite_context(invite_token, provider),
+            )
         result = CoachInviteNotificationResult(
             notifications=_statuses(events),
             email_delivery=_project_email_event(
@@ -206,24 +247,15 @@ def resend_coach_email_delivery(
         if source_state != "active" or not graph.client_link_valid:
             raise _delivery_conflict()
 
+        if event.status == "queued" and not (_has_email_fingerprint(event) or _email_was_never_submitted(event)):
+            raise _delivery_conflict()
         if event.status in {"queued", "processing", "accepted", "delivered"}:
             return _coach_delivery_response(event, graph, source_state)
-        if (
-            event.status != "failed"
-            or event.failure_code not in KNOWN_RESEND_FAILURES
-            or not event.recipient
-        ):
+        if not _can_retry_email(event, graph):
             raise _delivery_conflict()
 
-        now = utcnow()
-        event.status = "queued"
-        event.attempt_count = 0
-        event.next_attempt_at = now
-        event.lease_expires_at = None
-        event.attempt_token = None
-        event.failure_code = None
-        event.provider_message_id = None
-        event.updated_at = now
+        # Keep evidence of a prior submission when resetting the retry counter.
+        _requeue_email(event, failure_code="manual_resend")
         session.flush()
         response = _coach_delivery_response(event, graph, source_state)
         session.commit()
@@ -250,25 +282,14 @@ def correct_coach_email_delivery_contact(
         ):
             raise _delivery_conflict()
 
-        if event.status == "queued" and event.recipient == normalized:
+        if event.status == "queued" and event.recipient == normalized and _email_was_never_submitted(event):
             return _coach_delivery_response(event, graph, source_state)
-        if (
-            event.status != "skipped"
-            or event.attempt_count != 0
-            or event.failure_code not in EDITABLE_RECIPIENT_FAILURES
-        ):
+        if not _can_edit_email_recipient(event):
             raise _delivery_conflict()
 
-        now = utcnow()
         event.recipient = normalized
-        event.status = "queued"
-        event.attempt_count = 0
-        event.next_attempt_at = now
-        event.lease_expires_at = None
-        event.attempt_token = None
-        event.failure_code = None
-        event.provider_message_id = None
-        event.updated_at = now
+        _requeue_email(event)
+        event.template_context = _unsubmitted_email_context(_event_context(event))
 
         graph.intake.guardian_email = normalized
         graph.intake.updated_at = datetime.utcnow()
@@ -283,6 +304,46 @@ def correct_coach_email_delivery_contact(
         response = _coach_delivery_response(event, graph, source_state)
         session.commit()
         return response
+
+
+def _requeue_email(event: NotificationEventDB, *, failure_code: str | None = None) -> None:
+    now = utcnow()
+    event.status = "queued"
+    event.attempt_count = 0
+    event.next_attempt_at = now
+    event.lease_expires_at = None
+    event.attempt_token = None
+    event.failure_code = failure_code
+    event.provider_message_id = None
+    event.updated_at = now
+
+
+def restore_verified_unsent_email(delivery_id: str) -> bool:
+    """Restore a legacy first send after an operator verifies its history."""
+    with db.SessionLocal.begin() as session:
+        event = (
+            _visible_notification_events(session)
+            .filter(NotificationEventDB.id == delivery_id, NotificationEventDB.channel == "email")
+            .with_for_update(of=NotificationEventDB)
+            .one_or_none()
+        )
+        if (
+            event is None or event.kind not in {"invite", "confirmation"}
+            or event.status != "failed" or event.failure_code != "payload_unverified"
+            or event.attempt_count or event.provider_message_id
+            or _EMAIL_FINGERPRINT in _event_context(event)
+        ):
+            return False
+        graph = _load_source_graph(session, event, for_update=True)
+        if (
+            _source_state(event, graph) != "active"
+            or not graph.client_link_valid
+            or not _email_recipient_is_current(event, graph)
+        ):
+            return False
+        _requeue_email(event)
+        event.template_context = _unsubmitted_email_context(_event_context(event))
+        return True
 
 
 def _lock_email_event(session, instructor_id: str, delivery_id: str) -> NotificationEventDB:
@@ -307,6 +368,18 @@ def _load_source_graph(
     *,
     for_update: bool,
 ) -> _DeliverySourceGraph:
+    # Request writers lock the request before the invite, including before notification inserts.
+    lesson_request = None
+    if event.request_id is not None:
+        lesson_request = _first(
+            session.query(LessonRequestDB).filter_by(
+                id=event.request_id,
+                invite_token=event.invite_token,
+                instructor_id=event.instructor_id,
+            ),
+            for_update,
+        )
+
     invite_query = session.query(InviteTokenDB).filter_by(
         token=event.invite_token,
         instructor_id=event.instructor_id,
@@ -317,17 +390,6 @@ def _load_source_graph(
     if invite is not None:
         intake = _first(
             session.query(InviteIntakeDB).filter_by(invite_token=invite.token),
-            for_update,
-        )
-
-    lesson_request = None
-    if event.request_id is not None:
-        lesson_request = _first(
-            session.query(LessonRequestDB).filter_by(
-                id=event.request_id,
-                invite_token=event.invite_token,
-                instructor_id=event.instructor_id,
-            ),
             for_update,
         )
 
@@ -393,18 +455,11 @@ def _coach_delivery_response(
     from app.api_schemas import CoachEmailDeliveryResponse
 
     active = source_state == "active" and graph.client_link_valid
-    can_resend = (
-        active
-        and event.status == "failed"
-        and event.failure_code in KNOWN_RESEND_FAILURES
-        and bool(event.recipient)
-    )
+    can_resend = active and _can_retry_email(event, graph)
     can_edit_contact = (
         active
         and graph.intake is not None
-        and event.status == "skipped"
-        and event.attempt_count == 0
-        and event.failure_code in EDITABLE_RECIPIENT_FAILURES
+        and _can_edit_email_recipient(event)
     )
     client_name = (
         graph.lesson_request.client_name
@@ -435,16 +490,28 @@ def _coach_delivery_response(
     )
 
 
-def _source_state(event: NotificationEventDB, graph: _DeliverySourceGraph) -> str:
+def _source_state(
+    event: NotificationEventDB,
+    graph: _DeliverySourceGraph,
+    *,
+    now: datetime | None = None,
+) -> str:
+    now = now or utcnow()
     if event.kind == "invite":
         invite = graph.invite
+        context = event.template_context if isinstance(event.template_context, dict) else {}
         if (
             invite is None
             or invite.revoked_at is not None
-            or invite.expires_at <= datetime.utcnow()
+            or invite.expires_at <= timezones.to_utc_storage(now)
+            or client_email_link(context.get("invite_url"), token_field="invite_token") is None
         ):
             return "invite_inactive"
         return "active"
+    if any(
+        timezones.storage_to_aware_utc(appointment.end_time) <= now for appointment in graph.appointments
+    ):
+        return "appointment_inactive"
     return "active" if _confirmation_source_is_active(event, graph) else "appointment_inactive"
 
 
@@ -453,30 +520,15 @@ def _confirmation_source_is_active(
     graph: _DeliverySourceGraph,
 ) -> bool:
     lesson_request = graph.lesson_request
-    if lesson_request is None or lesson_request.status != "confirmed":
-        return False
-    context = event.template_context if isinstance(event.template_context, dict) else {}
-    occurrences = context.get("occurrences")
-    address = context.get("address")
     if (
-        not isinstance(occurrences, list)
-        or not occurrences
-        or not isinstance(address, str)
-        or not graph.appointments
+        lesson_request is None or lesson_request.status != "confirmed"
+        or graph.invite is None or graph.invite.revoked_at is not None
     ):
         return False
-    try:
-        expected = sorted(
-            (
-                _snapshot_instant(item["start_iso"]),
-                _snapshot_instant(item["end_iso"]),
-            )
-            for item in occurrences
-            if isinstance(item, dict)
-        )
-    except (KeyError, TypeError, ValueError):
-        return False
-    if len(expected) != len(occurrences) or len(expected) != len(graph.appointments):
+    context = event.template_context if isinstance(event.template_context, dict) else {}
+    expected = parse_occurrences(context.get("occurrences"))
+    address = context.get("address")
+    if not isinstance(address, str) or not expected or len(expected) != len(graph.appointments):
         return False
     if any(
         appointment.status != "scheduled"
@@ -489,25 +541,31 @@ def _confirmation_source_is_active(
         return False
     actual = sorted(
         (
-            _storage_instant(appointment.start_time),
-            _storage_instant(appointment.end_time),
+            timezones.storage_to_aware_utc(appointment.start_time),
+            timezones.storage_to_aware_utc(appointment.end_time),
         )
         for appointment in graph.appointments
     )
     return actual == expected
 
 
-def _snapshot_instant(value) -> datetime:
-    if not isinstance(value, str):
-        raise TypeError("Notification occurrence instants must be strings.")
-    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    return _storage_instant(parsed)
-
-
-def _storage_instant(value: datetime) -> datetime:
-    if value.tzinfo is not None:
-        return value.astimezone(timezone.utc).replace(tzinfo=None)
-    return value
+def parse_occurrences(value: object) -> list[tuple[datetime, datetime]]:
+    """Return the complete occurrence snapshot as sorted UTC ranges, or an empty list."""
+    if not isinstance(value, list):
+        return []
+    occurrences = []
+    for item in value:
+        if not isinstance(item, dict):
+            return []
+        try:
+            start = timezones.storage_to_aware_utc(datetime.fromisoformat(item["start_iso"]))
+            end = timezones.storage_to_aware_utc(datetime.fromisoformat(item["end_iso"]))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return []
+        if end <= start:
+            return []
+        occurrences.append((start, end))
+    return sorted(occurrences)
 
 
 def _delivery_conflict() -> ApiException:
@@ -516,6 +574,61 @@ def _delivery_conflict() -> ApiException:
         "The email delivery is no longer actionable.",
         409,
     )
+
+
+def _email_recipient_is_current(event: NotificationEventDB, graph: _DeliverySourceGraph) -> bool:
+    return (
+        bool(event.recipient)
+        and graph.intake is not None
+        and _recipient("email", graph.intake.guardian_email) == event.recipient
+    )
+
+
+def _event_context(event: NotificationEventDB) -> dict:
+    return event.template_context if isinstance(event.template_context, dict) else {}
+
+
+def _unsubmitted_email_context(context: dict) -> dict:
+    return {**context, _EMAIL_UNSUBMITTED: True}
+
+
+def _has_email_fingerprint(event: NotificationEventDB) -> bool:
+    fingerprint = _event_context(event).get(_EMAIL_FINGERPRINT)
+    return isinstance(fingerprint, str) and re.fullmatch(r"[0-9a-f]{64}", fingerprint) is not None
+
+
+def _email_was_never_submitted(event: NotificationEventDB) -> bool:
+    context = _event_context(event)
+    if event.attempt_count or event.provider_message_id or _EMAIL_FINGERPRINT in context:
+        return False
+    if context.get(_EMAIL_UNSUBMITTED) is True:
+        return True
+    # Old producers set the first due time before insertion. Manual requeues
+    # and contact corrections wrote the exact same value to due and updated time.
+    return (
+        event.status == "queued"
+        and event.failure_code is None
+        and event.next_attempt_at is not None
+        and event.next_attempt_at <= event.created_at
+        and event.next_attempt_at != event.updated_at
+    )
+
+
+def _can_retry_email(event: NotificationEventDB, graph: _DeliverySourceGraph) -> bool:
+    return (
+        event.status == "failed"
+        and event.failure_code in KNOWN_RESEND_FAILURES
+        and _has_email_fingerprint(event)
+        and _email_recipient_is_current(event, graph)
+    )
+
+
+def _can_edit_email_recipient(event: NotificationEventDB) -> bool:
+    if event.status != "skipped" or event.attempt_count or _EMAIL_FINGERPRINT in _event_context(event):
+        return False
+    if event.failure_code in MISSING_RECIPIENT_FAILURES:
+        return not event.recipient and not event.provider_message_id
+    return event.failure_code == "recipient_changed" and _email_was_never_submitted(event)
 
 
 @dataclass(frozen=True)
@@ -548,15 +661,40 @@ class Claim:
     message: NotificationMessage
 
 
-def claim_due(session_factory, provider, now=None):
+def _bind_email_payload(event: NotificationEventDB, provider: NotificationProvider, message: NotificationMessage) -> str | None:
+    if message.channel != "email":
+        return None
+    context = _event_context(event)
+    original = context.get(_EMAIL_FINGERPRINT)
+    fingerprint_for = getattr(provider, "payload_fingerprint", None)
+    if fingerprint_for is not None and original is None and not _email_was_never_submitted(event):
+        if event.failure_code == "manual_resend" or event.failure_code in KNOWN_RESEND_FAILURES:
+            return "payload_retry_unverified"
+        return "payload_unverified"
+    fingerprint = fingerprint_for(message) if fingerprint_for is not None else None
+    if original is not None:
+        return None if fingerprint == original else "payload_changed"
+
+    submitted_context = {key: value for key, value in context.items() if key != _EMAIL_UNSUBMITTED}
+    if fingerprint is not None:
+        submitted_context[_EMAIL_FINGERPRINT] = fingerprint
+    if submitted_context != context:
+        event.template_context = submitted_context
+    return None
+
+
+def claim_due(session_factory, provider, now=None, *, channel: Literal["email", "sms"] | None = None):
     if provider is None:
         return None
-    now = now or utcnow()
+    due_at = now or utcnow()
     with session_factory() as session:
-        event = _visible_notification_events(session).filter(or_(
+        query = _visible_notification_events(session)
+        if channel is not None:
+            query = query.filter(NotificationEventDB.channel == channel)
+        event = query.filter(or_(
             and_(NotificationEventDB.status == "queued", or_(
-                NotificationEventDB.next_attempt_at.is_(None), NotificationEventDB.next_attempt_at <= now)),
-            and_(NotificationEventDB.status == "processing", NotificationEventDB.lease_expires_at <= now),
+                NotificationEventDB.next_attempt_at.is_(None), NotificationEventDB.next_attempt_at <= due_at)),
+            and_(NotificationEventDB.status == "processing", NotificationEventDB.lease_expires_at <= due_at),
         )).order_by(NotificationEventDB.created_at, NotificationEventDB.id).with_for_update(
             of=NotificationEventDB,
             skip_locked=True,
@@ -568,25 +706,62 @@ def claim_due(session_factory, provider, now=None):
             event.status = "failed"
             event.lease_expires_at = None
             event.attempt_token = None
-            event.updated_at = now
+            event.updated_at = due_at
             session.commit()
             return None
         if event.status == "processing":
             event.status = "queued"
             event.failure_code = "outcome_unknown"
-            event.next_attempt_at = now + timedelta(seconds=60 * 2 ** (event.attempt_count - 1))
+            event.next_attempt_at = due_at + timedelta(seconds=60 * 2 ** (event.attempt_count - 1))
             event.lease_expires_at = None
             event.attempt_token = None
-            event.updated_at = now
+            event.updated_at = due_at
+            session.commit()
+            return None
+        claimed_at = due_at
+        if channel == "email":
+            graph = _load_source_graph(session, event, for_update=True)
+            claimed_at = now or utcnow()
+            active = _source_state(event, graph, now=claimed_at) == "active" and graph.client_link_valid
+            if not active or not _email_recipient_is_current(event, graph):
+                # Retain uncertainty about any earlier provider call.
+                if event.failure_code == "outcome_unknown":
+                    event.status = "failed"
+                else:
+                    unsubmitted = _email_was_never_submitted(event)
+                    event.status = "skipped"
+                    if active and unsubmitted:
+                        event.failure_code = "recipient_changed"
+                        event.template_context = _unsubmitted_email_context(_event_context(event))
+                    else:
+                        event.failure_code = "source_inactive"
+                event.next_attempt_at = None
+                event.lease_expires_at = None
+                event.attempt_token = None
+                event.updated_at = claimed_at
+                session.commit()
+                return None
+        message = NotificationMessage(
+            event.kind, event.channel, event.recipient, event.template_version, event.template_context,
+        )
+        payload_failure = _bind_email_payload(event, provider, message)
+        if payload_failure is not None:
+            event.status = "failed"
+            if event.failure_code != "outcome_unknown":
+                event.failure_code = payload_failure
+            event.next_attempt_at = None
+            event.lease_expires_at = None
+            event.attempt_token = None
+            event.updated_at = claimed_at
             session.commit()
             return None
         event.status = "processing"
         event.attempt_count += 1
         event.attempt_token = str(uuid4())
-        event.lease_expires_at = now + timedelta(seconds=120)
+        event.lease_expires_at = claimed_at + timedelta(seconds=120)
         event.next_attempt_at = None
-        event.updated_at = now
-        claim = Claim(event.id, event.attempt_token, NotificationMessage(event.kind, event.channel, event.recipient, event.template_version, event.template_context))
+        event.updated_at = claimed_at
+        claim = Claim(event.id, event.attempt_token, message)
         session.commit()
         return claim
 
@@ -630,14 +805,20 @@ def complete_claim(session_factory, provider, claim, result, now=None):
         return True
 
 
-def process_one(provider=None, *, session_factory=None, now=None):
-    """Process at most one claim; unconfigured deployments perform no attempts."""
+def process_one(
+    provider=None,
+    *,
+    session_factory=None,
+    now=None,
+    channel: Literal["email", "sms"] | None = None,
+):
+    """Process at most one claim, optionally restricting it to a channel."""
     if provider is None:
         return False
     if not 0 < provider.timeout_seconds <= 30:
         raise ValueError("Provider transport timeout must be at most 30 seconds.")
     factory = session_factory or db.SessionLocal
-    claim = claim_due(factory, provider, now)
+    claim = claim_due(factory, provider, now, channel=channel)
     if claim is None:
         return False
     try:

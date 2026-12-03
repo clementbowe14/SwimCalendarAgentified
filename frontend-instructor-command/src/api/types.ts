@@ -19,6 +19,7 @@ export type EmailDeliveryStatus = "queued" | "processing" | "accepted" | "delive
 export type EmailDeliveryIssue =
   | "invalid_address"
   | "missing_address"
+  | "address_changed"
   | "temporary_failure"
   | "permanent_failure"
   | "delivery_uncertain"
