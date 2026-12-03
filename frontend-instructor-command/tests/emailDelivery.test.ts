@@ -142,6 +142,16 @@ test("delivery merge is monotonic by ID and updated_at and preserves omitted las
   assert.equal(merged.find((item) => item.id === "same")?.status, "delivered");
 });
 
+test("refresh updates same-timestamp recovery permissions and ignores stale delivery data", () => {
+  const current = delivery({ status: "skipped", can_edit_contact: true });
+  const refreshed = { ...current, source_state: "invite_inactive", can_edit_contact: false } as const;
+  const stale = { ...current, updated_at: "2026-08-27T15:59:59Z" };
+
+  assert.deepEqual(mergeEmailDeliveries([current], [refreshed]), [current]);
+  assert.deepEqual(mergeEmailDeliveries([current], [refreshed, stale], { refreshRecovery: true }), [refreshed]);
+  assert.deepEqual(mergeEmailDeliveries([refreshed], [current]), [refreshed]);
+});
+
 function delivery(overrides: Partial<CoachEmailDelivery> = {}): CoachEmailDelivery {
   return {
     id: "delivery",

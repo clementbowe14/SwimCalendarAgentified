@@ -1,6 +1,6 @@
 import { expect, type Page, type Request, type Route, test } from "@playwright/test";
 import { providerConfiguration, snapshot } from "../src/api/mockData";
-import type { Client, ClientInvite } from "../src/api/types";
+import type { Client, ClientInvite, CoachEmailDelivery } from "../src/api/types";
 import { agendaResponse } from "./agenda-fixture";
 import { finderClientList, finderSearchResult } from "./finder-fixture";
 
@@ -231,15 +231,16 @@ test("emails a saved client's invite with one retry key and shows actual deliver
 test("shows late invite email recovery in Requests after leaving Clients", async ({ page }) => {
   await page.clock.setFixedTime(now);
   const saved = invite("saved-missing-address", { client_id: client.id, client_name: client.name });
+  const skipped: CoachEmailDelivery = {
+    id: "late-invite", kind: "invite", status: "skipped", updated_at: now.toISOString(),
+    client_id: client.id, client_name: client.name, issue: "missing_address",
+    source_state: "active", can_resend: false, can_edit_contact: true,
+  };
   const pending = deferred();
   await mockProvider(page, async (route) => {
     if (route.request().method() === "GET") return route.fulfill({ json: { invites: [saved] } });
     await pending.promise;
-    return route.fulfill({ status: 202, json: { email_delivery: {
-      id: "late-invite", kind: "invite", status: "skipped", updated_at: now.toISOString(),
-      client_id: client.id, client_name: client.name, issue: "missing_address",
-      source_state: "active", can_resend: false, can_edit_contact: true,
-    } } });
+    return route.fulfill({ status: 202, json: { email_delivery: skipped } });
   });
   await page.goto("/");
   await openClients(page);
@@ -253,7 +254,40 @@ test("shows late invite email recovery in Requests after leaving Clients", async
   pending.release();
   await expect(delivery).toContainText("Not sent");
   await expect(delivery.getByLabel("Corrected email address")).toBeVisible();
+  await page.route("**/api/coach/email-deliveries", (route) =>
+    route.fulfill({ json: [{ ...skipped, can_edit_contact: false }] }),
+  );
+  await page.getByRole("button", { name: "Refresh delivery status" }).click();
+  await expect(delivery.getByLabel("Corrected email address")).toHaveCount(0);
+  await expect(delivery).toContainText("contact editing is unavailable");
 });
+
+for (const { status, code, message } of [
+  { status: 401, code: "INVALID_AUTH_TOKEN", message: "Your session expired." },
+  { status: 409, code: "CALENDAR_CONNECTION_OWNER_CHANGED", message: "Your signed-in provider changed." },
+]) {
+  test(`late invite email response clears the protected workspace on ${code}`, async ({ page }) => {
+    await page.clock.setFixedTime(now);
+    const saved = invite("authorization-changed", { client_id: client.id, client_name: client.name });
+    const pending = deferred();
+    await mockProvider(page, async (route) => {
+      if (route.request().method() === "GET") return route.fulfill({ json: { invites: [saved] } });
+      await pending.promise;
+      return route.fulfill({ status, json: apiError(code) });
+    });
+    await page.goto("/");
+    await openClients(page);
+    const row = inviteRow(page, client.name);
+    await row.getByRole("button", { name: "Email invite" }).click();
+    await expect(row.getByRole("status")).toContainText("Queuing invite email");
+    await page.getByRole("button", { name: "Requests", exact: true }).click();
+    const delivery = page.getByRole("region", { name: "Email delivery" });
+    await expect(delivery).toBeVisible();
+    pending.release();
+    await expect(page.getByRole("alert")).toContainText(message);
+    await expect(delivery).toHaveCount(0);
+  });
+}
 
 test("a missing share origin leaves existing invites revocable", async ({ page }) => {
   await page.clock.setFixedTime(now);

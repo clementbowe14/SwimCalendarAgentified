@@ -1000,7 +1000,10 @@ async function emailClientInvite(invite: ClientInvite): Promise<void> {
       view.feedback = { kind: "alert", text: "No invite email is on record.", inviteId: invite.id };
     }
   } catch (error) {
-    if (!isCurrent() || handleAuthFailure(error, undefined, generation) || handleChangedProvider(error, generation)) return;
+    if (!isCurrentSignedInGeneration(generation)
+      || handleAuthFailure(error, undefined, generation)
+      || handleChangedProvider(error, generation)
+      || !isCurrent()) return;
     view.feedback = { kind: "alert", text: "Couldn’t confirm the invite email. Try again.", inviteId: invite.id };
   } finally {
     if (clientInviteWrite === request) clientInviteWrite = null;
@@ -2792,7 +2795,7 @@ async function refreshEmailDeliveries(): Promise<void> {
   try {
     const deliveries = await instructorCommandApi.getEmailDeliveries();
     if (!isCurrentSignedInGeneration(generation)) return;
-    patchEmailDeliveries(deliveries);
+    patchEmailDeliveries(deliveries, { refreshRecovery: true });
     state.deliveryRefreshResult = "Delivery status refreshed.";
   } catch (error) {
     if (!isCurrentGeneration(generation)) return;
@@ -2987,8 +2990,8 @@ function providerLocalToday(): string {
   return dateKeyInTimeZone(new Date(), timeZone);
 }
 
-function patchEmailDeliveries(deliveries: CoachEmailDelivery[]): void {
-  state.emailDeliveries = mergeEmailDeliveries(state.emailDeliveries, deliveries);
+function patchEmailDeliveries(deliveries: CoachEmailDelivery[], options?: { refreshRecovery?: boolean }): void {
+  state.emailDeliveries = mergeEmailDeliveries(state.emailDeliveries, deliveries, options);
   if (state.snapshot) {
     state.snapshot = { ...state.snapshot, email_deliveries: state.emailDeliveries };
   }
