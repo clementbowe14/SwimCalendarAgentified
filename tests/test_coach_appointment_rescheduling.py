@@ -1,21 +1,22 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time, timedelta
-from threading import Barrier
+from threading import Barrier, BoundedSemaphore, Event
 from unittest.mock import Mock
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
 from sqlalchemy import event
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app import coach_rescheduling, db, timezones
 from app.auth import CSRF_HEADER_NAME
 from app.external_calendar import CalendarBusyInterval, CalendarBusySnapshot
 from app.models import (
     AppointmentDB, AppointmentRescheduleOptionDB, ClientAvailabilityWindowDB,
-    InstructorDB, LessonRequestDB, ProviderWorkingHoursDB,
+    InstructorDB, LessonRequestDB, ProviderWorkingHoursDB, SchedulerSettingsDB,
 )
 from tests.test_coach_appointment_cancellation import _appointment_state, _next_thursday, _test_appointment
+from tests.test_issue47_scheduling_policy import _update_payload
 from tests.test_one_time_booking_scope import INVITE_PATH, _one_time_slot
 from tests.test_public_calendar_availability import _connect, _mock_google
 
@@ -228,6 +229,151 @@ def test_concurrent_moves_recheck_other_appointments_that_share_the_target_day(a
     assert sorted(response.status_code for response in responses) == [200, 409]
     assert next(response for response in responses if response.status_code == 409).json()["error"]["code"] == "SCHEDULING_CONFLICT"
     assert len(_replacement_ids(first_id) | _replacement_ids(second_id)) == 1
+
+
+@pytest.mark.parametrize("first_writer", ["move", "book"])
+def test_move_and_direct_booking_recheck_travel_under_the_same_lock(authenticated_api_client, monkeypatch, first_writer):
+    client = authenticated_api_client
+    appointment_id = "app_reschedule_before_book"
+    with db.SessionLocal.begin() as session:
+        session.add(_test_appointment(appointment_id))
+    day = _next_thursday() + timedelta(days=1)
+    booking_details = {
+        "client_name": "Travel client", "client_address": "800 West Lake Dr, Austin, TX", "duration_mins": 45,
+    }
+    free = client.post("/api/coach/availability", json={**booking_details, "requested_date": day.isoformat()})
+    assert free.status_code == 200, free.text
+    direct_starts = {timezones.to_utc_storage(datetime.fromisoformat(slot["start_iso"]))
+                     for slot in free.json()["available_slots"]}
+    selected = next(slot for slot in _options(client, appointment_id, day)["slots"] if _instants(slot)[1] in direct_starts)
+    booking = {**booking_details, "start_time": selected["end_iso"], "idempotency_key": "reschedule-direct-race"}
+    lock = db.lock_provider_schedule_starts
+    first_locked, second_waiting = Event(), Event()
+
+    def interleave(session, instructor_id, timezone_name, *starts):
+        action = "book" if len(starts) == 1 else "move"
+        if action == first_writer:
+            lock(session, instructor_id, timezone_name, *starts)
+            first_locked.set()
+            assert second_waiting.wait(timeout=10)
+        else:
+            second_waiting.set()
+            lock(session, instructor_id, timezone_name, *starts)
+
+    monkeypatch.setattr(db, "lock_provider_schedule_starts", interleave)
+    actions = {
+        "move": lambda: _move(client, appointment_id, selected["id"]),
+        "book": lambda: client.post("/api/coach/bookings", json=booking),
+    }
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(actions[first_writer])
+        assert first_locked.wait(timeout=10)
+        second_writer = "move" if first_writer == "book" else "book"
+        second = pool.submit(actions[second_writer])
+        accepted, rejected = first.result(), second.result()
+    assert accepted.status_code == 200, accepted.text
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["error"]["code"] == "SCHEDULING_CONFLICT"
+    assert _appointment_state(appointment_id)["status"] == ("rescheduled" if first_writer == "move" else "scheduled")
+
+
+def test_coach_calendar_reads_the_anchor_and_occurrences_from_one_snapshot(authenticated_api_client):
+    client = authenticated_api_client
+    appointment_id, _, booking = _confirmed(client)
+    before = _appointment_state(appointment_id)
+    day = timezones.storage_to_local(before["start_time"], "America/Chicago").date() + timedelta(days=1)
+    selected = _options(client, appointment_id, day)["slots"][0]
+    anchor_read, moved = Event(), Event()
+
+    def wait_for_move(_connection, _cursor, statement, _parameters, context, _executemany):
+        if anchor_read.is_set() or "FROM appointments" not in statement:
+            return
+        if not any(appointment_id in params.values() for params in context.compiled_parameters):
+            return
+        anchor_read.set()
+        assert moved.wait(timeout=10)
+
+    def after_anchor():
+        try:
+            assert anchor_read.wait(timeout=10)
+            return _move(client, appointment_id, selected["id"])
+        finally:
+            moved.set()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(after_anchor)
+        event.listen(db.engine, "after_cursor_execute", wait_for_move)
+        try:
+            ics = client.get(booking["calendar_links"]["ics"])
+        finally:
+            event.remove(db.engine, "after_cursor_execute", wait_for_move)
+        result = future.result()
+    assert result.status_code == 200, result.text
+    assert ics.status_code == 200, ics.text
+    assert f"UID:{before['calendar_uid']}" in ics.text
+    assert client.get(booking["calendar_links"]["ics"]).status_code == 409
+
+
+def test_provider_working_hours_and_policy_stay_locked_through_a_move(authenticated_api_client, monkeypatch):
+    client = authenticated_api_client
+    appointment_id, _, _ = _confirmed(client)
+    policy_path = "/api/coach/scheduling-policy"
+    policy = client.get(policy_path).json()
+    saved = client.put(policy_path, json=_update_payload(policy))
+    assert saved.status_code == 200, saved.text
+    day = _next_thursday() + timedelta(days=1)
+    selected = _options(client, appointment_id, day)["slots"][0]
+    write = coach_rescheduling._replace_appointment
+    checked = []
+
+    def check_held_rows(session, *args):
+        for model, key in (
+            (InstructorDB, "inst_001"),
+            (ProviderWorkingHoursDB, ("inst_001", day.weekday())),
+            (SchedulerSettingsDB, "inst_001"),
+        ):
+            try:
+                with db.SessionLocal.begin() as editing:
+                    editing.get(model, key, with_for_update={"nowait": True})
+            except OperationalError as blocked:
+                checked.append(blocked.orig.sqlstate)
+        return write(session, *args)
+
+    monkeypatch.setattr(coach_rescheduling, "_replace_appointment", check_held_rows)
+    moved = _move(client, appointment_id, selected["id"])
+    assert moved.status_code == 200, moved.text
+    assert checked == ["55P03"] * 3
+
+
+def test_option_publication_releases_capacity_when_the_appointment_is_locked(authenticated_api_client):
+    client = authenticated_api_client
+    appointment_id, _, _ = _confirmed(client)
+    path = f"{_path(appointment_id)}/reschedule/search"
+    body = {"expected_revision": 1, "requested_date": _next_thursday().isoformat()}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with db.SessionLocal.begin() as holder:
+            holder.get(AppointmentDB, appointment_id, with_for_update=True)
+            result = pool.submit(client.post, path, json=body).result(timeout=6)
+            assert result.status_code == 503, result.text
+            assert result.json()["error"]["code"] == "AVAILABILITY_SEARCH_BUDGET_EXCEEDED"
+    assert client.post(path, json=body).status_code == 200
+
+
+def test_committed_replay_bypasses_a_saturated_availability_budget(authenticated_api_client, monkeypatch):
+    client = authenticated_api_client
+    appointment_id, _, _ = _confirmed(client)
+    selection = _options(client, appointment_id)["slots"][0]["id"]
+    moved = _move(client, appointment_id, selection)
+    assert moved.status_code == 200, moved.text
+    busy = BoundedSemaphore(1)
+    busy.acquire()
+    monkeypatch.setattr(client.app.state, "provider_availability_reads", busy)
+    try:
+        replay = _move(client, appointment_id, selection)
+        assert replay.status_code == 200, replay.text
+        assert replay.json() == moved.json()
+    finally:
+        busy.release()
 
 
 def test_rejects_unscoped_expired_and_legacy_selections(api_client, coach_auth_headers):

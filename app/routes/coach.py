@@ -613,18 +613,15 @@ def reschedule_appointment(
     http_request: Request,
     coach: CoachContext = Depends(get_expected_instructor_coach),
 ) -> CoachAppointmentRescheduleResponse:
-    permits = http_request.app.state.provider_availability_reads
-    if not permits.acquire(blocking=False):
-        raise AvailabilitySearchBudgetExceeded()
     try:
         return reschedule_coach_appointment(
             coach.instructor_id, appointment_id, request,
+            permits=http_request.app.state.provider_availability_reads,
             build_calendar_source=partial(
                 _google_calendar_availability_source, http_request.app.state, coach.instructor_id,
             ),
         )
     finally:
-        permits.release()
         del request, http_request, coach
 
 

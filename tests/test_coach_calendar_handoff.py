@@ -67,8 +67,8 @@ def test_finder_books_the_selected_client_in_the_expected_account(authenticated_
     lookup = db.get_appointment_by_idempotency_key
     found_on_retry = iter([False, False, True])
 
-    def see_concurrent_booking(*args):
-        return lookup(*args) if next(found_on_retry) else None
+    def see_concurrent_booking(*args, **kwargs):
+        return lookup(*args, **kwargs) if next(found_on_retry) else None
 
     monkeypatch.setattr(db, "get_appointment_by_idempotency_key", see_concurrent_booking)
     concurrent = api.post("/api/coach/bookings", json=payload, headers=expected)
@@ -106,9 +106,9 @@ def test_finder_booking_rejects_a_facility_change_for_the_selected_slot(
     if change_during_recheck:
         require_setup = tools.require_provider_setup
 
-        def load_changed_provider(instructor_id):
+        def load_changed_provider(instructor_id, **kwargs):
             change_facility()
-            return require_setup(instructor_id)
+            return require_setup(instructor_id, **kwargs)
 
         monkeypatch.setattr(tools, "require_provider_setup", load_changed_provider)
     else:

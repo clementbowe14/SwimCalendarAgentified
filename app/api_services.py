@@ -4,7 +4,6 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-import hashlib
 import math
 import re
 from typing import NoReturn, Optional
@@ -12,7 +11,6 @@ from urllib.parse import quote
 import uuid
 
 from pydantic import ValidationError
-from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
@@ -1143,6 +1141,7 @@ def _load_coach_calendar_appointments(
 ) -> list[AppointmentDB]:
     session = db.SessionLocal()
     try:
+        session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
         anchor = (
             session.query(AppointmentDB)
             .filter(
@@ -1272,25 +1271,30 @@ def book_coach_lesson(
             raise SchedulingConflict("The saved client location changed. Find new times for this client.")
         client_name = client["name"]
 
-    policy = load_buffer_policy(instructor_id, operation="coach_booking")
-    location = _resolve_location(instructor_id, client_address, request.is_instructor_facility)
     try:
-        result = tools.book_swim_lesson(
-            instructor_id=instructor_id,
-            client_id=client_id,
-            client_name=client_name,
-            start_time_iso=requested_start.isoformat(),
-            duration_mins=request.duration_mins,
-            location_address=location.address,
-            expected_location_address=client_address if request.client_id is not None else None,
-            target_location=LocationInfo(**location.model_dump()),
-            idempotency_key=request.idempotency_key,
-            is_instructor_facility=request.is_instructor_facility,
-            buffer_policy=policy,
-            calendar_busy_source=(
-                build_calendar_source() if build_calendar_source is not None else None
-            ),
-        )
+        with db.SessionLocal.begin() as session:
+            db.lock_provider_schedule_starts(
+                session, instructor_id, provider.timezone, timezones.to_utc_storage(requested_start),
+            )
+            policy = load_buffer_policy(instructor_id, operation="coach_booking", session=session)
+            location = _resolve_location(instructor_id, client_address, request.is_instructor_facility)
+            result = tools.book_swim_lesson(
+                instructor_id=instructor_id,
+                client_id=client_id,
+                client_name=client_name,
+                start_time_iso=requested_start.isoformat(),
+                duration_mins=request.duration_mins,
+                location_address=location.address,
+                expected_location_address=client_address if request.client_id is not None else None,
+                target_location=LocationInfo(**location.model_dump()),
+                idempotency_key=request.idempotency_key,
+                is_instructor_facility=request.is_instructor_facility,
+                buffer_policy=policy,
+                calendar_busy_source=(
+                    build_calendar_source() if build_calendar_source is not None else None
+                ),
+                session=session,
+            )
     except ExternalCalendarUnavailable:
         result = None
     except db.ScheduleConflictError as exc:
@@ -2020,18 +2024,10 @@ def _acquire_confirmation_locks(
     session,
     instructor_id: str,
     slot_start: datetime,
-    *other_starts: datetime,
-    timezone_name: str | None = None,
 ) -> None:
     if session.bind is None or session.bind.dialect.name != "postgresql":
         return
-    timezone_name = timezone_name or _instructor_timezone(instructor_id)
-    local_dates = {timezones.storage_to_local(start, timezone_name).date() for start in (slot_start, *other_starts)}
-    lock_dates = {day + timedelta(days=offset) for day in local_dates for offset in (-1, 0, 1)}
-    for lock_date in sorted(lock_dates):
-        raw = f"{instructor_id}:{lock_date.isoformat()}".encode("utf-8")
-        key = int.from_bytes(hashlib.sha256(raw).digest()[:8], "big", signed=True)
-        session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
+    db.lock_provider_schedule_starts(session, instructor_id, _instructor_timezone(instructor_id), slot_start)
 
 
 def _validate_confirmation_slot(

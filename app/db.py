@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import hashlib
 import json
 import os
 import threading
@@ -1174,19 +1175,18 @@ class BlockerStaleError(Exception):
 def get_appointment_by_idempotency_key(
     instructor_id: str,
     idempotency_key: Optional[str],
+    *,
+    session: Session | None = None,
 ) -> Optional[dict]:
     if not idempotency_key:
         return None
-    session = SessionLocal()
-    try:
+    with read_session(session) as reading:
         appointment = _idempotent_appointment_or_conflict(
-            session,
+            reading,
             instructor_id,
             idempotency_key,
         )
         return _appointment_to_dict(appointment) if appointment else None
-    finally:
-        session.close()
 
 
 def _idempotent_appointment_or_conflict(
@@ -1261,6 +1261,24 @@ def _appointment_to_dict(
         "request_id": appointment.request_id,
     }
 
+def lock_provider_schedule_starts(
+    session: Session,
+    instructor_id: str,
+    timezone_name: str | None,
+    *stored_starts: datetime.datetime,
+) -> None:
+    """Hold the provider-local dates and adjacent days through the transaction."""
+    if session.bind is None or session.bind.dialect.name != "postgresql":
+        return
+    timezone_name = _read_timezone(timezone_name)
+    local_dates = {timezones.storage_to_local(start, timezone_name).date() for start in stored_starts}
+    lock_dates = {day + datetime.timedelta(days=offset) for day in local_dates for offset in (-1, 0, 1)}
+    for lock_date in sorted(lock_dates):
+        raw = f"{instructor_id}:{lock_date.isoformat()}".encode("utf-8")
+        key = int.from_bytes(hashlib.sha256(raw).digest()[:8], "big", signed=True)
+        session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
+
+
 def has_active_schedule_conflict(
     instructor_id: str,
     start_time: datetime.datetime,
@@ -1298,7 +1316,9 @@ def save_appointment(
     status: str = "scheduled",
     request_id: Optional[str] = None,
     match_location: bool = False,
+    session: Session | None = None,
 ) -> str:
+    """Persist an appointment within the supplied transaction when present."""
     start_time = timezones.to_utc_storage(start_time)
     end_time = timezones.to_utc_storage(end_time)
     if end_time <= start_time:
@@ -1320,18 +1340,17 @@ def save_appointment(
             raise IdempotencyKeyConflictError("Idempotency key was already used for a different booking.")
         return existing.id
 
-    session = SessionLocal()
-    try:
+    with read_session(session) as writing:
         if idempotency_key:
             existing = _idempotent_appointment_or_conflict(
-                session,
+                writing,
                 instructor_id,
                 idempotency_key,
             )
             if existing:
                 return replay_id(existing)
 
-        conflict = session.query(AppointmentDB).filter(
+        conflict = writing.query(AppointmentDB).filter(
             AppointmentDB.instructor_id == instructor_id,
             AppointmentDB.status.in_(ACTIVE_APPOINTMENT_STATUSES),
             AppointmentDB.cancelled_at.is_(None),
@@ -1340,7 +1359,7 @@ def save_appointment(
         ).first()
         if conflict:
             if idempotency_key and conflict.idempotency_key == idempotency_key:
-                existing = _idempotent_appointment_or_conflict(session, instructor_id, idempotency_key)
+                existing = _idempotent_appointment_or_conflict(writing, instructor_id, idempotency_key)
                 if existing is not None:
                     return replay_id(existing)
             raise ScheduleConflictError("An active schedule item already occupies that time.")
@@ -1363,24 +1382,27 @@ def save_appointment(
             status=status,
             idempotency_key=idempotency_key,
         )
-        session.add(new_app)
-        session.commit()
+        try:
+            if session is None:
+                writing.add(new_app)
+                writing.commit()
+            else:
+                with writing.begin_nested():
+                    writing.add(new_app)
+                    writing.flush()
+        except IntegrityError as exc:
+            if session is None:
+                writing.rollback()
+            elif not writing.is_active:
+                raise
+            if idempotency_key:
+                existing = _idempotent_appointment_or_conflict(writing, instructor_id, idempotency_key)
+                if existing:
+                    return replay_id(existing)
+            if "exclude_appointments_active_overlap" in str(exc):
+                raise ScheduleConflictError("An active schedule item already occupies that time.") from exc
+            raise
         return app_id
-    except IntegrityError as exc:
-        session.rollback()
-        if idempotency_key:
-            existing = _idempotent_appointment_or_conflict(
-                session,
-                instructor_id,
-                idempotency_key,
-            )
-            if existing:
-                return replay_id(existing)
-        if "exclude_appointments_active_overlap" in str(exc):
-            raise ScheduleConflictError("An active schedule item already occupies that time.") from exc
-        raise
-    finally:
-        session.close()
 
 
 def list_blockers_for_date(
@@ -1482,6 +1504,7 @@ def create_blocker(
                 )
             return replay
 
+        lock_provider_schedule_starts(session, instructor_id, timezone_name, start_storage, end_storage)
         blocker = AppointmentDB(
             id=f"app_{uuid.uuid4().hex[:8]}",
             instructor_id=instructor_id,
@@ -1577,10 +1600,16 @@ def update_blocker(
         if blocker.revision != expected_revision:
             raise BlockerStaleError()
 
+        start_storage = timezones.to_utc_storage(start_time)
+        end_storage = timezones.to_utc_storage(end_time)
+        lock_provider_schedule_starts(
+            session, instructor_id, timezone_name,
+            blocker.start_time, blocker.end_time, start_storage, end_storage,
+        )
         blocker.blocker_kind = kind
         blocker.title = title
-        blocker.start_time = timezones.to_utc_storage(start_time)
-        blocker.end_time = timezones.to_utc_storage(end_time)
+        blocker.start_time = start_storage
+        blocker.end_time = end_storage
         blocker.location_address = location_address
         blocker.lat = lat
         blocker.lng = lng
@@ -1629,6 +1658,11 @@ def delete_blocker(
             raise BlockerNotFoundError()
         if blocker.revision != expected_revision:
             raise BlockerStaleError()
+
+        timezone_name = session.query(InstructorDB.timezone).filter_by(id=instructor_id).scalar()
+        lock_provider_schedule_starts(
+            session, instructor_id, timezone_name, blocker.start_time, blocker.end_time,
+        )
         now = datetime.datetime.utcnow()
         blocker.status = "cancelled"
         blocker.cancelled_at = now

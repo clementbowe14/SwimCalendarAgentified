@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 from app import db
 from app.api_errors import AppointmentNotCancellable, AppointmentStale, ResourceNotFound
 from app.config import demo_data_access_enabled_from_env
-from app.models import AppointmentDB, InviteTokenDB, LessonRequestDB
+from app.models import AppointmentDB, InstructorDB, InviteTokenDB, LessonRequestDB
 
 
 def cancel_coach_appointment(instructor_id: str, appointment_id: str, expected_revision: int) -> None:
@@ -21,6 +21,10 @@ def cancel_coach_appointment(instructor_id: str, appointment_id: str, expected_r
         if appointment.revision != expected_revision:
             raise AppointmentStale()
 
+        timezone_name = session.query(InstructorDB.timezone).filter_by(id=instructor_id).scalar()
+        db.lock_provider_schedule_starts(
+            session, instructor_id, timezone_name, appointment.start_time, appointment.end_time,
+        )
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         appointment.status = "cancelled"
         appointment.cancelled_at = appointment.cancelled_at or now

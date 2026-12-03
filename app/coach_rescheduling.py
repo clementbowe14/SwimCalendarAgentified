@@ -1,15 +1,17 @@
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from threading import BoundedSemaphore
 from uuid import uuid4
 
 from pydantic import ValidationError
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app import db, timezones
 from app.api_errors import (
-    AppointmentNotReschedulable, AppointmentStale, CalendarAvailabilityUnavailable,
+    AppointmentNotReschedulable, AppointmentStale, AvailabilitySearchBudgetExceeded, CalendarAvailabilityUnavailable,
     ProviderSetupRequired, RescheduleOptionUnavailable, ResourceNotFound, SchedulingConflict,
 )
 from app.api_schemas import (
@@ -17,14 +19,15 @@ from app.api_schemas import (
     CoachAppointmentRescheduleSearch, CoachAppointmentRescheduleSlot, CoachClientAvailabilityWindowMutation,
     OneTimeAvailabilityCriteria,
 )
-from app.api_services import (
-    _acquire_confirmation_locks, _client_availability_response, _search_coach_one_time_availability, _slot_response,
-)
+from app.api_services import _client_availability_response, _search_coach_one_time_availability, _slot_response
 from app.availability_search import AvailabilityRange, reschedule_inputs_are_current
 from app.coach_appointments import load_coach_appointment
 from app.external_calendar import CalendarBusySource, ExternalCalendarUnavailable
 from app.google_calendar_availability_fence import lock_current_google_calendar_availability_fence
-from app.models import AppointmentDB, AppointmentRescheduleOptionDB, LessonRequestDB, LocationInfo
+from app.models import (
+    AppointmentDB, AppointmentRescheduleOptionDB, InstructorDB, LessonRequestDB, LocationInfo,
+    ProviderWorkingHoursDB, SchedulerSettingsDB,
+)
 from app.provider_settings import ProviderNotFound, ProviderSetupIncomplete, require_provider_setup
 from app.public_tokens import SLOT_OFFER_TTL_MINUTES
 
@@ -51,7 +54,7 @@ def search_reschedule_options(
     result = _search_replacement_times(
         instructor_id, appointment_id, details, request.requested_date, build_calendar_source,
     )
-    with db.SessionLocal.begin() as session:
+    with _availability_transaction(result) as session:
         original, linked = load_coach_appointment(session, instructor_id, appointment_id, lock=True)
         if _appointment_details(session, original, linked, request.expected_revision, lock=True) != details:
             raise AppointmentStale()
@@ -93,6 +96,7 @@ def reschedule_coach_appointment(
     appointment_id: str,
     request: CoachAppointmentReschedule,
     *,
+    permits: BoundedSemaphore,
     build_calendar_source: Callable[[Callable[[], Session]], CalendarBusySource],
 ) -> CoachAppointmentRescheduleResponse:
     with db.SessionLocal() as session:
@@ -110,12 +114,14 @@ def reschedule_coach_appointment(
             raise ResourceNotFound("The instructor could not be found.") from None
         requested_date = timezones.requested_local_date(selected_start, provider.timezone)
 
-    result = _search_replacement_times(
-        instructor_id, appointment_id, details, requested_date, build_calendar_source,
-        requested_start=selected_start,
-    )
+    if not permits.acquire(blocking=False):
+        raise AvailabilitySearchBudgetExceeded()
     try:
-        with db.SessionLocal.begin() as session:
+        result = _search_replacement_times(
+            instructor_id, appointment_id, details, requested_date, build_calendar_source,
+            requested_start=selected_start,
+        )
+        with _availability_transaction(result) as session:
             original, linked = load_coach_appointment(session, instructor_id, appointment_id, lock=True)
             selection = _resolve_option(session, original, request)
             if isinstance(selection, CoachAppointmentRescheduleResponse):
@@ -129,10 +135,11 @@ def reschedule_coach_appointment(
                 )
             ):
                 raise SchedulingConflict("This time is no longer available. Refresh recommended times.")
-            _acquire_confirmation_locks(
-                session, instructor_id, original.start_time, selection.start_time, timezone_name=result.timezone,
+            db.lock_provider_schedule_starts(
+                session, instructor_id, result.timezone, original.start_time, selection.start_time,
             )
             _lock_calendar(session, result)
+            _lock_scheduling_configuration(session, instructor_id)
             if not reschedule_inputs_are_current(session, result, excluded_appointment_id=appointment_id):
                 raise SchedulingConflict("This time is no longer available. Refresh recommended times.")
             now = _utc_now()
@@ -141,6 +148,31 @@ def reschedule_coach_appointment(
             return _replace_appointment(session, original, selection, now)
     except IntegrityError:
         raise SchedulingConflict("This time is no longer available. Refresh recommended times.") from None
+    finally:
+        permits.release()
+
+
+@contextmanager
+def _availability_transaction(result: AvailabilityRange) -> Iterator[Session]:
+    try:
+        with result.session_factory() as session, session.begin():
+            yield session
+    except OperationalError as exc:
+        if getattr(exc.orig, "sqlstate", None) in {"55P03", "57014"}:
+            raise AvailabilitySearchBudgetExceeded() from None
+        raise
+
+
+def _lock_scheduling_configuration(session: Session, instructor_id: str) -> None:
+    # Provider settings hold this row while replacing working hours.
+    # Its foreign key lock also keeps a first-time scheduling policy insert behind this commit.
+    session.query(InstructorDB.id).filter_by(id=instructor_id).with_for_update().one()
+    session.query(ProviderWorkingHoursDB.weekday).filter_by(instructor_id=instructor_id).order_by(
+        ProviderWorkingHoursDB.weekday,
+    ).with_for_update(read=True).all()
+    session.query(SchedulerSettingsDB.instructor_id).filter_by(
+        instructor_id=instructor_id,
+    ).with_for_update(read=True).one_or_none()
 
 
 def _appointment_details(
