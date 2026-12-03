@@ -599,17 +599,23 @@ class Claim:
     message: NotificationMessage
 
 
-def _bind_email_payload(event: NotificationEventDB, provider: NotificationProvider, message: NotificationMessage) -> bool:
+def _bind_email_payload(event: NotificationEventDB, provider: NotificationProvider, message: NotificationMessage) -> str | None:
     if message.channel != "email":
-        return True
-    fingerprint_for = getattr(provider, "payload_fingerprint", None)
-    fingerprint = fingerprint_for(message) if fingerprint_for is not None else None
+        return None
     context = event.template_context if isinstance(event.template_context, dict) else {}
-    if "email_payload_fingerprint" in context:
-        return fingerprint == context["email_payload_fingerprint"]
+    original = context.get("email_payload_fingerprint")
+    fingerprint_for = getattr(provider, "payload_fingerprint", None)
+    if fingerprint_for is None:
+        return "payload_unverified" if original is not None else None
+    if original is None and (event.attempt_count > 0 or event.failure_code is not None):
+        return "payload_unverified"
+
+    fingerprint = fingerprint_for(message)
+    if original is not None:
+        return None if fingerprint == original else "payload_changed"
     if fingerprint is not None:
         event.template_context = {**context, "email_payload_fingerprint": fingerprint}
-    return True
+    return None
 
 
 def claim_due(session_factory, provider, now=None, *, channel: Literal["email", "sms"] | None = None):
@@ -669,9 +675,10 @@ def claim_due(session_factory, provider, now=None, *, channel: Literal["email", 
         message = NotificationMessage(
             event.kind, event.channel, event.recipient, event.template_version, event.template_context,
         )
-        if not _bind_email_payload(event, provider, message):
+        payload_failure = _bind_email_payload(event, provider, message)
+        if payload_failure is not None:
             event.status = "failed"
-            event.failure_code = "payload_changed"
+            event.failure_code = payload_failure
             event.next_attempt_at = None
             event.lease_expires_at = None
             event.attempt_token = None

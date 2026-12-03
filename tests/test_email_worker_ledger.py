@@ -313,6 +313,37 @@ def test_resend_retries_keep_the_exact_submitted_payload(authenticated_api_clien
         assert len(requests) == 2 and requests[0] == requests[1]
 
 
+@pytest.mark.parametrize("manual", [False, True])
+def test_resend_cannot_retry_an_old_attempt_without_a_fingerprint(authenticated_api_client, manual):
+    client = authenticated_api_client
+    instructor = prepare()
+    queued = n.enqueue_invite_for_coach(instructor, INVITE, "old-mail-payload").email_delivery
+    legacy = Provider("permanent_failure" if manual else "retryable_failure")
+    assert n.process_one(legacy, channel="email")
+    path = f"/api/coach/email-deliveries/{queued.id}"
+    if manual:
+        assert client.post(f"{path}/resend").status_code == 200
+    with db.SessionLocal() as session:
+        event = session.get(NotificationEventDB, queued.id)
+        retry_at = event.next_attempt_at
+        assert retry_at is not None
+        assert "email_payload_fingerprint" not in event.template_context
+
+    def reject_send(_request):
+        pytest.fail("The unverified email reached transport.")
+
+    provider = ResendEmailProvider(
+        api_key="re_synthetic", from_email="Migrated Studio <studio@example.com>",
+        transport=httpx.MockTransport(reject_send),
+    )
+    assert not n.process_one(provider, now=retry_at, channel="email")
+    with db.SessionLocal() as session:
+        event = session.get(NotificationEventDB, queued.id)
+        assert (event.status, event.failure_code) == ("failed", "payload_unverified")
+    assert client.post(f"{path}/resend").status_code == 409
+    assert client.put(f"{path}/contact", json={"email": "replacement@example.com"}).status_code == 409
+
+
 def test_changed_confirmation_contact_can_be_corrected_before_the_first_attempt(authenticated_api_client):
     client = authenticated_api_client
     prepare(email="old-client@example.com")
