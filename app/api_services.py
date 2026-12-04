@@ -1842,7 +1842,9 @@ def request_alternatives_for_coach_lesson_request(
                     session=session,
                 )
                 with read_only_database_route_cache(session=session):
-                    now = _promote_alternative_offers(session, lesson_request, invite, request, provider, policy, calendar)
+                    now, search_revision = _promote_alternative_offers(
+                        session, lesson_request, invite, request, provider, policy, calendar,
+                    )
                 lesson_request.status = "alternatives_sent"
                 lesson_request.alternatives_sent_at = now
                 lesson_request.validation_failure_code = None
@@ -1851,7 +1853,7 @@ def request_alternatives_for_coach_lesson_request(
                 lesson_request.updated_at = now
                 enqueue_alternatives(
                     session, lesson_request, request.slot_ids, request.message,
-                    revision=now, search_revision=request.search_revision,
+                    revision=now, legacy_search_revision=search_revision,
                 )
     finally:
         calendar = None
@@ -1882,7 +1884,7 @@ def _prepare_alternative_publish_calendar(
             ):
                 return None
             provider = _require_coach_provider_setup(instructor_id, session=session)
-            offers = _load_alternative_candidates(session, lesson_request, publication)
+            offers, _ = _load_alternative_candidates(session, lesson_request, publication)
             # Legacy same-day offers keep their previous behavior.
             if not any(offer.lesson_request_id is not None for offer in offers):
                 return None
@@ -2230,8 +2232,8 @@ def _promote_alternative_offers(
     provider: ProviderConfiguration,
     buffer_policy: BufferPolicy,
     calendar: _ConfirmationCalendar | None,
-) -> datetime:
-    offers = _load_alternative_candidates(session, lesson_request, request)
+) -> tuple[datetime, str | None]:
+    offers, search_revision = _load_alternative_candidates(session, lesson_request, request)
     if calendar is None and any(offer.lesson_request_id is not None for offer in offers):
         raise CalendarAvailabilityUnavailable()
     for offer in offers:
@@ -2277,12 +2279,12 @@ def _promote_alternative_offers(
             notified_at=now,
             expires_at=min(expires_at, offer.slot_start),
         ))
-    return now
+    return now, search_revision
 
 
 def _load_alternative_candidates(
     session: Session, lesson_request: LessonRequestDB, publication: CoachLessonRequestAlternativesRequest,
-) -> list[InviteSlotOfferDB]:
+) -> tuple[list[InviteSlotOfferDB], str | None]:
     slot_ids = publication.slot_ids
     offers = session.query(InviteSlotOfferDB).filter(
         InviteSlotOfferDB.id.in_(slot_ids),
@@ -2299,18 +2301,19 @@ def _load_alternative_candidates(
         not _offer_matches_request_context(offer, lesson_request) for offer in offers
     ):
         raise AlternativeSlotContextMismatch()
-    if publication.search_revision is not None and any(
-        offer.lesson_request_id is not None
-        or legacy_slot_search_revision(offer.invite_token, offer.updated_at) != publication.search_revision
-        for offer in offers
-    ):
+    # Bind the receipt to the source rows even when an older caller omits the revision.
+    search_revision = None
+    searched_at = offers[0].updated_at
+    if all(offer.lesson_request_id is None and offer.updated_at == searched_at for offer in offers):
+        search_revision = legacy_slot_search_revision(lesson_request.invite_token, searched_at)
+    if publication.search_revision is not None and publication.search_revision != search_revision:
         raise AlternativeSlotContextMismatch()
     starts = {offer.slot_start for offer in offers}
     if len(starts) != len(offers) or lesson_request.slot_start in starts:
         raise AlternativeSlotContextMismatch()
     for offer in offers:
         _require_one_time_booking(offer.recurrence)
-    return sorted(offers, key=lambda offer: offer.slot_start)
+    return sorted(offers, key=lambda offer: offer.slot_start), search_revision
 
 
 def _validate_candidate_windows(

@@ -138,15 +138,26 @@ def test_fresh_same_day_search_can_reoffer_a_superseded_time(authenticated_api_c
     requested, first, other, unused = [slot["id"] for slot in initial["slots"][:4]]
     token = _submit_request(client, requested)
     initial_revision = initial["search_revision"] if versioned_initial_publish else None
+    equivalent_revision = None if versioned_initial_publish else initial["search_revision"]
     published = _publish(client, token, [first], search_revision=initial_revision)
     assert published.status_code == 200, published.text
     original_choices = _status(client, token)["alternative_slots"]
+    first_notice, = _emails()
+    assert first_notice.template_context["legacy_search_revision"] == initial["search_revision"]
+    alias = _publish(client, token, [first], search_revision=equivalent_revision)
+    assert alias.status_code == 200 and alias.json() == published.json()
+    assert _status(client, token)["alternative_slots"] == original_choices
+    assert [event.id for event in _emails()] == [first_notice.id]
+
     replacement = _publish(client, token, [other], search_revision=initial["search_revision"])
     assert replacement.status_code == 200, replacement.text
     replacement_choices = _status(client, token)["alternative_slots"]
 
     stale = _publish(client, token, [first], search_revision=initial_revision)
     assert stale.status_code == 409, stale.text
+    stale_alias = _publish(client, token, [first], search_revision=equivalent_revision)
+    assert stale_alias.status_code == 409, stale_alias.text
+    assert _status(client, token)["alternative_slots"] == replacement_choices
     assert len(_emails()) == 2
 
     latest = _search_same_day_offers(client)
@@ -154,6 +165,8 @@ def test_fresh_same_day_search_can_reoffer_a_superseded_time(authenticated_api_c
     assert latest["search_revision"] != initial["search_revision"]
     late_retry = _publish(client, token, [first], search_revision=initial_revision)
     assert late_retry.status_code == 409, late_retry.text
+    late_alias = _publish(client, token, [first], search_revision=equivalent_revision)
+    assert late_alias.status_code == 409, late_alias.text
     stale_candidate = _publish(client, token, [unused], search_revision=initial["search_revision"])
     assert stale_candidate.status_code == 409, stale_candidate.text
     assert _status(client, token)["alternative_slots"] == replacement_choices

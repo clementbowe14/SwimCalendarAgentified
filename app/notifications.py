@@ -151,10 +151,8 @@ def enqueue_confirmation(session, lesson_request, appointments):
     )
 
 
-def _alternative_publication_fingerprint(
-    slot_ids: list[str], message: str | None, search_revision: str | None,
-) -> str:
-    return hashlib.sha256(json.dumps([sorted(slot_ids), message, search_revision]).encode()).hexdigest()
+def _alternative_publication_fingerprint(slot_ids: list[str], message: str | None) -> str:
+    return hashlib.sha256(json.dumps([sorted(slot_ids), message]).encode()).hexdigest()
 
 
 def _alternative_revision_matches(event: NotificationEventDB, request: LessonRequestDB) -> bool:
@@ -169,13 +167,19 @@ def _alternative_revision_matches(event: NotificationEventDB, request: LessonReq
 def alternatives_publication_replayed(
     session: Session, request: LessonRequestDB, slot_ids: list[str], message: str | None, search_revision: str | None,
 ) -> bool:
-    event = session.query(NotificationEventDB).filter_by(
+    receipts = session.query(NotificationEventDB).filter_by(
         request_id=request.id, instructor_id=request.instructor_id, invite_token=request.invite_token,
         kind="alternatives", channel="email",
     ).filter(
         NotificationEventDB.template_context["publication_fingerprint"].as_string()
-        == _alternative_publication_fingerprint(slot_ids, message, search_revision),
-    ).one_or_none()
+        == _alternative_publication_fingerprint(slot_ids, message),
+    )
+    if search_revision is not None:
+        receipts = receipts.filter(
+            NotificationEventDB.template_context["legacy_search_revision"].as_string() == search_revision,
+        )
+    # Older callers can replay their most recent selection using the stable IDs.
+    event = receipts.order_by(NotificationEventDB.template_context["alternatives_revision"].as_string().desc()).first()
     if event is None:
         return False
     if not _alternative_revision_matches(event, request) or not current_alternative_offers(
@@ -194,7 +198,7 @@ def _alternative_status_link(request_token: str) -> str | None:
 
 def enqueue_alternatives(
     session: Session, request: LessonRequestDB, slot_ids: list[str], message: str | None, *,
-    revision: datetime, search_revision: str | None,
+    revision: datetime, legacy_search_revision: str | None,
 ) -> None:
     """Stage the current publication's notice on the command session."""
     event = NotificationEventDB(
@@ -211,7 +215,8 @@ def enqueue_alternatives(
         "title": provider["title"],
         "request_status_url": link,
         "alternatives_revision": revision.isoformat(),
-        "publication_fingerprint": _alternative_publication_fingerprint(slot_ids, message, search_revision),
+        "publication_fingerprint": _alternative_publication_fingerprint(slot_ids, message),
+        "legacy_search_revision": legacy_search_revision,
         "alternatives_client_id": client.id if client is not None else None,
     })
     if link is None:
