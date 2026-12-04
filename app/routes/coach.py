@@ -6,6 +6,7 @@ from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import PlainTextResponse, RedirectResponse
 
+from app import db
 from app.api_errors import (
     ApiException,
     AvailabilitySearchBudgetExceeded,
@@ -781,13 +782,15 @@ def request_lesson_alternatives(
     coach: CoachContext = Depends(get_expected_instructor_coach),
 ) -> CoachLessonRequestActionResponse:
     try:
+        sessions = db.SessionLocal
         return request_alternatives_for_coach_lesson_request(
             coach.instructor_id,
             request_token,
             request,
             build_calendar_source=partial(
-                _google_calendar_availability_source, http_request.app.state, coach.instructor_id
+                _google_calendar_availability_source, http_request.app.state, coach.instructor_id, sessions,
             ),
+            session_factory=sessions,
         )
     finally:
         del request, http_request, coach

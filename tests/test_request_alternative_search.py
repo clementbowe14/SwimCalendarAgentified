@@ -7,9 +7,10 @@ from unittest.mock import Mock
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import text
+from sqlalchemy import event, text
 
 from app import api_services, availability_search, client_invites, db, timezones, tools
+from app.api_schemas import CoachLessonRequestAlternativesRequest
 from app.calendar_connections import replace_google_calendar_connection
 from app.calendar_credentials import CalendarCredentialCipher
 from app.calendar_connection_access import EXPECTED_CALENDAR_INSTRUCTOR_HEADER
@@ -17,7 +18,9 @@ from app.external_calendar import CalendarBusyInterval, CalendarBusySnapshot
 from app.google_calendar_busy_source_factory import GoogleCalendarBusySourceFactory
 from app.models import (
     AppointmentDB, ClientAvailabilityWindowDB, InviteSlotOfferDB, InviteTokenDB, LessonRequestDB, ProviderAccountDB,
+    NotificationEventDB, RouteEstimateDB,
 )
+from app.routing_cache import CachingRoutingProvider, DatabaseRouteEstimateCache
 from tests.db_test_utils import TEST_DATABASE_URL
 
 
@@ -162,6 +165,99 @@ def test_publish_rechecks_connected_calendar_without_changing_the_request(
     status = client.get(f"/api/public/lesson-requests/{request_token}").json()
     assert status["status"] == "requested"
     assert status["alternative_slots"] == []
+
+
+def test_publish_owns_one_write_transaction_for_the_batch_and_outbox(
+    authenticated_api_client, monkeypatch, next_tuesday,
+):
+    client = authenticated_api_client
+    sessions = []
+
+    def query_calendar(**_kwargs):
+        assert not any(session.in_transaction() for session in sessions)
+        return CalendarBusySnapshot("verified", ())
+
+    calendar = Mock(side_effect=query_calendar)
+    _mock_connected_calendar(monkeypatch, calendar)
+    monkeypatch.setattr(tools.routing_provider, "geocode", Mock(return_value=(30.28, -97.75)))
+    original = _offer_request(client, next_tuesday, ["tuesday", "thursday"], address="450 North Blvd, Austin, TX")
+    token = _submit_request(client, original["id"])
+    options = _search(client, token)
+    assert options.status_code == 200, options.text
+    first = _publish(client, token, [options.json()["slots"][0]["id"]])
+    assert first.status_code == 200, first.text
+    options = _search(client, token)
+    assert options.status_code == 200, options.text
+    selection = CoachLessonRequestAlternativesRequest(slot_ids=[options.json()["slots"][-1]["id"]])
+
+    factory = db.SessionLocal
+    marker = "alternative-publish-test"
+    checkpoints = []
+
+    def persisted_batch(session):
+        request = session.query(LessonRequestDB).filter_by(request_token=token).one()
+        offers = (
+            session.query(InviteSlotOfferDB.id, InviteSlotOfferDB.expires_at)
+            .filter_by(lesson_request_id=request.id).order_by(InviteSlotOfferDB.id).all()
+        )
+        outbox = session.query(NotificationEventDB.id).filter_by(logical_key=marker).count()
+        return request.alternatives_sent_at, offers, outbox
+
+    with factory.begin() as session:
+        session.query(RouteEstimateDB).delete()
+        before = persisted_batch(session)
+
+    def before_commit(session):
+        request = next((row for row in session.dirty if isinstance(row, LessonRequestDB)), None)
+        if request is None:
+            return  # The calendar fence owns a separate preflight read.
+        session.add(NotificationEventDB(
+            instructor_id=request.instructor_id, invite_token=request.invite_token,
+            kind="invite", channel="email", logical_key=marker, status="skipped", failure_code="missing_recipient",
+        ))
+        session.flush()
+        checkpoints.append(persisted_batch(session))
+        assert checkpoints[-1][0] != before[0]
+        assert checkpoints[-1][2] == 1
+        with factory() as observer:
+            assert persisted_batch(observer) == before
+        if len(checkpoints) == 1:
+            raise RuntimeError("simulated outbox failure")
+
+    def owned_session():
+        assert not any(session.in_transaction() for session in sessions)
+        session = factory()
+        event.listen(session, "before_commit", before_commit)
+        sessions.append(session)
+        return session
+
+    cache = DatabaseRouteEstimateCache()
+    read_cache = Mock(wraps=cache.get)
+    monkeypatch.setattr(cache, "get", read_cache)
+    monkeypatch.setattr(tools, "routing_provider", CachingRoutingProvider(tools.routing_provider, cache))
+    calendar.reset_mock()
+    publish = partial(
+        api_services.request_alternatives_for_coach_lesson_request,
+        "inst_001", token, selection,
+        build_calendar_source=lambda: SimpleNamespace(query_busy_periods=calendar),
+        session_factory=owned_session,
+    )
+    with monkeypatch.context() as isolated:
+        global_factory = Mock(side_effect=AssertionError("Opened a session outside the publish factory"))
+        isolated.setattr(db, "SessionLocal", global_factory)
+        with pytest.raises(RuntimeError, match="simulated outbox failure"):
+            publish()
+        with factory() as observer:
+            assert persisted_batch(observer) == before
+        assert publish().status == "needs_alternatives"
+        global_factory.assert_not_called()
+
+    read_cache.assert_called()
+    assert calendar.call_count == 2
+    assert not any(session.in_transaction() for session in sessions)
+    with factory() as observer:
+        assert persisted_batch(observer) == checkpoints[-1]
+        assert observer.query(RouteEstimateDB.id).count() == 0
 
 
 def test_search_rechecks_invite_revocation_before_storing_options(authenticated_api_client, monkeypatch, next_tuesday):

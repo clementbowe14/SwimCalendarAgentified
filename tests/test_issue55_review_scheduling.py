@@ -78,7 +78,9 @@ def _event(start_hour: int, start_minute: int, end_hour: int, end_minute: int) -
 
 
 def _find_slots(monkeypatch: pytest.MonkeyPatch, events: list[dict]) -> list[TimeSlotDTO]:
-    monkeypatch.setattr(tools, "require_provider_setup", lambda _instructor_id: _provider_with_thursday_hours())
+    monkeypatch.setattr(
+        tools, "require_provider_setup", lambda _instructor_id, *, session=None: _provider_with_thursday_hours(),
+    )
     monkeypatch.setattr(tools.db, "get_utc_appointment_events_for_date", lambda *_args, **_kwargs: events)
     monkeypatch.setattr(tools, "routing_provider", ZeroRoutingProvider())
     return tools.find_available_swim_slots(
@@ -219,7 +221,7 @@ def test_all_seven_disabled_days_are_complete_and_return_no_slots(
     assert configuration.setup_complete is True
     assert configuration.setup_missing_fields == ()
 
-    monkeypatch.setattr(tools, "require_provider_setup", lambda _instructor_id: configuration)
+    monkeypatch.setattr(tools, "require_provider_setup", lambda _instructor_id, *, session=None: configuration)
     for offset in range(7):
         requested_date = dt.date(2026, 8, 17) + dt.timedelta(days=offset)
         assert tools.find_available_swim_slots(

@@ -181,10 +181,11 @@ def find_available_swim_slots(
     calendar_busy_source: Optional[CalendarBusySource] = None,
     requested_start: datetime.datetime | None = None,
     target_location: LocationInfo | None = None,
+    session: Session | None = None,
 ) -> List[TimeSlotDTO]:
     """Find valid slots without retaining a secret-bearing busy source."""
 
-    try: source_handoff: list[Optional[CalendarBusySource]] = [calendar_busy_source]; calendar_busy_source = None; return _find_available_swim_slots(instructor_id, date_str, client_address, is_instructor_facility, duration_mins, buffer_policy, source_handoff, requested_start, target_location)
+    try: source_handoff: list[Optional[CalendarBusySource]] = [calendar_busy_source]; calendar_busy_source = None; return _find_available_swim_slots(instructor_id, date_str, client_address, is_instructor_facility, duration_mins, buffer_policy, source_handoff, requested_start, target_location, session)
     finally:
         try: calendar_busy_source = None; _clear_optional_calendar_busy_source_handoff(locals().get("source_handoff"))
         except BaseException:
@@ -205,13 +206,14 @@ def _find_available_swim_slots(
     calendar_busy_source_handoff: list[Optional[CalendarBusySource]],
     requested_start: datetime.datetime | None,
     target_location: LocationInfo | None,
+    session: Session | None,
 ) -> List[TimeSlotDTO]:
     """
     Finds all valid swim lesson slots for a given client request on a specific date.
     Handles geocoding, instructor facility location preference, existing bookings, and distance buffers.
     """
     try:
-        provider = require_provider_setup(instructor_id)
+        provider = require_provider_setup(instructor_id, session=session)
     except ProviderNotFound as exc:
         raise ValueError(f"Instructor {instructor_id} not found.") from exc
 
@@ -231,7 +233,7 @@ def _find_available_swim_slots(
     ):
         return []
     target_loc = target_location or resolve_availability_location(provider, client_address, is_instructor_facility)
-    internal_events = routing_events_for_date(instructor_id, target_date, provider.timezone)
+    internal_events = routing_events_for_date(instructor_id, target_date, provider.timezone, session=session)
     busy_start, busy_end = routing_calendar_window(day_start, day_end, internal_events)
     external_events = _external_busy_events(
         calendar_busy_source_handoff,
@@ -240,7 +242,7 @@ def _find_available_swim_slots(
         day_end=busy_end,
         internal_events=internal_events,
     )
-    policy = buffer_policy or load_buffer_policy(instructor_id, operation="availability")
+    policy = buffer_policy or load_buffer_policy(instructor_id, operation="availability", session=session)
     start_utc = timezones.ensure_aware_utc(requested_start) if requested_start is not None else None
     return slots_for_working_day(
         provider, target_date, working_window, target_loc, [*internal_events, *external_events],

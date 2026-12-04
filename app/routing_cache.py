@@ -2,7 +2,7 @@ import datetime
 import math
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Callable, Dict, Optional, Protocol, Tuple
@@ -21,15 +21,21 @@ route_cache_session_factory: ContextVar[Callable[[], Session] | None] = ContextV
     "route_cache_session_factory", default=None,
 )
 _database_route_cache_writes: ContextVar[bool] = ContextVar("database_route_cache_writes", default=True)
+_database_route_cache_read_session: ContextVar[Session | None] = ContextVar(
+    "database_route_cache_read_session", default=None,
+)
 
 
 @contextmanager
-def read_only_database_route_cache() -> Iterator[None]:
-    token = _database_route_cache_writes.set(False)
+def read_only_database_route_cache(*, session: Session | None = None) -> Iterator[None]:
+    write_token = _database_route_cache_writes.set(False)
+    read_token = _database_route_cache_read_session.set(session) if session is not None else None
     try:
         yield
     finally:
-        _database_route_cache_writes.reset(token)
+        if read_token is not None:
+            _database_route_cache_read_session.reset(read_token)
+        _database_route_cache_writes.reset(write_token)
 
 
 @dataclass(frozen=True)
@@ -87,14 +93,17 @@ class InMemoryRouteEstimateCache:
 class DatabaseRouteEstimateCache:
     def get(self, key: RouteCacheKey, now: datetime.datetime) -> Optional[RouteEstimate]:
         now = timezones.to_utc_storage(now)
-        session = (route_cache_session_factory.get() or db.SessionLocal)()
-        try:
+        borrowed = _database_route_cache_read_session.get()
+        reading = (
+            nullcontext(borrowed)
+            if borrowed is not None
+            else (route_cache_session_factory.get() or db.SessionLocal)()
+        )
+        with reading as session:
             row = _query_cache_row(session, key)
             if row is None or row.expires_at <= now:
                 return None
             return _row_to_estimate(row)
-        finally:
-            session.close()
 
     def set(
         self,
