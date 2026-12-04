@@ -10,7 +10,7 @@ from app.api_errors import (
     LessonRequestExpired, LessonRequestNotFound, SlotOfferNotFound, UnsupportedRecurrence,
 )
 from app.config import demo_data_access_enabled_from_env
-from app.models import ClientDB, InstructorDB, InviteSlotOfferDB, InviteTokenDB, LessonRequestDB, ProviderAccountDB
+from app.models import AppointmentDB, ClientDB, InstructorDB, InviteSlotOfferDB, InviteTokenDB, LessonRequestDB, ProviderAccountDB
 from app.provider_settings import ProviderLocation, ProviderNotFound, load_provider_configuration
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
@@ -278,6 +278,45 @@ def require_active_lesson_request_invite(session, request: LessonRequestDB, *, l
         raise LessonRequestNotFound() from None
     except InviteExpired:
         raise LessonRequestExpired() from None
+
+
+def current_alternative_offers(
+    session: Session, request: LessonRequestDB, now: datetime,
+) -> list[InviteSlotOfferDB]:
+    if (
+        request.status != "alternatives_sent"
+        or request.recurrence != "single"
+        or request.alternatives_sent_at is None
+        or request.expires_at <= now
+        or request.invite.expires_at <= now
+        or request.invite.revoked_at is not None
+    ):
+        return []
+    overlapping_appointment = session.query(AppointmentDB.id).filter(
+        AppointmentDB.instructor_id == request.instructor_id,
+        AppointmentDB.status.in_(db.ACTIVE_APPOINTMENT_STATUSES),
+        AppointmentDB.cancelled_at.is_(None),
+        AppointmentDB.start_time < InviteSlotOfferDB.slot_end,
+        AppointmentDB.end_time > InviteSlotOfferDB.slot_start,
+    ).exists()
+    return (
+        session.query(InviteSlotOfferDB)
+        .filter_by(
+            lesson_request_id=request.id,
+            invite_token=request.invite_token,
+            instructor_id=request.instructor_id,
+            offer_kind="alternative",
+            recurrence="single",
+        )
+        .filter(
+            InviteSlotOfferDB.expires_at > now,
+            InviteSlotOfferDB.slot_start > now,
+            InviteSlotOfferDB.notified_at == request.alternatives_sent_at,
+            ~overlapping_appointment,
+        )
+        .order_by(InviteSlotOfferDB.slot_start.asc())
+        .all()
+    )
 
 
 def retire_alternative_offers(session, request: LessonRequestDB, now: datetime) -> None:

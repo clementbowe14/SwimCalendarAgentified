@@ -150,6 +150,7 @@ function renderEmailDeliverySection(state: DeliverySectionUiState): string {
 const emailDeliveryLabels: Record<EmailDeliveryKind, string> = {
   invite: "Invitation email",
   confirmation: "Confirmation email",
+  alternatives: "New times email",
   rescheduled: "Reschedule email",
   cancelled: "Cancellation email",
 };

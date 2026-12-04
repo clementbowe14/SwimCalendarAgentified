@@ -131,6 +131,14 @@ test("appointment changes show the email kind in the delivery list", () => {
   assert.match(html, /Cancellation email/);
 });
 
+test("alternative email cards show when their options are inactive", () => {
+  const alternative = delivery({ kind: "alternatives", status: "queued", source_state: "alternatives_inactive" });
+  const html = renderRequestManagement({ ...snapshot, email_deliveries: [alternative] });
+  assert.match(html, /New times email/);
+  assert.match(html, /Options inactive/);
+  assert.match(html, /These options are no longer available/);
+});
+
 test("delivery merge is monotonic by ID and updated_at and preserves omitted last-known cards", () => {
   const current = delivery({ id: "same", status: "delivered", updated_at: "2026-08-27T16:05:00Z" });
   const stale = delivery({ id: "same", status: "queued", updated_at: "2026-08-27T16:04:00Z" });

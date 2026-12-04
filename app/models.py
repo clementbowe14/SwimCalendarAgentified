@@ -897,7 +897,7 @@ class NotificationEventDB(Base):
         ),
         UniqueConstraint("instructor_id", "logical_key", "channel", name="uq_notifications_channel"),
         CheckConstraint(
-            "kind in ('invite', 'confirmation', 'rescheduled', 'cancelled')", name="ck_notifications_kind",
+            "kind in ('invite', 'confirmation', 'rescheduled', 'cancelled', 'alternatives')", name="ck_notifications_kind",
         ),
         CheckConstraint("channel in ('sms', 'email')", name="ck_notifications_channel"),
         CheckConstraint("status in ('queued', 'processing', 'accepted', 'delivered', 'failed', 'skipped')", name="ck_notifications_status"),
@@ -908,7 +908,9 @@ class NotificationEventDB(Base):
             "AND appointment_id IS NULL AND appointment_revision IS NULL) "
             "OR (kind IN ('rescheduled', 'cancelled') AND channel = 'email' AND appointment_id IS NOT NULL "
             "AND appointment_revision IS NOT NULL AND appointment_revision >= 2 "
-            "AND (request_id IS NULL) = (invite_token IS NULL))",
+            "AND (request_id IS NULL) = (invite_token IS NULL)) "
+            "OR (kind = 'alternatives' AND channel = 'email' AND invite_token IS NOT NULL "
+            "AND request_id IS NOT NULL AND appointment_id IS NULL AND appointment_revision IS NULL)",
             name="ck_notifications_request_kind",
         ),
         Index("ix_notifications_due", "status", "next_attempt_at", "lease_expires_at"),

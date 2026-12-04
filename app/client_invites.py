@@ -94,6 +94,7 @@ from app.public_tokens import (
     RANGE_SLOT_OFFER_PREFIX,
     SLOT_OFFER_TTL_MINUTES,
     InviteContext,
+    current_alternative_offers as _current_alternative_offers,
     LessonRequestRecord,
     create_lesson_request,
     find_client_slot_request_replay,
@@ -1455,46 +1456,6 @@ def _public_request_status(
     if request.status == "alternatives_sent":
         return "needs_new_times" if has_alternatives else "awaiting_alternatives"
     return "requested"
-
-
-def _current_alternative_offers(
-    session: Session, request: LessonRequestDB, now: datetime.datetime,
-) -> list[InviteSlotOfferDB]:
-    if (
-        request.status != "alternatives_sent"
-        or request.recurrence != "single"
-        or request.alternatives_sent_at is None
-        or request.expires_at <= now
-        or request.invite.expires_at <= now
-    ):
-        return []
-    active_appointments = session.query(AppointmentDB.id).filter(
-        AppointmentDB.instructor_id == request.instructor_id,
-        AppointmentDB.status.in_(db.ACTIVE_APPOINTMENT_STATUSES),
-        AppointmentDB.cancelled_at.is_(None),
-    )
-    overlapping_appointment = active_appointments.filter(
-        AppointmentDB.start_time < InviteSlotOfferDB.slot_end,
-        AppointmentDB.end_time > InviteSlotOfferDB.slot_start,
-    ).exists()
-    return (
-        session.query(InviteSlotOfferDB)
-        .filter_by(
-            lesson_request_id=request.id,
-            invite_token=request.invite_token,
-            instructor_id=request.instructor_id,
-            offer_kind="alternative",
-            recurrence="single",
-        )
-        .filter(
-            InviteSlotOfferDB.expires_at > now,
-            InviteSlotOfferDB.slot_start > now,
-            InviteSlotOfferDB.notified_at == request.alternatives_sent_at,
-            ~overlapping_appointment,
-        )
-        .order_by(InviteSlotOfferDB.slot_start.asc())
-        .all()
-    )
 
 
 def _offer_slot_response(

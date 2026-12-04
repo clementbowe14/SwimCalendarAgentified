@@ -12,7 +12,7 @@ export type AppointmentKind = "lesson" | "travel" | "buffer" | BlockerKind | "op
 
 export type LessonStatus = "scheduled" | "rescheduled" | "canceled";
 
-export type EmailDeliveryKind = "invite" | "confirmation" | "rescheduled" | "cancelled";
+export type EmailDeliveryKind = "invite" | "confirmation" | "rescheduled" | "cancelled" | "alternatives";
 
 export type EmailDeliveryStatus = "queued" | "processing" | "accepted" | "delivered" | "failed" | "skipped";
 
@@ -25,7 +25,7 @@ export type EmailDeliveryIssue =
   | "delivery_uncertain"
   | "retries_exhausted";
 
-export type EmailDeliverySourceState = "active" | "invite_inactive" | "appointment_inactive";
+export type EmailDeliverySourceState = "active" | "invite_inactive" | "appointment_inactive" | "alternatives_inactive";
 
 export type CoachEmailDelivery = {
   id: Id;
