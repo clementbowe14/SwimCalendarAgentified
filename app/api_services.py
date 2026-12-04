@@ -124,7 +124,12 @@ from app.models import (
     LocationInfo,
     TimeSlotDTO,
 )
-from app.notifications import coach_email_delivery_for_request, list_coach_email_deliveries
+from app.notifications import (
+    alternatives_publication_replayed,
+    coach_email_delivery_for_request,
+    enqueue_alternatives,
+    list_coach_email_deliveries,
+)
 from app.provider_settings import (
     ProviderConfiguration,
     ProviderLocation,
@@ -1808,31 +1813,40 @@ def request_alternatives_for_coach_lesson_request(
     session_factory: Callable[[], Session] | None = None,
 ) -> CoachLessonRequestActionResponse:
     sessions = session_factory if session_factory is not None else db.SessionLocal
+    preflight_failure = None
     try:
         calendar = _prepare_alternative_publish_calendar(
-            instructor_id, request_token, request.slot_ids, build_calendar_source, session_factory=sessions,
+            instructor_id, request_token, request, build_calendar_source, session_factory=sessions,
         )
+    except (AlternativeSlotContextMismatch, CalendarAvailabilityUnavailable) as failure:
+        # A concurrent retry can commit while this preflight is in progress.
+        preflight_failure = type(failure)
+        calendar = None
     finally:
         del build_calendar_source
     try:
         with sessions() as session, session.begin():
             lesson_request = _load_request_for_alternatives(session, instructor_id, request_token, lock=True)
-            require_active_lesson_request_invite(session, lesson_request)
+            invite = require_active_lesson_request_invite(session, lesson_request, lock=True)
             _require_one_time_booking(lesson_request.recurrence)
-            provider = _require_coach_provider_setup(lesson_request.instructor_id, session=session)
-            policy = load_buffer_policy(
-                lesson_request.instructor_id,
-                operation="send_lesson_request_alternatives",
-                session=session,
-            )
-            with read_only_database_route_cache(session=session):
-                now = _promote_alternative_offers(session, lesson_request, request, provider, policy, calendar)
-            lesson_request.status = "alternatives_sent"
-            lesson_request.alternatives_sent_at = now
-            lesson_request.validation_failure_code = None
-            lesson_request.validation_failure_details = None
-            lesson_request.validation_failed_at = None
-            lesson_request.updated_at = now
+            if not alternatives_publication_replayed(session, lesson_request, request.slot_ids, request.message):
+                if preflight_failure is not None:
+                    raise preflight_failure()
+                provider = _require_coach_provider_setup(lesson_request.instructor_id, session=session)
+                policy = load_buffer_policy(
+                    lesson_request.instructor_id,
+                    operation="send_lesson_request_alternatives",
+                    session=session,
+                )
+                with read_only_database_route_cache(session=session):
+                    now = _promote_alternative_offers(session, lesson_request, invite, request, provider, policy, calendar)
+                lesson_request.status = "alternatives_sent"
+                lesson_request.alternatives_sent_at = now
+                lesson_request.validation_failure_code = None
+                lesson_request.validation_failure_details = None
+                lesson_request.validation_failed_at = None
+                lesson_request.updated_at = now
+                enqueue_alternatives(session, lesson_request, request.slot_ids, request.message, revision=now)
     finally:
         calendar = None
     return CoachLessonRequestActionResponse(
@@ -1846,18 +1860,21 @@ def request_alternatives_for_coach_lesson_request(
 def _prepare_alternative_publish_calendar(
     instructor_id: str,
     request_token: str,
-    slot_ids: list[str],
+    publication: CoachLessonRequestAlternativesRequest,
     build_calendar_source: Callable[[], CalendarBusySource] | None,
     *,
     session_factory: Callable[[], Session],
 ) -> _ConfirmationCalendar | None:
     try:
         with session_factory() as session:
+            session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
             lesson_request = _load_request_for_alternatives(session, instructor_id, request_token)
             invite = require_active_lesson_request_invite(session, lesson_request)
             _require_one_time_booking(lesson_request.recurrence)
+            if alternatives_publication_replayed(session, lesson_request, publication.slot_ids, publication.message):
+                return None
             provider = _require_coach_provider_setup(instructor_id, session=session)
-            offers = _load_alternative_candidates(session, lesson_request, slot_ids)
+            offers = _load_alternative_candidates(session, lesson_request, publication.slot_ids)
             # Legacy same-day offers keep their previous behavior.
             if not any(offer.lesson_request_id is not None for offer in offers):
                 return None
@@ -2200,18 +2217,22 @@ def _persist_validation_failure(
 def _promote_alternative_offers(
     session: Session,
     lesson_request: LessonRequestDB,
+    invite: InviteTokenDB,
     request: CoachLessonRequestAlternativesRequest,
     provider: ProviderConfiguration,
     buffer_policy: BufferPolicy,
     calendar: _ConfirmationCalendar | None,
 ) -> datetime:
     offers = _load_alternative_candidates(session, lesson_request, request.slot_ids)
+    if calendar is None and any(offer.lesson_request_id is not None for offer in offers):
+        raise CalendarAvailabilityUnavailable()
     for offer in offers:
         _validate_alternative_offer(offer, provider, buffer_policy, calendar=calendar, session=session)
-    invite = require_active_lesson_request_invite(session, lesson_request, lock=True)
     _validate_candidate_windows(session, lesson_request, invite.client_id, offers, lock=True)
     _lock_confirmation_calendar(session, calendar)
     now = datetime.utcnow()
+    if lesson_request.alternatives_sent_at is not None:
+        now = max(now, lesson_request.alternatives_sent_at + timedelta(microseconds=1))
     expires_at = min(invite.expires_at, lesson_request.expires_at)
     if expires_at <= now:
         raise LessonRequestExpired()

@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import insert
 
 from app import client_invites, db, timezones
-from app.models import AppointmentDB, InstructorDB, InviteSlotOfferDB, InviteTokenDB, LessonRequestDB
+from app.models import AppointmentDB, InstructorDB, InviteSlotOfferDB, InviteTokenDB, LessonRequestDB, NotificationEventDB
 from tests.db_test_utils import TEST_DATABASE_URL
 from tests.test_public_client_invite_api import _slot_search_request
 
@@ -246,6 +246,9 @@ def test_migration_backfills_only_identifiable_submissions(authenticated_api_cli
 
     with db.SessionLocal.begin() as session:
         session.get(InviteSlotOfferDB, known["id"]).expires_at = datetime.utcnow() - timedelta(minutes=1)
+        # Model the historical schema before alternative email events existed.
+        replaced_request = session.query(LessonRequestDB).filter_by(request_token=request_id).one()
+        session.query(NotificationEventDB).filter_by(request_id=replaced_request.id, kind="alternatives").delete()
     monkeypatch.setenv("SWIM_DATABASE_URL", TEST_DATABASE_URL)
     config = Config("alembic.ini")
     command.downgrade(config, "20261130_0022")

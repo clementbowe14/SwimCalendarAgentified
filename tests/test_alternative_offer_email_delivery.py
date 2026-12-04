@@ -107,7 +107,7 @@ def test_alternatives_worker_sends_only_client_safe_copy_and_live_status_link(
     assert ADDRESS not in ledger.text and link not in ledger.text
 
 
-@pytest.mark.parametrize("change", ["superseded", "selected", "revoked", "blocked", "address", "link"])
+@pytest.mark.parametrize("change", ["superseded", "selected", "revoked", "blocked", "address", "unlinked", "link"])
 def test_worker_suppresses_an_obsolete_alternative_email(queued_notice, change):
     with db.SessionLocal.begin() as session:
         event = session.get(NotificationEventDB, queued_notice)
@@ -127,6 +127,8 @@ def test_worker_suppresses_an_obsolete_alternative_email(queued_notice, change):
             ))
         elif change == "address":
             session.get(ClientDB, event.template_context["alternatives_client_id"]).email = "updated@example.com"
+        elif change == "unlinked":
+            request.client_id = None
         else:
             event.template_context = {
                 **event.template_context, "request_status_url": client_request_status_url(ORIGIN, "different-request"),
