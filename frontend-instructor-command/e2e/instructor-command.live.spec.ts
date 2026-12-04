@@ -843,12 +843,15 @@ test.describe("instructor command real-backend integration", () => {
     await signIn(page);
     const coachRequest = page.context().request;
     const clientPage = await browser.newPage({ viewport: { width: 393, height: 851 } });
+    const emailPage = await browser.newPage({ viewport: { width: 393, height: 851 } });
     const staleCoachPage = await browser.newPage({ baseURL: "http://127.0.0.1:5174" });
     const clientName = `Live alternative ${Date.now().toString(36)}`;
     let requestToken: string;
     let selectedSlot: LiveSlot;
     try {
-      requestToken = await requestAppointmentFromInvite(clientPage, coachRequest, clientName);
+      requestToken = await requestAppointmentFromInvite(
+        clientPage, coachRequest, clientName, "live-new-times@example.com",
+      );
       await signIn(staleCoachPage);
       await staleCoachPage.getByRole("button", { name: "Requests", exact: true }).click();
       const staleConfirm = staleCoachPage.locator("article.request-card").filter({ hasText: clientName })
@@ -873,6 +876,13 @@ test.describe("instructor command real-backend integration", () => {
       expect(publication.request().postDataJSON()).toEqual({ slot_ids: [expect.any(String), expect.any(String)] });
       await expect(picker).toBeHidden();
 
+      const deliveries = await getJson<CoachEmailDelivery[]>(
+        coachRequest, `${liveApiBase}/coach/email-deliveries`, "queued new times email",
+      );
+      const newTimesEmails = deliveries.filter((row) => row.kind === "alternatives" && row.request_token === requestToken);
+      expect(newTimesEmails).toHaveLength(1);
+      expect(newTimesEmails[0]).toMatchObject({ status: "queued", source_state: "active" });
+
       const statusRead = clientPage.waitForResponse((response) =>
         response.request().method() === "GET" && response.url().endsWith(`/lesson-requests/${requestToken}`),
       );
@@ -880,10 +890,14 @@ test.describe("instructor command real-backend integration", () => {
       const publicOptions = await jsonResponse<LiveLessonRequest>(await statusRead, "current client options");
       expect(publicOptions.alternative_slots).toHaveLength(2);
       selectedSlot = publicOptions.alternative_slots[1];
-      const alternatives = clientPage.getByRole("group", { name: "Alternative appointment times" }).getByRole("button");
+
+      const statusUrl = new URL("/", clientPage.url());
+      statusUrl.hash = new URLSearchParams({ request_token: requestToken }).toString();
+      await emailPage.goto(statusUrl.href);
+      const alternatives = emailPage.getByRole("group", { name: "Alternative appointment times" }).getByRole("button");
       await expect(alternatives).toHaveCount(2);
-      await expect(clientPage.getByText(/travel|buffer|safe to book/i)).toHaveCount(0);
-      const selection = clientPage.waitForResponse((response) =>
+      await expect(emailPage.getByText(/travel|buffer|safe to book/i)).toHaveCount(0);
+      const selection = emailPage.waitForResponse((response) =>
         response.request().method() === "POST" && response.url().endsWith("/select-alternative"),
       );
       await alternatives.last().click();
@@ -893,7 +907,7 @@ test.describe("instructor command real-backend integration", () => {
       expect(replacement.status).toBe("requested");
       expect(replacement.alternative_slots).toEqual([]);
       expect(replacement.slot).toMatchObject(selectedSlot);
-      await expect(clientPage.getByRole("button", { name: "Check confirmation" })).toBeEnabled();
+      await expect(emailPage.getByRole("button", { name: "Check confirmation" })).toBeEnabled();
 
       const staleConfirmation = staleCoachPage.waitForResponse((response) =>
         response.request().method() === "POST" && response.url().endsWith(`/${requestToken}/confirm`),
@@ -906,7 +920,7 @@ test.describe("instructor command real-backend integration", () => {
       await expect(staleConfirm).toBeDisabled();
       await expect(staleCoachPage.getByRole("dialog", { name: "Ready for your calendar" })).toHaveCount(0);
     } finally {
-      await Promise.all([clientPage.close(), staleCoachPage.close()]);
+      await Promise.all([clientPage.close(), emailPage.close(), staleCoachPage.close()]);
     }
 
     await page.getByRole("button", { name: "Refresh requests" }).click();
@@ -1149,7 +1163,7 @@ async function chooseLiveIntakePreferences(page: Page, duration: number): Promis
 }
 
 async function requestAppointmentFromInvite(
-  page: Page, coach: APIRequestContext, clientName: string,
+  page: Page, coach: APIRequestContext, clientName: string, email?: string,
 ): Promise<string> {
   const inviteToken = process.env.VITE_INSTRUCTOR_E2E_INVITE_TOKEN;
   const url = inviteToken
@@ -1159,6 +1173,7 @@ async function requestAppointmentFromInvite(
   await expect(page.locator("html")).toHaveAttribute("data-data-mode", "http");
   await page.getByLabel("Client name").fill(clientName);
   await page.getByLabel("Phone number").fill("+15125550143");
+  if (email) await page.getByLabel("Email", { exact: true }).fill(email);
   await page.getByRole("button", { name: "Provider location" }).click();
   await page.getByRole("button", { name: "Continue to availability" }).click();
   await page.getByLabel("Weekdays time availability").getByRole("button", { name: "10 AM-12 PM" }).click();

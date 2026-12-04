@@ -280,7 +280,7 @@ def test_publishing_a_new_batch_retires_previous_choices_atomically(authenticate
     assert invalid.status_code == 409, invalid.text
     assert api_client.get(public_path).json()["alternative_slots"] == previous
 
-    published = api_client.post(coach_path, json={"slot_ids": candidates})
+    published = api_client.post(coach_path, json={"slot_ids": candidates, "message": "Updated options"})
     assert published.status_code == 200, published.text
     current = api_client.get(public_path).json()["alternative_slots"]
     assert len(current) == 2
@@ -307,7 +307,8 @@ def test_status_read_never_combines_alternative_batches(authenticated_api_client
         if len(entities) == 1 and entities[0] is InviteSlotOfferDB and not replaced:
             replaced = True
             api_services.request_alternatives_for_coach_lesson_request(
-                "inst_001", request_token, CoachLessonRequestAlternativesRequest(slot_ids=slot_ids),
+                "inst_001", request_token,
+                CoachLessonRequestAlternativesRequest(slot_ids=slot_ids, message="Replacement batch"),
             )
         return query(session, *entities, **kwargs)
 
@@ -443,7 +444,8 @@ def test_legacy_batches_with_unknown_membership_are_hidden_until_republished(aut
 
     slot_ids = _create_search_offer_ids(authenticated_api_client)[1:3]
     published = authenticated_api_client.post(
-        f"/api/coach/lesson-requests/{request_token}/alternatives", json={"slot_ids": slot_ids},
+        f"/api/coach/lesson-requests/{request_token}/alternatives",
+        json={"slot_ids": slot_ids, "message": "Current options"},
     )
     assert published.status_code == 200, published.text
     assert len(authenticated_api_client.get(public_path).json()["alternative_slots"]) == 2
@@ -550,6 +552,9 @@ def test_downgrade_preserves_confirmed_client_selection_replay(authenticated_api
     assert client.post(public_path, json=selection).status_code == 200
     assert client.post(f"/api/coach/lesson-requests/{request_token}/confirm", json={}).status_code == 200
 
+    # Exercise the earlier migration guard with an empty alternative email ledger.
+    with db.SessionLocal.begin() as session:
+        session.query(NotificationEventDB).filter_by(kind="alternatives").delete()
     monkeypatch.setenv("SWIM_DATABASE_URL", TEST_DATABASE_URL)
     with pytest.raises(RuntimeError, match="confirming a client-selected alternative"):
         command.downgrade(Config("alembic.ini"), "20261114_0019")
@@ -1404,7 +1409,7 @@ def test_confirmation_cannot_commit_after_its_deadline(authenticated_api_client,
     with db.SessionLocal() as session:
         assert session.get(LessonRequestDB, request_id).status == prior_status
         assert not session.query(AppointmentDB).filter_by(request_id=request_id).count()
-        assert not session.query(NotificationEventDB).filter_by(request_id=request_id).count()
+        assert not session.query(NotificationEventDB).filter_by(request_id=request_id, kind="confirmation").count()
 
 
 def test_confirmation_locks_invite_before_calendar_account(authenticated_api_client, monkeypatch):
@@ -1624,6 +1629,12 @@ def _create_offer_ids(
     requested_date: str = UPCOMING_THURSDAY,
     minimum: int = 3,
 ) -> list[str]:
+    slot_ids = [slot["id"] for slot in _search_same_day_offers(api_client, requested_date)["slots"]]
+    assert len(slot_ids) >= minimum
+    return slot_ids
+
+
+def _search_same_day_offers(api_client, requested_date: str = UPCOMING_THURSDAY) -> dict:
     day = dt.date.fromisoformat(requested_date).strftime("%a")
     response = api_client.post(
         "/api/public/client-invites/invite_sofia_0826/slots",
@@ -1648,9 +1659,7 @@ def _create_offer_ids(
         },
     )
     assert response.status_code == 200, response.text
-    slot_ids = [slot["id"] for slot in response.json()["slots"]]
-    assert len(slot_ids) >= minimum
-    return slot_ids
+    return response.json()
 
 
 def _create_request_with_alternatives(
@@ -1733,7 +1742,7 @@ def _appointment_ids(request_token: str) -> list[str]:
 def _notification_count(request_token: str) -> int:
     with db.SessionLocal() as session:
         lesson_request = session.query(LessonRequestDB).filter_by(request_token=request_token).one()
-        return session.query(NotificationEventDB).filter_by(request_id=lesson_request.id).count()
+        return session.query(NotificationEventDB).filter_by(request_id=lesson_request.id, kind="confirmation").count()
 
 
 def _storage_time(value: str) -> dt.datetime:

@@ -1099,6 +1099,10 @@ class CoachLessonRequestConfirmRequest(OneTimeBookingRequest):
 class CoachLessonRequestAlternativesRequest(OneTimeBookingRequest):
     slot_ids: list[Annotated[str, Field(min_length=1, max_length=160)]] = Field(min_length=1, max_length=5)
     message: Optional[str] = Field(default=None, max_length=500)
+    search_revision: Optional[str] = Field(
+        default=None, pattern=r"^[0-9a-f]{32}$",
+        description="The revision returned by the same-day search for these slots.",
+    )
 
     @field_validator("slot_ids")
     @classmethod
@@ -1296,6 +1300,7 @@ class ClientInviteAvailabilityResponse(BaseModel):
     dialogue_response: str
     slots: list[ClientInviteSlot]
     unavailable_windows: list[ClientInviteUnavailableWindow]
+    search_revision: Optional[str] = None
 
 
 class ClientInviteLessonRequestCreate(OneTimeBookingRequest):

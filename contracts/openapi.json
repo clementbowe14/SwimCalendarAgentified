@@ -437,6 +437,17 @@
             "title": "Dialogue Response",
             "type": "string"
           },
+          "search_revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Search Revision"
+          },
           "slots": {
             "items": {
               "$ref": "#/components/schemas/ClientInviteSlot"
@@ -3371,6 +3382,19 @@
               }
             ],
             "title": "Message"
+          },
+          "search_revision": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The revision returned by the same-day search for these slots.",
+            "title": "Search Revision"
           },
           "slot_ids": {
             "items": {

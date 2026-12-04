@@ -323,9 +323,10 @@ Errors use a stable JSON shape:
 
 ## Notifications and Calendar Handoff
 
-Invitations and lesson confirmations record one email event. Missing or invalid
-email addresses produce `skipped` events. Valid addresses produce
-`queued` events. Existing SMS rows remain in the delivery ledger for history.
+Invitations, lesson confirmations and changes, and batches of alternative times
+record one email event each. Sendable events enter the queue. Missing or invalid
+email addresses produce `skipped` events. Existing SMS rows remain in the
+delivery ledger for history.
 `accepted` records that the email provider accepted a send request. A separate
 worker sends email through Resend from the existing queue. The API completes a
 booking or invite request independently of the worker. The worker claims email
@@ -364,6 +365,15 @@ Authenticated coaches can explicitly queue invite notifications with
 header. Reusing the key for the same invite returns the existing delivery and its
 current status. Using it for a different invite under the same instructor returns
 a conflict.
+
+Publishing alternative times queues the email in the same transaction as the
+offer. The email links to the request status page, which shows the current
+choices. Retrying the same selection and message reuses the original batch.
+To offer a superseded selection again, run a fresh availability search. For
+the same-day endpoint, pass its `search_revision` along with the selected
+`slot_ids`. The worker skips obsolete batches before sending. The options
+still publish if the request has no linked client or the trusted client origin
+is unavailable. The ledger records the email as skipped in either case.
 
 In **Clients**, providers can use **Email invite** on an active link for a saved
 client. The API uses the saved client's email before intake and the invite's

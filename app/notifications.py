@@ -21,6 +21,7 @@ from app.api_errors import (
     InviteExpired,
     InviteLinkUnavailable,
     InviteNotFound,
+    SchedulingConflict,
 )
 from app.calendar_handoff import calendar_ics, calendar_links
 from app.client_invite_links import client_email_link, client_invite_origin, client_invite_share_url, client_request_status_url
@@ -71,6 +72,15 @@ def _email_recipient(raw: str | None) -> str | None:
         return None
 
 
+def _prepare_email(event: NotificationEventDB, raw: str | None, context: dict) -> None:
+    recipient = _email_recipient(raw)
+    event.recipient = recipient
+    event.status = "queued" if recipient else "skipped"
+    event.next_attempt_at = utcnow() if recipient else None
+    event.failure_code = None if recipient else ("invalid_recipient" if raw and raw.strip() else "missing_recipient")
+    event.template_context = _unsubmitted_email_context(context)
+
+
 def _enqueue_email(
     session, invite_token, instructor_id, kind, logical_key, context, request_id=None,
     *, invite_client_id: str | None = None,
@@ -89,15 +99,11 @@ def _enqueue_email(
             _INVITE_RECIPIENT_CLIENT_ID: invite_client.id,
             _INVITE_RECIPIENT_CLIENT_REVISION: invite_client.revision,
         }
-    recipient = _email_recipient(raw)
     event = NotificationEventDB(
         instructor_id=instructor_id, invite_token=invite_token, request_id=request_id,
         kind=kind, channel="email", logical_key=logical_key,
-        status="queued" if recipient else "skipped", recipient=recipient,
-        template_context=_unsubmitted_email_context(context),
-        next_attempt_at=utcnow() if recipient else None,
-        failure_code=None if recipient else ("invalid_recipient" if raw and raw.strip() else "missing_recipient"),
     )
+    _prepare_email(event, raw, context)
     session.add(event)
     session.flush()
     return event
@@ -145,6 +151,10 @@ def enqueue_confirmation(session, lesson_request, appointments):
     )
 
 
+def _alternative_publication_fingerprint(slot_ids: list[str], message: str | None) -> str:
+    return hashlib.sha256(json.dumps([sorted(slot_ids), message]).encode()).hexdigest()
+
+
 def _alternative_revision_matches(event: NotificationEventDB, request: LessonRequestDB) -> bool:
     sent_at = request.alternatives_sent_at
     return (
@@ -154,11 +164,66 @@ def _alternative_revision_matches(event: NotificationEventDB, request: LessonReq
     )
 
 
+def alternatives_publication_replayed(
+    session: Session, request: LessonRequestDB, slot_ids: list[str], message: str | None, search_revision: str | None,
+) -> bool:
+    receipts = session.query(NotificationEventDB).filter_by(
+        request_id=request.id, instructor_id=request.instructor_id, invite_token=request.invite_token,
+        kind="alternatives", channel="email",
+    ).filter(
+        NotificationEventDB.template_context["publication_fingerprint"].as_string()
+        == _alternative_publication_fingerprint(slot_ids, message),
+    )
+    if search_revision is not None:
+        receipts = receipts.filter(
+            NotificationEventDB.template_context["legacy_search_revision"].as_string() == search_revision,
+        )
+    # Older callers can replay their most recent selection using the stable IDs.
+    event = receipts.order_by(NotificationEventDB.template_context["alternatives_revision"].as_string().desc()).first()
+    if event is None:
+        return False
+    if not _alternative_revision_matches(event, request) or not current_alternative_offers(
+        session, request, timezones.to_utc_storage(utcnow()),
+    ):
+        raise SchedulingConflict("Those options changed or expired. Refresh the request and find current times.")
+    return True
+
+
 def _alternative_status_link(request_token: str) -> str | None:
     try:
         return client_request_status_url(client_invite_origin(), request_token)
     except InviteLinkUnavailable:
         return None
+
+
+def enqueue_alternatives(
+    session: Session, request: LessonRequestDB, slot_ids: list[str], message: str | None, *,
+    revision: datetime, legacy_search_revision: str | None,
+) -> None:
+    """Stage the current publication's notice on the command session."""
+    event = NotificationEventDB(
+        instructor_id=request.instructor_id, invite_token=request.invite_token, request_id=request.id,
+        kind="alternatives", channel="email", logical_key=f"alternatives:{request.id}:{revision.isoformat()}",
+    )
+    with session.no_autoflush:
+        graph = _load_source_graph(session, event, for_update=False)
+        provider = _provider_template_context(request.instructor)
+    client = _request_bound_active_client(graph)
+    link = _alternative_status_link(request.request_token) if client is not None else None
+    _prepare_email(event, client.email if client is not None else None, {
+        "provider_name": provider["provider_name"],
+        "title": provider["title"],
+        "request_status_url": link,
+        "alternatives_revision": revision.isoformat(),
+        "publication_fingerprint": _alternative_publication_fingerprint(slot_ids, message),
+        "legacy_search_revision": legacy_search_revision,
+        "alternatives_client_id": client.id if client is not None else None,
+    })
+    if link is None:
+        event.status = "skipped"
+        event.next_attempt_at = None
+        event.failure_code = "source_inactive"
+    session.add(event)
 
 
 def enqueue_appointment_change(
@@ -184,12 +249,6 @@ def enqueue_appointment_change(
     with session.no_autoflush:
         graph = _load_source_graph(session, event, for_update=False)
         instructor = session.get(InstructorDB, appointment.instructor_id)
-    raw = _linked_client_contact(graph)
-    recipient = _email_recipient(raw)
-    event.recipient = recipient
-    event.status = "queued" if recipient else "skipped"
-    event.next_attempt_at = utcnow() if recipient else None
-    event.failure_code = None if recipient else ("invalid_recipient" if raw and raw.strip() else "missing_recipient")
     subject = replacement if replacement is not None else appointment
     context = _provider_template_context(instructor)
     context.update(
@@ -210,7 +269,7 @@ def enqueue_appointment_change(
             pass
         else:
             context.update(google_calendar_url=google, ics=ics)
-    event.template_context = _unsubmitted_email_context(context)
+    _prepare_email(event, _linked_client_contact(graph), context)
     session.add(event)
 
 
@@ -554,6 +613,18 @@ def _linked_client_contact(graph: _DeliverySourceGraph) -> str | None:
     return graph.lesson_request.client_email if graph.lesson_request is not None else None
 
 
+def _request_bound_active_client(graph: _DeliverySourceGraph) -> ClientDB | None:
+    # A reusable invite's intake or linked profile can change after an older
+    # unlinked request is created. Only the request's own profile can receive its link.
+    request, client = graph.lesson_request, graph.client
+    if (
+        request is None or client is None or not graph.client_link_valid
+        or client.id != request.client_id or client.status != "active"
+    ):
+        return None
+    return client
+
+
 def _first(query, for_update: bool):
     return (query.with_for_update() if for_update else query).first()
 
@@ -653,14 +724,12 @@ def _alternatives_source_is_active(
     session: Session, event: NotificationEventDB, graph: _DeliverySourceGraph, *, now: datetime,
 ) -> bool:
     request = graph.lesson_request
-    client = graph.client
+    client = _request_bound_active_client(graph)
     context = _event_context(event)
     if (
-        request is None or graph.invite is None or graph.appointments or not graph.client_link_valid
+        request is None or graph.invite is None or graph.appointments or client is None
         or not _alternative_revision_matches(event, request)
-        or (client is not None and client.status != "active")
-        or "alternatives_client_id" not in context
-        or context["alternatives_client_id"] != (client.id if client is not None else None)
+        or context.get("alternatives_client_id") != client.id
     ):
         return False
     link = _alternative_status_link(request.request_token)
@@ -781,7 +850,10 @@ def _delivery_conflict() -> ApiException:
 
 
 def _email_recipient_is_current(event: NotificationEventDB, graph: _DeliverySourceGraph) -> bool:
-    if event.kind == "alternatives" or event.appointment_id is not None:
+    if event.kind == "alternatives":
+        client = _request_bound_active_client(graph)
+        raw = client.email if client is not None else None
+    elif event.appointment_id is not None:
         raw = _linked_client_contact(graph)
     elif _INVITE_RECIPIENT_CLIENT_ID in _event_context(event):
         raw = graph.client.email if graph.client is not None else None

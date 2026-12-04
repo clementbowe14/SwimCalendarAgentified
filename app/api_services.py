@@ -124,7 +124,12 @@ from app.models import (
     LocationInfo,
     TimeSlotDTO,
 )
-from app.notifications import coach_email_delivery_for_request, list_coach_email_deliveries
+from app.notifications import (
+    alternatives_publication_replayed,
+    coach_email_delivery_for_request,
+    enqueue_alternatives,
+    list_coach_email_deliveries,
+)
 from app.provider_settings import (
     ProviderConfiguration,
     ProviderLocation,
@@ -140,6 +145,7 @@ from app.public_tokens import (
     RANGE_SLOT_OFFER_PREFIX,
     SLOT_OFFER_TTL_MINUTES,
     is_range_slot_offer,
+    legacy_slot_search_revision,
     require_active_lesson_request_invite,
     retire_alternative_offers,
     retire_request_search_offers,
@@ -1808,31 +1814,47 @@ def request_alternatives_for_coach_lesson_request(
     session_factory: Callable[[], Session] | None = None,
 ) -> CoachLessonRequestActionResponse:
     sessions = session_factory if session_factory is not None else db.SessionLocal
+    preflight_failure = None
     try:
         calendar = _prepare_alternative_publish_calendar(
-            instructor_id, request_token, request.slot_ids, build_calendar_source, session_factory=sessions,
+            instructor_id, request_token, request, build_calendar_source, session_factory=sessions,
         )
+    except (AlternativeSlotContextMismatch, CalendarAvailabilityUnavailable) as failure:
+        # A concurrent retry can commit while this preflight is in progress.
+        preflight_failure = type(failure)
+        calendar = None
     finally:
         del build_calendar_source
     try:
         with sessions() as session, session.begin():
             lesson_request = _load_request_for_alternatives(session, instructor_id, request_token, lock=True)
-            require_active_lesson_request_invite(session, lesson_request)
+            invite = require_active_lesson_request_invite(session, lesson_request, lock=True)
             _require_one_time_booking(lesson_request.recurrence)
-            provider = _require_coach_provider_setup(lesson_request.instructor_id, session=session)
-            policy = load_buffer_policy(
-                lesson_request.instructor_id,
-                operation="send_lesson_request_alternatives",
-                session=session,
-            )
-            with read_only_database_route_cache(session=session):
-                now = _promote_alternative_offers(session, lesson_request, request, provider, policy, calendar)
-            lesson_request.status = "alternatives_sent"
-            lesson_request.alternatives_sent_at = now
-            lesson_request.validation_failure_code = None
-            lesson_request.validation_failure_details = None
-            lesson_request.validation_failed_at = None
-            lesson_request.updated_at = now
+            if not alternatives_publication_replayed(
+                session, lesson_request, request.slot_ids, request.message, request.search_revision,
+            ):
+                if preflight_failure is not None:
+                    raise preflight_failure()
+                provider = _require_coach_provider_setup(lesson_request.instructor_id, session=session)
+                policy = load_buffer_policy(
+                    lesson_request.instructor_id,
+                    operation="send_lesson_request_alternatives",
+                    session=session,
+                )
+                with read_only_database_route_cache(session=session):
+                    now, search_revision = _promote_alternative_offers(
+                        session, lesson_request, invite, request, provider, policy, calendar,
+                    )
+                lesson_request.status = "alternatives_sent"
+                lesson_request.alternatives_sent_at = now
+                lesson_request.validation_failure_code = None
+                lesson_request.validation_failure_details = None
+                lesson_request.validation_failed_at = None
+                lesson_request.updated_at = now
+                enqueue_alternatives(
+                    session, lesson_request, request.slot_ids, request.message,
+                    revision=now, legacy_search_revision=search_revision,
+                )
     finally:
         calendar = None
     return CoachLessonRequestActionResponse(
@@ -1846,18 +1868,23 @@ def request_alternatives_for_coach_lesson_request(
 def _prepare_alternative_publish_calendar(
     instructor_id: str,
     request_token: str,
-    slot_ids: list[str],
+    publication: CoachLessonRequestAlternativesRequest,
     build_calendar_source: Callable[[], CalendarBusySource] | None,
     *,
     session_factory: Callable[[], Session],
 ) -> _ConfirmationCalendar | None:
     try:
         with session_factory() as session:
+            session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
             lesson_request = _load_request_for_alternatives(session, instructor_id, request_token)
             invite = require_active_lesson_request_invite(session, lesson_request)
             _require_one_time_booking(lesson_request.recurrence)
+            if alternatives_publication_replayed(
+                session, lesson_request, publication.slot_ids, publication.message, publication.search_revision,
+            ):
+                return None
             provider = _require_coach_provider_setup(instructor_id, session=session)
-            offers = _load_alternative_candidates(session, lesson_request, slot_ids)
+            offers, _ = _load_alternative_candidates(session, lesson_request, publication)
             # Legacy same-day offers keep their previous behavior.
             if not any(offer.lesson_request_id is not None for offer in offers):
                 return None
@@ -2200,18 +2227,22 @@ def _persist_validation_failure(
 def _promote_alternative_offers(
     session: Session,
     lesson_request: LessonRequestDB,
+    invite: InviteTokenDB,
     request: CoachLessonRequestAlternativesRequest,
     provider: ProviderConfiguration,
     buffer_policy: BufferPolicy,
     calendar: _ConfirmationCalendar | None,
-) -> datetime:
-    offers = _load_alternative_candidates(session, lesson_request, request.slot_ids)
+) -> tuple[datetime, str | None]:
+    offers, search_revision = _load_alternative_candidates(session, lesson_request, request)
+    if calendar is None and any(offer.lesson_request_id is not None for offer in offers):
+        raise CalendarAvailabilityUnavailable()
     for offer in offers:
         _validate_alternative_offer(offer, provider, buffer_policy, calendar=calendar, session=session)
-    invite = require_active_lesson_request_invite(session, lesson_request, lock=True)
     _validate_candidate_windows(session, lesson_request, invite.client_id, offers, lock=True)
     _lock_confirmation_calendar(session, calendar)
     now = datetime.utcnow()
+    if lesson_request.alternatives_sent_at is not None:
+        now = max(now, lesson_request.alternatives_sent_at + timedelta(microseconds=1))
     expires_at = min(invite.expires_at, lesson_request.expires_at)
     if expires_at <= now:
         raise LessonRequestExpired()
@@ -2248,12 +2279,13 @@ def _promote_alternative_offers(
             notified_at=now,
             expires_at=min(expires_at, offer.slot_start),
         ))
-    return now
+    return now, search_revision
 
 
 def _load_alternative_candidates(
-    session: Session, lesson_request: LessonRequestDB, slot_ids: list[str],
-) -> list[InviteSlotOfferDB]:
+    session: Session, lesson_request: LessonRequestDB, publication: CoachLessonRequestAlternativesRequest,
+) -> tuple[list[InviteSlotOfferDB], str | None]:
+    slot_ids = publication.slot_ids
     offers = session.query(InviteSlotOfferDB).filter(
         InviteSlotOfferDB.id.in_(slot_ids),
         InviteSlotOfferDB.invite_token == lesson_request.invite_token,
@@ -2269,12 +2301,19 @@ def _load_alternative_candidates(
         not _offer_matches_request_context(offer, lesson_request) for offer in offers
     ):
         raise AlternativeSlotContextMismatch()
+    # Bind the receipt to the source rows even when an older caller omits the revision.
+    search_revision = None
+    searched_at = offers[0].updated_at
+    if all(offer.lesson_request_id is None and offer.updated_at == searched_at for offer in offers):
+        search_revision = legacy_slot_search_revision(lesson_request.invite_token, searched_at)
+    if publication.search_revision is not None and publication.search_revision != search_revision:
+        raise AlternativeSlotContextMismatch()
     starts = {offer.slot_start for offer in offers}
     if len(starts) != len(offers) or lesson_request.slot_start in starts:
         raise AlternativeSlotContextMismatch()
     for offer in offers:
         _require_one_time_booking(offer.recurrence)
-    return sorted(offers, key=lambda offer: offer.slot_start)
+    return sorted(offers, key=lambda offer: offer.slot_start), search_revision
 
 
 def _validate_candidate_windows(

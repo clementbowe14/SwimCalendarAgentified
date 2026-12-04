@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from hashlib import sha256
 import secrets
 from typing import Optional
 from uuid import uuid4
@@ -62,6 +63,10 @@ SLOT_OFFER_TTL_MINUTES = 30
 
 def is_range_slot_offer(slot_id: str | None) -> bool:
     return slot_id is not None and slot_id.startswith(RANGE_SLOT_OFFER_PREFIX)
+
+
+def legacy_slot_search_revision(invite_token: str, searched_at: datetime) -> str:
+    return sha256(f"{invite_token}:{searched_at.isoformat()}".encode()).hexdigest()[:32]
 
 
 def resolve_invite(token: str) -> InviteContext:
