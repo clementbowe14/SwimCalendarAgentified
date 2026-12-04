@@ -17,7 +17,7 @@ export function emailDeliveryPresentation(delivery: CoachEmailDelivery): EmailDe
   if ((delivery.source_state === "invite_inactive" || delivery.source_state === "alternatives_inactive")
     && (delivery.status === "queued" || delivery.status === "processing")) {
     return {
-      label: delivery.source_state === "invite_inactive" ? "Invite inactive" : "Options inactive",
+      label: delivery.source_state === "invite_inactive" ? "Invite inactive" : "Email unavailable",
       detail: "Refresh delivery status to check for an earlier send.",
       tone: "warning",
     };
@@ -79,7 +79,7 @@ export function emailDeliveryLifecycleCopy(delivery: CoachEmailDelivery): string
     return "This appointment changed or is no longer active. Delivery recovery is unavailable.";
   }
   if (delivery.source_state === "alternatives_inactive") {
-    return "These options are no longer available. Delivery recovery is unavailable.";
+    return "This email can no longer be sent.";
   }
   return "";
 }

@@ -135,8 +135,8 @@ test("alternative email cards show when their options are inactive", () => {
   const alternative = delivery({ kind: "alternatives", status: "queued", source_state: "alternatives_inactive" });
   const html = renderRequestManagement({ ...snapshot, email_deliveries: [alternative] });
   assert.match(html, /New times email/);
-  assert.match(html, /Options inactive/);
-  assert.match(html, /These options are no longer available/);
+  assert.match(html, /Email unavailable/);
+  assert.match(html, /This email can no longer be sent/);
 });
 
 test("delivery merge is monotonic by ID and updated_at and preserves omitted last-known cards", () => {
