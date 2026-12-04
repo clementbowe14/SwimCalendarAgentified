@@ -31,7 +31,6 @@ from app.models import (
     ClientDB,
     InstructorDB,
     InviteIntakeDB,
-    InviteSlotOfferDB,
     InviteTokenDB,
     LessonRequestDB,
     NotificationEventDB,
@@ -152,8 +151,10 @@ def enqueue_confirmation(session, lesson_request, appointments):
     )
 
 
-def _alternative_publication_fingerprint(slot_ids: list[str], message: str | None) -> str:
-    return hashlib.sha256(json.dumps([sorted(slot_ids), message]).encode()).hexdigest()
+def _alternative_publication_fingerprint(
+    slot_ids: list[str], message: str | None, search_revision: str | None,
+) -> str:
+    return hashlib.sha256(json.dumps([sorted(slot_ids), message, search_revision]).encode()).hexdigest()
 
 
 def _alternative_revision_matches(event: NotificationEventDB, request: LessonRequestDB) -> bool:
@@ -166,38 +167,22 @@ def _alternative_revision_matches(event: NotificationEventDB, request: LessonReq
 
 
 def alternatives_publication_replayed(
-    session: Session, request: LessonRequestDB, slot_ids: list[str], message: str | None,
+    session: Session, request: LessonRequestDB, slot_ids: list[str], message: str | None, search_revision: str | None,
 ) -> bool:
     event = session.query(NotificationEventDB).filter_by(
         request_id=request.id, instructor_id=request.instructor_id, invite_token=request.invite_token,
         kind="alternatives", channel="email",
     ).filter(
         NotificationEventDB.template_context["publication_fingerprint"].as_string()
-        == _alternative_publication_fingerprint(slot_ids, message),
-    ).order_by(NotificationEventDB.template_context["alternatives_revision"].as_string().desc()).first()
+        == _alternative_publication_fingerprint(slot_ids, message, search_revision),
+    ).one_or_none()
     if event is None:
         return False
-    if _alternative_revision_matches(event, request):
-        if current_alternative_offers(session, request, timezones.to_utc_storage(utcnow())):
-            return True
-    elif _legacy_candidates_refreshed(session, request, slot_ids):
-        return False
-    raise SchedulingConflict("Those options changed or expired. Refresh the request and find current times.")
-
-
-def _legacy_candidates_refreshed(session: Session, request: LessonRequestDB, slot_ids: list[str]) -> bool:
-    # A legacy availability search renews its stable slot IDs. Require all
-    # selected candidates to have been refreshed after the latest publication.
-    if request.alternatives_sent_at is None:
-        return False
-    refreshed = session.query(InviteSlotOfferDB.id).filter_by(
-        instructor_id=request.instructor_id, invite_token=request.invite_token,
-        offer_kind="search", lesson_request_id=None,
-    ).filter(
-        InviteSlotOfferDB.id.in_(slot_ids),
-        InviteSlotOfferDB.updated_at > request.alternatives_sent_at,
-    ).count()
-    return refreshed == len(slot_ids)
+    if not _alternative_revision_matches(event, request) or not current_alternative_offers(
+        session, request, timezones.to_utc_storage(utcnow()),
+    ):
+        raise SchedulingConflict("Those options changed or expired. Refresh the request and find current times.")
+    return True
 
 
 def _alternative_status_link(request_token: str) -> str | None:
@@ -208,7 +193,8 @@ def _alternative_status_link(request_token: str) -> str | None:
 
 
 def enqueue_alternatives(
-    session: Session, request: LessonRequestDB, slot_ids: list[str], message: str | None, *, revision: datetime,
+    session: Session, request: LessonRequestDB, slot_ids: list[str], message: str | None, *,
+    revision: datetime, search_revision: str | None,
 ) -> None:
     """Stage the current publication's notice on the command session."""
     event = NotificationEventDB(
@@ -225,7 +211,7 @@ def enqueue_alternatives(
         "title": provider["title"],
         "request_status_url": link,
         "alternatives_revision": revision.isoformat(),
-        "publication_fingerprint": _alternative_publication_fingerprint(slot_ids, message),
+        "publication_fingerprint": _alternative_publication_fingerprint(slot_ids, message, search_revision),
         "alternatives_client_id": client.id if client is not None else None,
     })
     if link is None:

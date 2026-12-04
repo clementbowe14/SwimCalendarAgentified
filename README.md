@@ -369,10 +369,11 @@ a conflict.
 Publishing alternative times queues the email in the same transaction as the
 offer. The email links to the request status page, which shows the current
 choices. Retrying the same selection and message reuses the original batch.
-To offer a superseded selection again, run a fresh availability search. The
-worker skips an obsolete batch before sending. If the request has no linked
-client or the trusted client origin is unavailable, the options still publish
-and the email is skipped.
+To offer a superseded selection again, run a fresh availability search. For
+the same-day endpoint, pass its `search_revision` along with the selected
+`slot_ids`. The worker skips obsolete batches before sending. The options
+still publish if the request has no linked client or the trusted client origin
+is unavailable. The ledger records the email as skipped in either case.
 
 In **Clients**, providers can use **Email invite** on an active link for a saved
 client. The API uses the saved client's email before intake and the invite's

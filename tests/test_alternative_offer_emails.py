@@ -11,7 +11,7 @@ from app import api_services, db, notifications, timezones
 from app.api_errors import CalendarAvailabilityUnavailable
 from app.client_invite_links import client_request_status_url
 from app.models import ClientDB, InviteIntakeDB, InviteTokenDB, LessonRequestDB, NotificationEventDB
-from tests.test_coach_lesson_request_approval import _create_offer_ids
+from tests.test_coach_lesson_request_approval import _create_offer_ids, _search_same_day_offers
 from tests.test_request_alternative_search import _offer_request, _search, _submit_request, next_tuesday
 from tests.test_resend_email import MESSAGE_ID, _provider
 
@@ -21,9 +21,10 @@ def _request(client):
     return _submit_request(client, requested), options
 
 
-def _publish(client, token, options, *, message=None):
+def _publish(client, token, options, *, message=None, search_revision=None):
     return client.post(
-        f"/api/coach/lesson-requests/{token}/alternatives", json={"slot_ids": options, "message": message},
+        f"/api/coach/lesson-requests/{token}/alternatives",
+        json={"slot_ids": options, "message": message, "search_revision": search_revision},
     )
 
 
@@ -130,21 +131,35 @@ def test_concurrent_request_bound_retries_reuse_one_publication(
     assert [row.id for row in _emails()] == [event.id]
 
 
-def test_fresh_same_day_search_can_reoffer_a_superseded_time(authenticated_api_client):
+@pytest.mark.parametrize("versioned_initial_publish", [False, True])
+def test_fresh_same_day_search_can_reoffer_a_superseded_time(authenticated_api_client, versioned_initial_publish):
     client = authenticated_api_client
-    token, (first, other, *_) = _request(client)
-    published = _publish(client, token, [first])
+    initial = _search_same_day_offers(client)
+    requested, first, other, unused = [slot["id"] for slot in initial["slots"][:4]]
+    token = _submit_request(client, requested)
+    initial_revision = initial["search_revision"] if versioned_initial_publish else None
+    published = _publish(client, token, [first], search_revision=initial_revision)
     assert published.status_code == 200, published.text
     original_choices = _status(client, token)["alternative_slots"]
-    replacement = _publish(client, token, [other])
+    replacement = _publish(client, token, [other], search_revision=initial["search_revision"])
     assert replacement.status_code == 200, replacement.text
+    replacement_choices = _status(client, token)["alternative_slots"]
 
-    stale = _publish(client, token, [first])
+    stale = _publish(client, token, [first], search_revision=initial_revision)
     assert stale.status_code == 409, stale.text
     assert len(_emails()) == 2
 
-    assert first in _create_offer_ids(client, minimum=4)
-    fresh = _publish(client, token, [first])
+    latest = _search_same_day_offers(client)
+    assert [slot["id"] for slot in latest["slots"]] == [slot["id"] for slot in initial["slots"]]
+    assert latest["search_revision"] != initial["search_revision"]
+    late_retry = _publish(client, token, [first], search_revision=initial_revision)
+    assert late_retry.status_code == 409, late_retry.text
+    stale_candidate = _publish(client, token, [unused], search_revision=initial["search_revision"])
+    assert stale_candidate.status_code == 409, stale_candidate.text
+    assert _status(client, token)["alternative_slots"] == replacement_choices
+    assert len(_emails()) == 2
+
+    fresh = _publish(client, token, [first], search_revision=latest["search_revision"])
     assert fresh.status_code == 200, fresh.text
     choices = _status(client, token)["alternative_slots"]
     assert choices[0]["start_iso"] == original_choices[0]["start_iso"]
@@ -153,8 +168,8 @@ def test_fresh_same_day_search_can_reoffer_a_superseded_time(authenticated_api_c
     assert len(event_ids) == 3
 
     # Refreshing the same search can never duplicate the current publication.
-    assert first in _create_offer_ids(client, minimum=4)
-    replay = _publish(client, token, [first])
+    _search_same_day_offers(client)
+    replay = _publish(client, token, [first], search_revision=latest["search_revision"])
     assert replay.status_code == 200 and replay.json() == fresh.json()
     assert _status(client, token)["alternative_slots"] == choices
     assert {event.id for event in _emails()} == event_ids

@@ -98,6 +98,7 @@ from app.public_tokens import (
     LessonRequestRecord,
     create_lesson_request,
     find_client_slot_request_replay,
+    legacy_slot_search_revision,
     invite_context,
     is_range_slot_offer,
     require_active_invite,
@@ -354,9 +355,9 @@ def search_client_invite_slots(
         if request.windows and not windows:
             _require_public_provider_setup(invite.instructor_id)
             _recheck_search_scope(invite, db.SessionLocal, unprovisioned=build_calendar_source is None)
-            slots = []
+            slots, searched_at = [], None
         else:
-            _, slots = _search_invite_availability(
+            _, slots, searched_at = _search_invite_availability(
                 invite, criteria, build_calendar_source=build_calendar_source, single_day_request=request,
             )
     finally:
@@ -370,6 +371,7 @@ def search_client_invite_slots(
         dialogue_response="Here are the appointment times available to request.",
         slots=slots,
         unavailable_windows=_unavailable_windows(request, slots),
+        search_revision=legacy_slot_search_revision(invite.token, searched_at) if searched_at is not None else None,
     )
 
 
@@ -386,7 +388,7 @@ def search_legacy_public_availability(
             is_facility=is_facility,
             windows=[],
         )
-        result, _ = _search_invite_availability(
+        result, _, _ = _search_invite_availability(
             invite, criteria, build_calendar_source=build_calendar_source, issue_offers=False,
         )
     finally:
@@ -454,7 +456,7 @@ def search_client_invite_availability_range(
     build_calendar_source: _CalendarSourceBuilder | None,
 ) -> ClientInviteAvailabilityRangeResponse:
     try:
-        result, slots = _search_invite_availability(invite, request, build_calendar_source=build_calendar_source)
+        result, slots, _ = _search_invite_availability(invite, request, build_calendar_source=build_calendar_source)
     finally:
         try:
             build_calendar_source = None
@@ -474,7 +476,7 @@ def _search_invite_availability(
     build_calendar_source: _CalendarSourceBuilder | None,
     single_day_request: ClientInviteAvailabilityRequest | None = None,
     issue_offers: bool = True,
-) -> tuple[AvailabilityRange, list[ClientInviteSlot]]:
+) -> tuple[AvailabilityRange, list[ClientInviteSlot], datetime.datetime | None]:
     try:
         try:
             return _evaluate_invite_availability(
@@ -500,7 +502,7 @@ def _evaluate_invite_availability(
     build_calendar_source: _CalendarSourceBuilder | None,
     single_day_request: ClientInviteAvailabilityRequest | None = None,
     issue_offers: bool = True,
-) -> tuple[AvailabilityRange, list[ClientInviteSlot]]:
+) -> tuple[AvailabilityRange, list[ClientInviteSlot], datetime.datetime | None]:
     compatibility_day = single_day_request is not None or not issue_offers
     try:
         if not compatibility_day and request.duration_mins not in invite.allowed_durations_mins:
@@ -517,7 +519,7 @@ def _evaluate_invite_availability(
                 invite, result.session_factory,
                 unprovisioned=compatibility_day and build_calendar_source is None,
             )
-            return result, []
+            return result, [], None
 
         location = ClientInviteLocation(**result.location.model_dump())
         if single_day_request is not None:
@@ -544,11 +546,11 @@ def _evaluate_invite_availability(
                 one_time_range=not compatibility_day, windows=windows,
             )
             offers.append((offer_request, slot, offer))
-        _save_slot_offers(
+        searched_at = _save_slot_offers(
             invite, location, request.is_instructor_facility, offers, result.calendar_fence,
             windows=windows, session_factory=result.session_factory,
         )
-        return result, [offer for _, _, offer in offers]
+        return result, [offer for _, _, offer in offers], searched_at
     except ExternalCalendarUnavailable:
         pass
     except GeocodeFailed:
@@ -1154,7 +1156,7 @@ def _save_slot_offers(
     *,
     windows: list[dict] | None,
     session_factory: Callable[[], Session] | None = None,
-) -> None:
+) -> datetime.datetime:
     with (session_factory or db.SessionLocal)() as session:
         for attempt in range(2):
             try:
@@ -1162,13 +1164,17 @@ def _save_slot_offers(
                     require_active_invite(session, invite.token, instructor_id=invite.instructor_id, lock=True)
                     if fence is None:
                         require_unprovisioned_invite_instructor(session, invite.instructor_id)
+                    searched_at = datetime.datetime.utcnow()
                     for request, slot, shaped in offers:
-                        _upsert_slot_offer(session, invite, request, location, slot, shaped, is_facility, windows)
+                        _upsert_slot_offer(
+                            session, invite, request, location, slot, shaped, is_facility, windows,
+                            searched_at=searched_at,
+                        )
                     if fence is not None:
                         session.flush()
                         lock_current_google_calendar_availability_fence(session, fence=fence)
                     require_active_invite(session, invite.token, instructor_id=invite.instructor_id)
-                return
+                return searched_at
             except IntegrityError:
                 if attempt:
                     raise
@@ -1183,6 +1189,8 @@ def _upsert_slot_offer(
     shaped: ClientInviteSlot,
     is_facility: bool,
     windows: list[dict] | None,
+    *,
+    searched_at: datetime.datetime,
 ) -> None:
     existing = session.query(InviteSlotOfferDB).filter_by(id=shaped.id).first()
     if existing is None:
@@ -1211,8 +1219,8 @@ def _upsert_slot_offer(
     existing.offer_kind = "search"
     existing.message = None
     existing.notified_at = None
-    existing.expires_at = datetime.datetime.utcnow() + datetime.timedelta(minutes=SLOT_OFFER_TTL_MINUTES)
-    existing.updated_at = datetime.datetime.utcnow()
+    existing.expires_at = searched_at + datetime.timedelta(minutes=SLOT_OFFER_TTL_MINUTES)
+    existing.updated_at = searched_at
 
 
 def _lesson_request_response(

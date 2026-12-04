@@ -1629,6 +1629,12 @@ def _create_offer_ids(
     requested_date: str = UPCOMING_THURSDAY,
     minimum: int = 3,
 ) -> list[str]:
+    slot_ids = [slot["id"] for slot in _search_same_day_offers(api_client, requested_date)["slots"]]
+    assert len(slot_ids) >= minimum
+    return slot_ids
+
+
+def _search_same_day_offers(api_client, requested_date: str = UPCOMING_THURSDAY) -> dict:
     day = dt.date.fromisoformat(requested_date).strftime("%a")
     response = api_client.post(
         "/api/public/client-invites/invite_sofia_0826/slots",
@@ -1653,9 +1659,7 @@ def _create_offer_ids(
         },
     )
     assert response.status_code == 200, response.text
-    slot_ids = [slot["id"] for slot in response.json()["slots"]]
-    assert len(slot_ids) >= minimum
-    return slot_ids
+    return response.json()
 
 
 def _create_request_with_alternatives(
