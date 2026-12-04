@@ -744,7 +744,7 @@ class CoachLessonRequestResponse(BaseModel):
 
 class CoachEmailDeliveryResponse(BaseModel):
     id: str
-    kind: Literal["invite", "confirmation", "rescheduled", "cancelled"]
+    kind: Literal["invite", "confirmation", "rescheduled", "cancelled", "alternatives"]
     status: Literal["queued", "processing", "accepted", "delivered", "failed", "skipped"]
     updated_at: AwareDatetime
     client_id: Optional[str] = None
@@ -761,7 +761,7 @@ class CoachEmailDeliveryResponse(BaseModel):
             "retries_exhausted",
         ]
     ] = None
-    source_state: Literal["active", "invite_inactive", "appointment_inactive"]
+    source_state: Literal["active", "invite_inactive", "appointment_inactive", "alternatives_inactive"]
     can_resend: bool
     can_edit_contact: bool
 

@@ -82,6 +82,18 @@ def render_email(message: NotificationMessage) -> EmailContent:
         subject = f"Appointment invitation from {provider}" if provider else "Appointment invitation"
         return EmailContent(subject[:200].rstrip(), "\n\n".join(paragraphs))
 
+    if message.kind == "alternatives":
+        status = client_email_link(context.get("request_status_url"), token_field="request_token")
+        if status is None:
+            raise ValueError("An alternative times email requires a valid request status link.")
+        subject = f"New appointment times from {provider}" if provider else "New appointment times"
+        paragraphs = [
+            "Your provider offered new times for your appointment.",
+            *details,
+            f"View and choose a time\n{status}",
+        ]
+        return EmailContent(subject[:200].rstrip(), "\n\n".join(paragraphs))
+
     appointment_copy = _APPOINTMENT_COPY.get(message.kind)
     if appointment_copy is None:
         raise ValueError("Unsupported email notification kind.")

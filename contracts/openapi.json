@@ -2931,7 +2931,8 @@
               "invite",
               "confirmation",
               "rescheduled",
-              "cancelled"
+              "cancelled",
+              "alternatives"
             ],
             "title": "Kind",
             "type": "string"
@@ -2951,7 +2952,8 @@
             "enum": [
               "active",
               "invite_inactive",
-              "appointment_inactive"
+              "appointment_inactive",
+              "alternatives_inactive"
             ],
             "title": "Source State",
             "type": "string"

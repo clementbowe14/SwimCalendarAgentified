@@ -34,6 +34,7 @@ from app.models import (
     LessonRequestDB,
     NotificationEventDB,
 )
+from app.public_tokens import current_alternative_offers
 
 if TYPE_CHECKING:
     from app.api_schemas import CoachEmailDeliveryResponse, NotificationStatus
@@ -144,6 +145,22 @@ def enqueue_confirmation(session, lesson_request, appointments):
     )
 
 
+def _alternative_revision_matches(event: NotificationEventDB, request: LessonRequestDB) -> bool:
+    sent_at = request.alternatives_sent_at
+    return (
+        request.status == "alternatives_sent"
+        and sent_at is not None
+        and _event_context(event).get("alternatives_revision") == sent_at.isoformat()
+    )
+
+
+def _alternative_status_link(request_token: str) -> str | None:
+    try:
+        return client_request_status_url(client_invite_origin(), request_token)
+    except InviteLinkUnavailable:
+        return None
+
+
 def enqueue_appointment_change(
     session: Session,
     appointment: AppointmentDB,
@@ -167,7 +184,7 @@ def enqueue_appointment_change(
     with session.no_autoflush:
         graph = _load_source_graph(session, event, for_update=False)
         instructor = session.get(InstructorDB, appointment.instructor_id)
-    raw = _appointment_contact(graph)
+    raw = _linked_client_contact(graph)
     recipient = _email_recipient(raw)
     event.recipient = recipient
     event.status = "queued" if recipient else "skipped"
@@ -317,7 +334,7 @@ def resend_coach_email_delivery(
     with db.SessionLocal() as session:
         event = _lock_email_event(session, instructor_id, delivery_id)
         graph = _load_source_graph(session, event, for_update=True)
-        source_state = _source_state(event, graph)
+        source_state = _source_state(session, event, graph)
         if source_state != "active" or not graph.client_link_valid:
             raise _delivery_conflict()
 
@@ -348,7 +365,7 @@ def correct_coach_email_delivery_contact(
     with db.SessionLocal() as session:
         event = _lock_email_event(session, instructor_id, delivery_id)
         graph = _load_source_graph(session, event, for_update=True)
-        source_state = _source_state(event, graph)
+        source_state = _source_state(session, event, graph)
         if (
             source_state != "active"
             or not graph.client_link_valid
@@ -416,7 +433,7 @@ def restore_verified_unsent_email(delivery_id: str) -> bool:
             return False
         graph = _load_source_graph(session, event, for_update=True)
         if (
-            _source_state(event, graph) != "active"
+            _source_state(session, event, graph) != "active"
             or not graph.client_link_valid
             or not _email_recipient_is_current(event, graph)
         ):
@@ -527,7 +544,7 @@ def _load_source_graph(
     )
 
 
-def _appointment_contact(graph: _DeliverySourceGraph) -> str | None:
+def _linked_client_contact(graph: _DeliverySourceGraph) -> str | None:
     if not graph.client_link_valid:
         return None
     if graph.client is not None:
@@ -545,7 +562,7 @@ def _project_email_event(session, event) -> "CoachEmailDeliveryResponse | None":
     if event is None:
         return None
     graph = _load_source_graph(session, event, for_update=False)
-    return _coach_delivery_response(event, graph, _source_state(event, graph))
+    return _coach_delivery_response(event, graph, _source_state(session, event, graph))
 
 
 def _coach_delivery_response(
@@ -594,6 +611,7 @@ def _coach_delivery_response(
 
 
 def _source_state(
+    session: Session,
     event: NotificationEventDB,
     graph: _DeliverySourceGraph,
     *,
@@ -619,6 +637,9 @@ def _source_state(
         ):
             return "invite_inactive"
         return "active"
+    if event.kind == "alternatives":
+        active = _alternatives_source_is_active(session, event, graph, now=now)
+        return "active" if active else "alternatives_inactive"
     if event.appointment_id is not None:
         return "active" if _appointment_change_source_is_active(event, graph, now=now) else "appointment_inactive"
     if any(
@@ -626,6 +647,28 @@ def _source_state(
     ):
         return "appointment_inactive"
     return "active" if _confirmation_source_is_active(event, graph) else "appointment_inactive"
+
+
+def _alternatives_source_is_active(
+    session: Session, event: NotificationEventDB, graph: _DeliverySourceGraph, *, now: datetime,
+) -> bool:
+    request = graph.lesson_request
+    client = graph.client
+    context = _event_context(event)
+    if (
+        request is None or graph.invite is None or graph.appointments or not graph.client_link_valid
+        or not _alternative_revision_matches(event, request)
+        or (client is not None and client.status != "active")
+        or "alternatives_client_id" not in context
+        or context["alternatives_client_id"] != (client.id if client is not None else None)
+    ):
+        return False
+    link = _alternative_status_link(request.request_token)
+    return (
+        link is not None
+        and context.get("request_status_url") == link
+        and bool(current_alternative_offers(session, request, timezones.to_utc_storage(now)))
+    )
 
 
 def _appointment_change_source_is_active(
@@ -667,6 +710,8 @@ def _appointment_snapshot_matches(event: NotificationEventDB, appointment: Appoi
 
 
 def _delivery_contact_is_editable(event: NotificationEventDB, graph: _DeliverySourceGraph) -> bool:
+    if event.kind == "alternatives":
+        return False
     context = _event_context(event)
     if _INVITE_RECIPIENT_CLIENT_ID in context:
         # A queued invite cannot use contact recovery to overwrite a newer profile.
@@ -736,8 +781,8 @@ def _delivery_conflict() -> ApiException:
 
 
 def _email_recipient_is_current(event: NotificationEventDB, graph: _DeliverySourceGraph) -> bool:
-    if event.appointment_id is not None:
-        raw = _appointment_contact(graph)
+    if event.kind == "alternatives" or event.appointment_id is not None:
+        raw = _linked_client_contact(graph)
     elif _INVITE_RECIPIENT_CLIENT_ID in _event_context(event):
         raw = graph.client.email if graph.client is not None else None
     else:
@@ -877,7 +922,7 @@ def claim_due(session_factory, provider, now=None, *, channel: Literal["email"] 
             return None
         graph = _load_source_graph(session, event, for_update=True)
         claimed_at = now or utcnow()
-        active = _source_state(event, graph, now=claimed_at) == "active" and graph.client_link_valid
+        active = _source_state(session, event, graph, now=claimed_at) == "active" and graph.client_link_valid
         if not active or not _email_recipient_is_current(event, graph):
             # Retain uncertainty about any earlier provider call.
             if event.failure_code == "outcome_unknown":
