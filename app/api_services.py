@@ -151,6 +151,7 @@ from app.routing import (
     RoutingProviderUnavailable,
     RoutingTimeout,
 )
+from app.routing_cache import read_only_database_route_cache
 from app.engine import BufferPolicy
 from app.scheduler_settings import (
     load_buffer_policy,
@@ -1642,11 +1643,14 @@ def _read_confirmation_calendar(
     instructor_id: str,
     windows: set[tuple[datetime, datetime]],
     build_calendar_source: Callable[[], CalendarBusySource],
+    *,
+    session_factory: Callable[[], Session] | None = None,
 ) -> _ConfirmationCalendar:
     if not windows:
         return _ConfirmationCalendar(instructor_id, {})
     try:
-        fence = claim_google_calendar_availability_fence(db.SessionLocal, instructor_id=instructor_id)
+        sessions = session_factory if session_factory is not None else db.SessionLocal
+        fence = claim_google_calendar_availability_fence(sessions, instructor_id=instructor_id)
         source = build_calendar_source()
         snapshots = {
             (start, end): query_calendar_busy_snapshot(
@@ -1801,41 +1805,36 @@ def request_alternatives_for_coach_lesson_request(
     request: CoachLessonRequestAlternativesRequest,
     *,
     build_calendar_source: Callable[[], CalendarBusySource] | None = None,
+    session_factory: Callable[[], Session] | None = None,
 ) -> CoachLessonRequestActionResponse:
+    sessions = session_factory if session_factory is not None else db.SessionLocal
     try:
         calendar = _prepare_alternative_publish_calendar(
-            instructor_id, request_token, request.slot_ids, build_calendar_source,
+            instructor_id, request_token, request.slot_ids, build_calendar_source, session_factory=sessions,
         )
     finally:
         del build_calendar_source
-    session = db.SessionLocal()
     try:
-        lesson_request = _load_request_for_alternatives(session, instructor_id, request_token, lock=True)
-        require_active_lesson_request_invite(session, lesson_request)
-        _require_one_time_booking(lesson_request.recurrence)
-        provider = _require_coach_provider_setup(lesson_request.instructor_id)
-        policy = load_buffer_policy(
-            lesson_request.instructor_id,
-            operation="send_lesson_request_alternatives",
-        )
-        now = _promote_alternative_offers(
-            session,
-            lesson_request,
-            request,
-            provider,
-            policy,
-            calendar,
-        )
-        lesson_request.status = "alternatives_sent"
-        lesson_request.alternatives_sent_at = now
-        lesson_request.validation_failure_code = None
-        lesson_request.validation_failure_details = None
-        lesson_request.validation_failed_at = None
-        lesson_request.updated_at = now
-        session.commit()
+        with sessions() as session, session.begin():
+            lesson_request = _load_request_for_alternatives(session, instructor_id, request_token, lock=True)
+            require_active_lesson_request_invite(session, lesson_request)
+            _require_one_time_booking(lesson_request.recurrence)
+            provider = _require_coach_provider_setup(lesson_request.instructor_id, session=session)
+            policy = load_buffer_policy(
+                lesson_request.instructor_id,
+                operation="send_lesson_request_alternatives",
+                session=session,
+            )
+            with read_only_database_route_cache(session=session):
+                now = _promote_alternative_offers(session, lesson_request, request, provider, policy, calendar)
+            lesson_request.status = "alternatives_sent"
+            lesson_request.alternatives_sent_at = now
+            lesson_request.validation_failure_code = None
+            lesson_request.validation_failure_details = None
+            lesson_request.validation_failed_at = None
+            lesson_request.updated_at = now
     finally:
         calendar = None
-        session.close()
     return CoachLessonRequestActionResponse(
         id=request_token,
         status="needs_alternatives",
@@ -1849,13 +1848,15 @@ def _prepare_alternative_publish_calendar(
     request_token: str,
     slot_ids: list[str],
     build_calendar_source: Callable[[], CalendarBusySource] | None,
+    *,
+    session_factory: Callable[[], Session],
 ) -> _ConfirmationCalendar | None:
     try:
-        with db.SessionLocal() as session:
+        with session_factory() as session:
             lesson_request = _load_request_for_alternatives(session, instructor_id, request_token)
             invite = require_active_lesson_request_invite(session, lesson_request)
             _require_one_time_booking(lesson_request.recurrence)
-            provider = _require_coach_provider_setup(instructor_id)
+            provider = _require_coach_provider_setup(instructor_id, session=session)
             offers = _load_alternative_candidates(session, lesson_request, slot_ids)
             # Legacy same-day offers keep their previous behavior.
             if not any(offer.lesson_request_id is not None for offer in offers):
@@ -1864,7 +1865,9 @@ def _prepare_alternative_publish_calendar(
             windows = _calendar_windows_for_dates(session, provider, {offer.requested_date for offer in offers})
         if build_calendar_source is None:
             raise CalendarAvailabilityUnavailable()
-        return _read_confirmation_calendar(instructor_id, windows, build_calendar_source)
+        return _read_confirmation_calendar(
+            instructor_id, windows, build_calendar_source, session_factory=session_factory,
+        )
     finally:
         del build_calendar_source
 
@@ -2127,9 +2130,11 @@ def _validate_current_facility_request(lesson_request: LessonRequestDB) -> None:
         )
 
 
-def _require_coach_provider_setup(instructor_id: str) -> ProviderConfiguration:
+def _require_coach_provider_setup(
+    instructor_id: str, *, session: Session | None = None,
+) -> ProviderConfiguration:
     try:
-        return require_provider_setup(instructor_id)
+        return require_provider_setup(instructor_id, session=session)
     except ProviderNotFound as exc:
         raise ResourceNotFound("The instructor could not be found.") from exc
     except ProviderSetupIncomplete as exc:
@@ -2193,7 +2198,7 @@ def _persist_validation_failure(
 
 
 def _promote_alternative_offers(
-    session,
+    session: Session,
     lesson_request: LessonRequestDB,
     request: CoachLessonRequestAlternativesRequest,
     provider: ProviderConfiguration,
@@ -2202,7 +2207,7 @@ def _promote_alternative_offers(
 ) -> datetime:
     offers = _load_alternative_candidates(session, lesson_request, request.slot_ids)
     for offer in offers:
-        _validate_alternative_offer(offer, provider, buffer_policy, calendar=calendar)
+        _validate_alternative_offer(offer, provider, buffer_policy, calendar=calendar, session=session)
     invite = require_active_lesson_request_invite(session, lesson_request, lock=True)
     _validate_candidate_windows(session, lesson_request, invite.client_id, offers, lock=True)
     _lock_confirmation_calendar(session, calendar)
@@ -2298,6 +2303,7 @@ def _validate_alternative_offer(
     buffer_policy: BufferPolicy,
     *,
     calendar: _ConfirmationCalendar | None,
+    session: Session,
 ) -> None:
     if offer.location_type == "facility" and not service_location_matches(
         provider,
@@ -2332,6 +2338,7 @@ def _validate_alternative_offer(
         requested_end=timezones.storage_to_aware_utc(offer.slot_end) if location is not None else None,
         calendar_busy_source=calendar,
         target_location=location,
+        session=session,
     )
 
 
@@ -2404,6 +2411,7 @@ def _find_slots(
     calendar_busy_source: Optional[CalendarBusySource] = None,
     requested_start: datetime | None = None,
     target_location: LocationInfo | None = None,
+    session: Session | None = None,
 ) -> list[TimeSlotDTO]:
     try: control_kind = None; system_exit_code = None; cleanup_failure = False; return _find_slots_evaluated(
             calendar_busy_source=(
@@ -2418,6 +2426,7 @@ def _find_slots(
             buffer_policy=buffer_policy,
             requested_start=requested_start,
             target_location=target_location,
+            session=session,
         )
     except asyncio.CancelledError:
         control_kind = "cancelled"
@@ -2500,6 +2509,7 @@ def _find_slots_evaluated(
     calendar_busy_source: Optional[CalendarBusySource] = None,
     requested_start: datetime | None = None,
     target_location: LocationInfo | None = None,
+    session: Session | None = None,
 ) -> list[TimeSlotDTO]:
     try: calendar_failure = False; return tools.find_available_swim_slots(
             calendar_busy_source=(
@@ -2514,6 +2524,7 @@ def _find_slots_evaluated(
             buffer_policy=buffer_policy,
             requested_start=requested_start,
             target_location=target_location,
+            session=session,
         )
     except ExternalCalendarUnavailable:
         try: calendar_failure = True
@@ -2625,6 +2636,7 @@ def _require_available_start(
     requested_end: datetime | None = None,
     calendar_busy_source: CalendarBusySource | None = None,
     target_location: LocationInfo | None = None,
+    session: Session | None = None,
 ) -> TimeSlotDTO:
     try:
         slots = _find_slots(
@@ -2637,6 +2649,7 @@ def _require_available_start(
             calendar_busy_source=calendar_busy_source,
             requested_start=requested_start if target_location is not None else None,
             target_location=target_location,
+            session=session,
         )
     finally:
         calendar_busy_source = None

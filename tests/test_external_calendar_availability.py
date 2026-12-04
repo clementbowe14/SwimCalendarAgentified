@@ -156,7 +156,7 @@ def _find_slots(
     monkeypatch.setattr(
         tools,
         "require_provider_setup",
-        lambda _instructor_id: active_provider,
+        lambda _instructor_id, *, session=None: active_provider,
     )
     monkeypatch.setattr(
         tools.db,
@@ -594,7 +594,7 @@ def test_booking_calendar_failure_retains_no_source_and_saves_nothing(
     monkeypatch.setattr(
         tools,
         "require_provider_setup",
-        lambda _instructor_id: provider,
+        lambda _instructor_id, *, session=None: provider,
     )
     monkeypatch.setattr(
         tools.db,
